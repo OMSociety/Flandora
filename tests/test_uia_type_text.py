@@ -12,6 +12,8 @@ import sys
 import threading
 from types import SimpleNamespace
 
+from ctypes_fakes import FakeDll
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
@@ -26,35 +28,6 @@ from flandora.uia_sender import (  # noqa: E402
 )
 
 CF_UNICODETEXT = 13
-
-
-class _Func:
-    """像 ctypes 的函数对象：调用方可以往上设 restype / argtypes。"""
-
-    def __init__(self, func):
-        self._func = func
-        self.restype = None
-        self.argtypes = None
-
-    def __call__(self, *args):
-        return self._func(*args)
-
-
-class _Dll:
-    """把有状态的对象包成「像 ctypes 的 DLL」，供被测代码设函数签名。"""
-
-    def __init__(self, target):
-        object.__setattr__(self, "_target", target)
-        object.__setattr__(self, "_funcs", {})
-
-    def __getattr__(self, name):
-        funcs = object.__getattribute__(self, "_funcs")
-        if name not in funcs:
-            attr = getattr(object.__getattribute__(self, "_target"), name)
-            if not callable(attr):
-                return attr
-            funcs[name] = _Func(attr)
-        return funcs[name]
 
 
 class _User32:
@@ -141,7 +114,7 @@ def _sender(user32=None):
     sender._attached = False
     sender.isolated_desktop = ""  # 默认走「同桌面」那套（隔离桌面的行为单独测）
     target = user32 if user32 is not None else _User32()
-    sender._user32_inst = lambda: _Dll(target)
+    sender._user32_inst = lambda: FakeDll(target)
     return sender
 
 
@@ -149,7 +122,7 @@ def _install_clipboard(monkeypatch, user32, kernel32):
     monkeypatch.setattr(
         uia_sender.ctypes,
         "windll",
-        SimpleNamespace(user32=_Dll(user32), kernel32=_Dll(kernel32)),
+        SimpleNamespace(user32=FakeDll(user32), kernel32=FakeDll(kernel32)),
     )
 
 

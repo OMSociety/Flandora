@@ -1,7 +1,7 @@
 # AGENTS.md — Flandora Agent 宪法
 
 适用范围：本仓库全部目录；子目录另有 AGENTS.md 时，以更接近改动点的那份为准。
-最后更新：2026-10-27
+最后更新：2026-12-09
 
 ## 项目概览
 
@@ -34,7 +34,7 @@
 - 真机验收清单：[docs/smoke-test.md](./docs/smoke-test.md)
 - 界面设计规范：[DESIGN.md](./DESIGN.md)（配色、字体、间距与组件写法，不描述代码架构）、
   产品口径：[PRODUCT.md](./PRODUCT.md)
-- 底层格式与桌面机制的实验记录：[docs/known-limits-dat-format.md](./docs/known-limits-dat-format.md)、[docs/known-limits-desktop.md](./docs/known-limits-desktop.md)
+- 底层格式与桌面机制排障：[docs/known-limits-dat-format.md](./docs/known-limits-dat-format.md)、[docs/known-limits-desktop.md](./docs/known-limits-desktop.md)
 
 ## 常用命令
 
@@ -117,6 +117,7 @@ run_bridge.py -> flandora.main
 | 改发送（投递、清空输入框） | `flandora/uia_sender.py` |
 | 改表情解码（缓存定位、密钥派生、wxgf 解帧） | `flandora/wx_emoticon.py`；随包 FFmpeg 的版本、地址与 sha256 在 `build.py` 的 `FFMPEG_*` |
 | 改桌面隔离与接管 | `flandora/wx_desktop.py` |
+| 改无障碍动态定位、进程核验与写入事务 | `flandora/win32/accessibility.py`；调用与控件复查在 `flandora/uia_sender.py` |
 | 改托盘图标、悬停提示或右键菜单 | `manager/tray.py` |
 | 改品牌标记或图标 | `flandora/branding.py`（形状与色值）、`assets/icon.svg`（矢量版）、`assets/icon.ico`（由 `python tools/make_icon.py` 生成并提交） |
 | 改桥接的起停、状态探测与停止握手 | `manager/bridge.py`、`manager/paths.py`、`flandora/stop_request.py` |
@@ -173,8 +174,9 @@ run_bridge.py -> flandora.main
   不会静默把 wxid 当名字传下去。
 - 改前端：构建工具已经会按 mtime 判断 `flandora/webui/dist` 是否需要重建，正常打包不必先手工 `npm run build`；
   只有明确要复用现有产物时才用 `python build.py --skip-web`（它会打印产物与源码的时间差）。
-- 改窗口或桌面行为：只动 `flandora/wx_desktop.py`，跑 `tests/test_wx_desktop.py`，再重启桥接实测；
+- 改隔离桌面行为：修改 `flandora/wx_desktop.py`，跑 `tests/test_wx_desktop.py`，再重启桥接实测；
   真实窗口绑定只能由桥接进程自己做，其它进程会拿到「事件无法调用任何订阅者」。
+- 改无障碍启用：保持动态结构定位、唯一候选与写入后能力复查，核验失败须取消发送；跑 `tests/test_win32_accessibility.py` 与 `tests/test_uia_login_wait.py`，再按 [桌面机制](docs/known-limits-desktop.md) 验证隔离发送。微信实测版本只维护在 [开发与验收](docs/development.md#微信实测基线)。
 - 改依赖：`pip install` 后同步 `flandora/requirements.txt` 里的版本说明；前端锁文件
   `webui-frontend/package-lock.json` 与 `package.json` 一起提交。开发工具（pytest/ruff/pip-audit）只进
   `requirements-dev.txt`。
@@ -246,6 +248,7 @@ run_bridge.py -> flandora.main
 | 路径 | 风险 | 改动前后置动作 |
 |---|---|---|
 | `flandora/wx_desktop.py` | 曾在全系统扫 `Weixin.exe` 进程，把本程序留在沙箱里的实例误判成用户自己开的微信，导致重启后画面 404、发送绑不上窗口 | 跑 `tests/test_wx_desktop.py`；重启后确认日志出现「已接管隔离桌面上正在运行的微信」 |
+| `flandora/win32/accessibility.py` | 运行时内存写入受客户端结构、权限与并发变化影响，回滚失败需重启微信 | 核验事务与拒绝分支；风险及处理见 [配置说明](docs/config.md#发送与隔离桌面) |
 | `flandora/uia_sender.py` | 输入框有清不掉的残留时会取消发送，避免把旧草稿当新消息发出去 | 跑 `tests/test_clear_input.py`；失败原因在 `sender._last_error` |
 | `flandora/bridge_core.py` | 群消息语义（全量上报、`is_mentioned`、群内按发言人分 user_id）是设计约定 | 跑 `tests/test_group_passthrough.py` |
 | `flandora/wxkey/store.py` | DPAPI 额外熵参与派生，改动即作废已存口令 | 改熵值或字段布局须同时抬 `FORMAT_VERSION`；见「禁止操作」 |

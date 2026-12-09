@@ -407,10 +407,10 @@ class IsolatedDesktop:
     ) -> bytes | None:
         """把本桌面切成当前桌面抓一帧，抓完切回，返回窗口区域的 BGRA 像素。
 
-        微信 4.2 的主窗口不响应 `PrintWindow`（返回 0），而隔离桌面在后台时
-        不参与合成、`BitBlt` 也读不到像素；只有让本桌面成为当前桌面，屏幕 DC
-        才有内容。抓取期间键盘与鼠标会落到本桌面，调用方只能在用户主动刷新
-        时调用。
+        窗口可能不响应 `PrintWindow`；隔离桌面在后台时不参与合成，
+        `BitBlt` 也读不到像素。让本桌面成为当前桌面后，屏幕 DC
+        才有内容。抓取期间键盘与鼠标会落到本桌面；面板仅在进入页面、
+        用户操作或窗口状态变化时取帧，不持续轮询截图。
         """
         if not self.handle or width <= 0 or height <= 0:
             return None
@@ -658,7 +658,7 @@ class DesktopManager:
         self._lock = threading.Lock()
         self._error = ""
         self._exe = ""
-        # 4.2 的 Qt 主窗口不响应 PrintWindow；一旦失败就记住，后续直接走切桌面抓屏。
+        # PrintWindow 失败后直接走切桌面抓屏，避免反复请求无响应的绘制路径。
         self._printwindow_ok: bool | None = None
         # 权限级别不一致的警告只写一次日志，状态查询会反复触发。
         self._privilege_warned = False
@@ -840,7 +840,7 @@ class DesktopManager:
         # 磁盘上的旧登录记录依然在，按记录判断会把登录页报成已登录。
         if win:
             state = win32_windows.state_from_handle(win["hwnd"])
-            # 微信 4.2 的 Qt 主窗口不向 UIA 暴露子树，按内容判定只能得到 unknown。
+            # 聊天主窗未暴露 UIA 子树时，按内容判定只能得到 unknown。
             # 登录页是小尺寸二维码窗，已登录的主窗口是完整聊天界面；用尺寸兜底，
             # 避免把已登录的主窗口报成「状态未知」。
             if state == "unknown" and win["width"] >= 800 and win["height"] >= 500:
@@ -885,8 +885,8 @@ class DesktopManager:
     def screenshot_png(self) -> bytes | None:
         """取一帧微信画面：先试 PrintWindow，失败再切桌面抓屏。
 
-        PrintWindow 不切桌面、不打扰用户，能用就优先用；4.2 的 Qt 主窗口不
-        响应它，此时切桌面抓一帧再切回（调用方只在用户主动刷新时触发）。
+        优先使用 PrintWindow；窗口未响应时切桌面抓一帧再切回，
+        面板在进入页面、用户操作或窗口状态变化时触发。
         """
         win = self.window()
         if not win:

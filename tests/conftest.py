@@ -1,6 +1,6 @@
 """测试公共设置。
 
-四件事：
+公共设置与夹具：
 1. pytest 的临时目录钉在仓库内。系统临时目录在受限沙箱或 ACL 被改过的机器上
    可能连列目录都 PermissionError，于是所有用 ``tmp_path`` 的测试在 setup 阶段
    就集体失败——和被测代码毫无关系。根目录固定在 ``.pytest-tmp/``（已 gitignore），
@@ -12,6 +12,7 @@
    归零，避免运行态跨用例泄漏。
 4. ``isolated_ids`` / ``isolated_store`` 夹具：把 ID 层与消息存档的单例换成临时
    目录里的实例，测试不会往真实的 ``data/`` 里写 id_map.json、msg_ids.db。
+5. ``saved_config`` 夹具：显式请求时使用独立的临时配置，并静默配置保存的状态通知。
 """
 
 import json
@@ -50,6 +51,17 @@ def _config_session():
             json.dump({}, f)
     with config.temporary(cfg_path):
         yield
+
+
+@pytest.fixture
+def saved_config(monkeypatch, tmp_path):
+    """配置落进临时目录并使用默认值，保存时静默状态通知。"""
+    from flandora import config
+    from flandora.runtime import events
+
+    monkeypatch.setattr(events, "notify_status", lambda: None)
+    with config.temporary(tmp_path / "config.json") as store:
+        yield store
 
 
 @pytest.fixture(autouse=True)

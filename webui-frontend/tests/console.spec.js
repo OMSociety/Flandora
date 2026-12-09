@@ -319,6 +319,33 @@ test('send validation, modal keyboard handling and test action are wired', async
   expect(errors).toEqual([])
 })
 
+test('desktop refreshes once when login finishes without polling screenshots', async ({ page }) => {
+  await mockApi(page)
+  await page.clock.install()
+  let state = 'login'
+  let shots = 0
+  await page.route('**/api/desktop/status', (route) => route.fulfill({
+    contentType: 'application/json',
+    body: JSON.stringify({ ok: true, enabled: true, running: true, exe_found: true, state }),
+  }))
+  await page.route('**/api/desktop/screenshot**', (route) => {
+    shots += 1
+    return route.fulfill({ contentType: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><text y="20">${state}</text></svg>` })
+  })
+  await page.goto('/#/desktop')
+  await expect(page.locator('.shot')).toBeVisible()
+  await expect.poll(() => shots).toBe(1)
+  const loginImage = await page.locator('.shot').getAttribute('src')
+  await page.clock.runFor(6000)
+  expect(shots).toBe(1)
+  state = 'chat'
+  await page.clock.runFor(3000)
+  await expect.poll(() => shots).toBe(2)
+  await expect(page.locator('.shot')).not.toHaveAttribute('src', loginImage)
+  await page.clock.runFor(6000)
+  expect(shots).toBe(2)
+})
+
 test('wizard keeps the disclaimer tick across status polling', async ({ page }) => {
   await openPage(page, 'wizard')
   // 覆盖成「尚未确认」的初始状态，才能验证勾选不会被轮询清掉。

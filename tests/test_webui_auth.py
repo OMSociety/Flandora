@@ -7,7 +7,6 @@ import pytest
 from fastapi.responses import JSONResponse, Response
 
 from flandora import config
-from flandora.runtime import events
 from flandora.webui import app as webui_app
 from flandora.webui import auth
 from flandora.webui.api import auth as auth_api
@@ -192,40 +191,33 @@ def test_auth_endpoint_reports_state(monkeypatch):
 # ---------- 保存配置 ----------
 
 
-@pytest.fixture()
-def saved(monkeypatch, tmp_path):
-    monkeypatch.setattr(events, "notify_status", lambda: None)
-    with config.temporary(tmp_path / "config.json") as store:
-        yield store
-
-
-def test_setting_password_stores_only_a_hash(saved):
+def test_setting_password_stores_only_a_hash(saved_config):
     response = Response()
 
     rest = config_api.api_put_config({"webui_password": "secret123"}, response)
 
     assert rest["ok"] is True
-    stored = saved.read_raw()["webui_password"]
+    stored = saved_config.read_raw()["webui_password"]
     assert auth.is_hashed(stored)
     assert "secret123" not in stored
     assert config.WEBUI_PASSWORD == stored
     assert "set-cookie" in response.headers
 
 
-def test_clearing_password_disables_login(saved):
+def test_clearing_password_disables_login(saved_config):
     config_api.api_put_config({"webui_password": "secret123"}, Response())
     token = auth.sessions.issue()
     assert auth.enabled() is True
 
     config_api.api_put_config({"webui_password_clear": True}, Response())
 
-    assert saved.read_raw()["webui_password"] == ""
+    assert saved_config.read_raw()["webui_password"] == ""
     assert config.WEBUI_PASSWORD == ""
     assert auth.enabled() is False
     assert auth.sessions.valid(token) is False
 
 
-def test_clearing_password_is_refused_while_bound_to_all_interfaces(saved, monkeypatch):
+def test_clearing_password_is_refused_while_bound_to_all_interfaces(saved_config, monkeypatch):
     """绑在所有网卡上时不许把密码留空。
 
     盘上若出现「0.0.0.0 + 无密码」，下次启动面板会直接拒绝启动（main.start_web），
@@ -239,11 +231,11 @@ def test_clearing_password_is_refused_while_bound_to_all_interfaces(saved, monke
 
     assert isinstance(rest, JSONResponse)
     assert rest.status_code == 400
-    assert saved.read_raw()["webui_password"] != ""
+    assert saved_config.read_raw()["webui_password"] != ""
     assert config.WEBUI_PASSWORD != ""
 
 
-def test_clearing_password_with_loopback_bind_in_one_request(saved):
+def test_clearing_password_with_loopback_bind_in_one_request(saved_config):
     """面板的「清密码」是一步做完的：同一份请求里把绑定改回 127.0.0.1 就放行。"""
     config_api.api_put_config({"webui_password": "secret123"}, Response())
     config_api.api_put_config({"web_bind_host": "0.0.0.0"}, Response())
@@ -253,12 +245,12 @@ def test_clearing_password_with_loopback_bind_in_one_request(saved):
     )
 
     assert not isinstance(rest, JSONResponse)
-    raw = saved.read_raw()
+    raw = saved_config.read_raw()
     assert raw["webui_password"] == ""
     assert raw["web_bind_host"] == "127.0.0.1"
 
 
-def test_rejected_save_keeps_the_existing_sessions(saved, monkeypatch):
+def test_rejected_save_keeps_the_existing_sessions(saved_config, monkeypatch):
     """保存被拒时用户不该被登出：会话只在配置真的落盘后才作废。"""
     config_api.api_put_config({"webui_password": "secret123"}, Response())
     config_api.api_put_config({"web_bind_host": "0.0.0.0"}, Response())
@@ -272,7 +264,7 @@ def test_rejected_save_keeps_the_existing_sessions(saved, monkeypatch):
     assert auth.sessions.valid(token) is True, "保存被拒却把会话清了"
 
 
-def test_restore_of_only_sensitive_keys_is_refused(saved):
+def test_restore_of_only_sensitive_keys_is_refused(saved_config):
     """备份里只有凭据类配置时什么都没恢复，不能回 200 装作成功。"""
     rest = config_api.api_config_restore(
         {"config": {"webui_password": "x", "ob_server_token": "y"}}
@@ -284,15 +276,15 @@ def test_restore_of_only_sensitive_keys_is_refused(saved):
     assert "凭据" in body or "敏感" in body
 
 
-def test_bad_password_length_is_refused(saved):
+def test_bad_password_length_is_refused(saved_config):
     rest = config_api.api_put_config({"webui_password": "123"}, Response())
 
     assert isinstance(rest, JSONResponse)
     assert rest.status_code == 400
-    assert saved.read_raw() == {}
+    assert saved_config.read_raw() == {}
 
 
-def test_password_set_flag_from_browser_is_ignored(saved, monkeypatch):
+def test_password_set_flag_from_browser_is_ignored(saved_config, monkeypatch):
     hashed = auth.hash_password("secret123")
     monkeypatch.setattr(config, "WEBUI_PASSWORD", hashed)
 
@@ -301,12 +293,12 @@ def test_password_set_flag_from_browser_is_ignored(saved, monkeypatch):
     )
 
     # 面板只报「设没设」，不该把哈希当配置项写回去
-    assert "webui_password" not in saved.read_raw()
+    assert "webui_password" not in saved_config.read_raw()
     assert config.WEBUI_PASSWORD == hashed
-    assert saved.read_raw()["group_name_map"] == {"g@chatroom": "群名"}
+    assert saved_config.read_raw()["group_name_map"] == {"g@chatroom": "群名"}
 
 
-def test_empty_password_string_clears_it(saved):
+def test_empty_password_string_clears_it(saved_config):
     """API 客户端显式提交空串 = 清掉密码；不带这个键才是不改。"""
     config_api.api_put_config({"webui_password": "secret123"}, Response())
     assert auth.enabled() is True
@@ -314,5 +306,5 @@ def test_empty_password_string_clears_it(saved):
     rest = config_api.api_put_config({"webui_password": ""}, Response())
 
     assert not isinstance(rest, JSONResponse)
-    assert saved.read_raw()["webui_password"] == ""
+    assert saved_config.read_raw()["webui_password"] == ""
     assert auth.enabled() is False

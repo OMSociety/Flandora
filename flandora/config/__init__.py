@@ -76,9 +76,11 @@ class _ConfigModule(types.ModuleType):
         super().__setattr__(name, value)
 
     def __delattr__(self, name: str) -> None:
-        overrides = self.__dict__.get(_OVERRIDES) or {}
-        if name in overrides:
-            del overrides[name]
+        # 字段删除只撤销覆盖，重复撤销仍读取当前 store。
+        if name in _PINNABLE:
+            overrides = self.__dict__.get(_OVERRIDES)
+            if overrides is not None:
+                overrides.pop(name, None)
             return
         super().__delattr__(name)
 

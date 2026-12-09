@@ -379,6 +379,9 @@ def bridge_extras() -> list[str]:
             "comtypes.gen",
             "--hidden-import",
             "uiautomation",
+            # Capstone 通过 ctypes 加载随包的反汇编动态库。
+            "--collect-all",
+            "capstone",
             "--hidden-import",
             "PIL._tkinter_finder",
             "--hidden-import",

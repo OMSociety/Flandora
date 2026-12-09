@@ -271,6 +271,43 @@ def test_field_patch_lives_only_inside_the_temporary(tmp_path):
     assert config.WEB_PORT == config.get_store().settings.WEB_PORT
 
 
+def test_repeated_field_monkeypatch_undo_returns_to_store(tmp_path):
+    with config.temporary(tmp_path / "config.json", overrides={"web_port": 5001}):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(config, "WEB_PORT", 5002)
+            patch.setattr(config, "WEB_PORT", 5003)
+            assert config.WEB_PORT == 5003
+        assert config.WEB_PORT == 5001
+        del config.WEB_PORT
+        assert config.WEB_PORT == 5001
+        assert "WEB_PORT" not in vars(config)
+
+
+def test_nested_monkeypatch_cleanup_after_temporary_restores_store(tmp_path):
+    before = config.get_store()
+    with pytest.MonkeyPatch.context() as outer:
+        with config.temporary(tmp_path / "config.json", overrides={"web_port": 5001}):
+            outer.setattr(config, "WEB_PORT", 5002)
+            with pytest.MonkeyPatch.context() as inner:
+                with config.temporary(tmp_path / "nested.json", overrides={"web_port": 5003}):
+                    inner.setattr(config, "WEB_PORT", 5004)
+                    assert config.WEB_PORT == 5004
+                assert config.WEB_PORT == 5001
+            assert config.WEB_PORT == 5001
+        assert config.get_store() is before
+    assert config.WEB_PORT == before.settings.WEB_PORT
+    assert "WEB_PORT" not in vars(config)
+
+
+def test_ordinary_module_attribute_deletion_keeps_attribute_error():
+    name = "_test_ordinary_attribute"
+    assert name not in vars(config)
+    setattr(config, name, object())
+    delattr(config, name)
+    with pytest.raises(AttributeError, match=name):
+        delattr(config, name)
+
+
 def main() -> int:
     """直接跑：``python tests/test_config_package.py``。"""
     return int(pytest.main([__file__, "-q"]))

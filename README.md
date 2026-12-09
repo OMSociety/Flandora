@@ -21,9 +21,9 @@
 Flandora 是面向微信 PC 客户端的 Windows 桥接程序：只读解密聊天库收取消息，并在隔离桌面上投递回复。对外按 [OneBot v11](https://github.com/botuniverse/onebot-11) 提供四类入口（正向 WS 服务端、HTTP 服务端、反向 WS、HTTP 上报），通过面板（默认端口：4950）进行配置。
 
 > [!CAUTION]
-> Flandora 是独立的第三方项目，与腾讯 / 微信无隶属或授权关系。项目仅供学习与技术研究，请遵守《微信软件许可及服务协议》及适用法律；以自动化方式驱动自己的客户端存在账号被限制或封禁的风险，软件按「现状」提供，使用风险自负。详见[使用边界与许可](#使用边界与许可)。
+> Flandora 是独立的第三方项目，与腾讯 / 微信无隶属或授权关系。项目仅供学习与技术研究，请遵守《微信软件许可及服务协议》及适用法律；以自动化方式驱动自己的客户端存在账号被限制或封禁的风险，软件按「现状」提供，使用风险自负。发送器默认检查并在必要时通过运行时内存写入启用无障碍控件，可能引发客户端异常；风险与失败处理见[配置说明](docs/config.md#发送与隔离桌面)，实测版本见[开发与验收](docs/development.md#微信实测基线)。详见[使用边界与许可](#使用边界与许可)。
 >
-> **Disclaimer:** Flandora is an independent third-party project, not affiliated with or authorized by Tencent / WeChat. It is provided for study and research only, "as is" and without warranty, and you are responsible for complying with the applicable laws and the WeChat terms of service.
+> **Disclaimer:** Flandora is an independent third-party project, not affiliated with or authorized by Tencent / WeChat. It is provided for study and research only, "as is" and without warranty, and you are responsible for complying with the applicable laws and the WeChat terms of service. Automating your client may result in account restrictions or bans, and you use it at your own risk. By default, the sender checks accessibility controls and enables them through runtime memory writes when needed, which may cause client errors; see [configuration](docs/config.md#发送与隔离桌面) for risks and failure handling, [development and validation](docs/development.md#微信实测基线) for the tested version, and [usage boundaries and licensing](#使用边界与许可).
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/OMSociety/Flandora/main/docs/shots/dashboard.png" width="100%" alt="Flandora 面板的仪表盘：收件源、OneBot 连接、发送通道与进程状态" />
@@ -35,8 +35,8 @@ Flandora 是面向微信 PC 客户端的 Windows 桥接程序：只读解密聊�
 
 1. 从 [Releases](https://github.com/OMSociety/Flandora/releases) 取发布包，二选一：
 
-   - `Flandora-v1.2.0-setup.exe`：安装包，默认装到 `%LOCALAPPDATA%\Programs\Flandora`，安装时可勾选开机自启与桌面快捷方式；卸载时问一句是否删掉 `data\`，默认保留。
-   - `Flandora-v1.2.0.zip`：便携包，解压到任意目录即可，`data\` 会生成在 `Flandora.exe` 旁边。
+   - `Flandora-v1.2.1-setup.exe`：安装包，默认装到 `%LOCALAPPDATA%\Programs\Flandora`，安装时可勾选开机自启与桌面快捷方式；卸载时问一句是否删掉 `data\`，默认保留。
+   - `Flandora-v1.2.1.zip`：便携包，解压到任意目录即可，`data\` 会生成在 `Flandora.exe` 旁边。
 
    装卸期间若托盘里还有 Flandora 的图标，安装程序会提示先从「退出程序」退掉它，不会替你结束进程。
 
@@ -74,7 +74,6 @@ Flandora 是面向微信 PC 客户端的 Windows 桥接程序：只读解密聊�
 
 ## 鸣谢与致谢
 
-- [WeChat-Onebot-Bridge](https://github.com/jessiongod/wechat-onebot-bridge)：本仓库的起点，部分设计参考自这个项目
 - [OneBot v11](https://github.com/botuniverse/onebot-11)：事件与动作遵循的协议规范
 - [SnowLuma](https://github.com/SnowLuma/SnowLuma)：优秀的 OneBot v11 服务端实现，本项目多有参考
 - [Astrbot](https://astrbot.app/)：一站式 Agent 聊天机器人平台

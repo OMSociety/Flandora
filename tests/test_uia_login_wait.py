@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -186,3 +189,105 @@ def test_failure_while_locating_the_window_keeps_the_sender_constructible(monkey
 
     assert sender._ready is False
     assert sender._window is None
+
+
+@pytest.mark.parametrize("alive", [True, False])
+def test_window_readiness_requires_accessible_controls(monkeypatch, alive):
+    sender = object.__new__(UiaSender)
+    sender._auto = object()
+    sender._window = SimpleNamespace(NativeWindowHandle=42)
+    sender._hwnd = 42
+    sender._join_wechat_desktop = lambda: None
+    sender._window_alive = lambda: alive
+    sender._find_window = lambda: setattr(sender, "_window", SimpleNamespace(NativeWindowHandle=42))
+    checks = []
+    sender._ensure_accessibility = lambda: checks.append(sender._hwnd) or False
+    monkeypatch.setattr(uia_sender, "ensure_com", lambda: None)
+    assert sender._ensure_window() is False
+    assert checks == [42]
+
+
+def test_accessibility_activation_reacquires_root_and_clears_contact(monkeypatch):
+    from flandora.win32 import accessibility
+
+    expanded = []
+
+    def node(cls, children=()):
+        def get_children():
+            expanded.append(cls)
+            return list(children)
+
+        return SimpleNamespace(ClassName=cls, GetChildren=get_children)
+
+    sparse = node("Qt51514QWindowIcon")
+    full = node(
+        "mmui::MainWindow",
+        [node("mmui::ChatSessionList"), node("mmui::XSearchField"), node("unrelated")],
+    )
+    roots = iter([sparse, full])
+    sender = object.__new__(UiaSender)
+    sender._hwnd = 42
+    sender._window = sparse
+    sender._last_contact = "test-contact"
+    sender._auto = SimpleNamespace(ControlFromHandle=lambda hwnd: next(roots))
+
+    def enable(hwnd, verify):
+        assert hwnd == 42
+        assert not verify()
+        assert verify()
+        return True
+
+    monkeypatch.setattr(accessibility, "enable_for_window", enable)
+    assert sender._ensure_accessibility()
+    assert sender._window is full
+    assert sender._last_contact == ""
+    assert expanded == ["Qt51514QWindowIcon", "mmui::MainWindow", "mmui::ChatSessionList"]
+
+
+@pytest.mark.parametrize(
+    "max_depth,max_nodes,expected,expanded_names",
+    [
+        (0, 10, [(0, "root")], []),
+        (3, 2, [(0, "root"), (1, "left")], ["root"]),
+        (
+            3,
+            10,
+            [(0, "root"), (1, "left"), (1, "right"), (2, "leaf")],
+            ["root", "left", "right", "leaf"],
+        ),
+    ],
+)
+def test_control_walk_keeps_breadth_first_order_and_budgets(
+    max_depth, max_nodes, expected, expanded_names
+):
+    expanded = []
+
+    def node(name, children=()):
+        def get_children():
+            expanded.append(name)
+            return children
+
+        return SimpleNamespace(Name=name, GetChildren=get_children)
+
+    sender = object.__new__(UiaSender)
+    sender._window = node("root", [node("left", [node("leaf")]), node("right")])
+    sender.WALK_MAX_DEPTH = max_depth
+    sender.WALK_MAX_NODES = max_nodes
+    assert [(depth, control.Name) for depth, control in sender._walk()] == expected
+    assert expanded == expanded_names
+
+
+def test_accessibility_refusal_preserves_diagnostic(monkeypatch):
+    from flandora.win32 import accessibility
+
+    sender = object.__new__(UiaSender)
+    sender._hwnd = 42
+    sender._ready = True
+
+    def refuse(hwnd, verify):
+        raise accessibility.AccessibilityError("模块校验失败")
+
+    monkeypatch.setattr(accessibility, "enable_for_window", refuse)
+    assert not sender._ensure_accessibility()
+    assert not sender._ready
+    assert "模块校验失败" in sender.last_error()

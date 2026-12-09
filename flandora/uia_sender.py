@@ -32,6 +32,7 @@ import re
 import subprocess
 import threading
 import time
+from collections import deque
 from ctypes import wintypes
 
 from . import config
@@ -278,10 +279,6 @@ class UiaSender(BaseSender):
     # 窗口识别的首选依据是进程名：微信 4.1.x 通过 UIA 暴露的窗口 Name 会在
     # 「微信」/「Weixin」之间变化（同一 hwnd 实测两种取值），标题匹配不可靠。
     WECHAT_EXE_NAMES = ("weixin.exe", "wechat.exe")
-
-    # 无障碍树为空的判据。微信被关到托盘后又被重新显示时，UIA 树只剩
-    # MainWindow 与其渲染子窗两级；这与「界面尚未渲染完」不同，等多久都不会恢复。
-    A11Y_EMPTY_NODES = 4
 
     _user32 = None
 
@@ -643,16 +640,7 @@ class UiaSender(BaseSender):
             return True
 
         if unknown_window is not None:
-            nodes = len(self._walk(unknown_window))
-            if nodes <= self.A11Y_EMPTY_NODES:
-                log.error(
-                    f"微信窗口存在，但无障碍(UIA)树为空（只枚举到 {nodes} 个节点）。"
-                    "通常是微信被关到托盘后又被重新显示：此时它只重绘界面，不重建无障碍树。"
-                    "请从托盘彻底退出微信并重新启动；本次发送已取消"
-                )
-                return False
-            # 聊天界面特征可能尚未渲染完（微信刚启动）；仍绑定，发送前会再校验。
-            log.warning("微信窗口已绑定，但未识别到聊天界面特征（界面可能尚未渲染）")
+            # 控件树可受微信运行时无障碍状态控制，发送准备阶段统一验证其能力。
             self._window = unknown_window
             return True
 
@@ -778,7 +766,7 @@ class UiaSender(BaseSender):
                 self._hwnd = self._window.NativeWindowHandle
             except Exception:
                 pass
-            return True
+            return self._ensure_accessibility()
         # 重新查找微信窗口（可能启动时微信未就绪，或微信重启后旧控件失效）
         if self._window or self._hwnd:
             log.warning("微信窗口已失效，重新查找...")
@@ -790,6 +778,36 @@ class UiaSender(BaseSender):
             return False
         self._ready = True
         self._hwnd = self._window.NativeWindowHandle
+        return self._ensure_accessibility()
+
+    def _ensure_accessibility(self) -> bool:
+        """默认准备发送所需控件；无法验证时禁止继续投递输入。"""
+        from .win32.accessibility import AccessibilityError, enable_for_window
+
+        def verify() -> bool:
+            # 内存状态变化后重新取根，不能用先前提供方的缓存控件判定。
+            root = self._auto.ControlFromHandle(self._hwnd)
+            if root is None:
+                return False
+            missing = {"mmui::ChatSessionList", self.SEARCH_FIELD_CLASS}
+            for _, node in self._walk(root):
+                missing.discard(self._class_of(node))
+                if not missing:
+                    self._window = root
+                    return True
+            return False
+
+        try:
+            changed = enable_for_window(self._hwnd, verify)
+        except AccessibilityError as exc:
+            self._ready = False
+            self._last_error = f"微信无障碍发送控件不可用：{exc}；本次发送已取消"
+            log.error("[UIA失败] %s", self._last_error)
+            return False
+        if changed:
+            self._last_contact = ""
+            log.info("微信无障碍发送控件已启用并验证，hwnd=%d", self._hwnd)
+        self._ready = True
         return True
 
     # ================================================================
@@ -1155,22 +1173,23 @@ class UiaSender(BaseSender):
             return ""
 
     def _walk(self, root=None):
-        """广度优先遍历控件树，返回 [(深度, 控件)]，受深度与节点预算约束。"""
+        """按需广度优先产出 (深度, 控件)，受深度与节点预算约束。"""
         root = self._window if root is None else root
         if root is None:
-            return []
-        queue, out = [(0, root)], []
-        while queue and len(out) < self.WALK_MAX_NODES:
-            depth, node = queue.pop(0)
-            out.append((depth, node))
-            if depth >= self.WALK_MAX_DEPTH:
+            return
+        queue = deque([(0, root)])
+        visited = 0
+        while queue and visited < self.WALK_MAX_NODES:
+            depth, node = queue.popleft()
+            visited += 1
+            yield depth, node
+            if depth >= self.WALK_MAX_DEPTH or visited >= self.WALK_MAX_NODES:
                 continue
             try:
                 for child in node.GetChildren():
                     queue.append((depth + 1, child))
             except Exception:
                 continue
-        return out
 
     def _find_by_class(self, cls: str, root=None):
         for _, node in self._walk(root):

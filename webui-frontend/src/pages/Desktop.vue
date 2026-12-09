@@ -46,14 +46,20 @@ async function onClickShot(event) {
   if (error) toast(error, 'error')
   setTimeout(refreshShot, 300)
 }
-// 状态轮询只查询窗口与登录状态，不抓画面：过程中不切桌面、不闪屏。
-// 取帧的代价是短暂切屏，因此画面仍只在进入页面与点刷新时更新。
+// 取帧可能短暂切屏；轮询只在窗口状态变化时补取一帧。
 let statusTimer = 0
 let statusLoading = false
 async function pollStatus() {
   if (statusLoading) return
   statusLoading = true
-  try { await loadStatus() } finally { statusLoading = false }
+  try {
+    const previousState = state.value
+    await loadStatus()
+    if (!statusError.value && previousState !== state.value) {
+      if (running.value) await refreshShot()
+      else clear()
+    }
+  } finally { statusLoading = false }
 }
 async function refreshStatusAndShot() {
   await loadStatus()

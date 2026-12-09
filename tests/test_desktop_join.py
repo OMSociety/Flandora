@@ -10,6 +10,8 @@ from __future__ import annotations
 import threading
 from types import SimpleNamespace
 
+from ctypes_fakes import FakeDll
+
 from flandora.uia_sender import UiaSender
 from flandora.win32 import windows
 
@@ -37,36 +39,7 @@ class _FakeUser32:
 
 
 def _patch_user32(monkeypatch, fake: _FakeUser32) -> None:
-    monkeypatch.setattr(windows.ctypes, "windll", SimpleNamespace(user32=_Dll(fake)))
-
-
-class _Func:
-    """像 ctypes 的函数对象：被测代码会往上设 restype。"""
-
-    def __init__(self, func):
-        self._func = func
-        self.restype = None
-        self.argtypes = None
-
-    def __call__(self, *args):
-        return self._func(*args)
-
-
-class _Dll:
-    """把有状态的对象包成「像 ctypes 的 DLL」。"""
-
-    def __init__(self, target):
-        object.__setattr__(self, "_target", target)
-        object.__setattr__(self, "_funcs", {})
-
-    def __getattr__(self, name):
-        funcs = object.__getattribute__(self, "_funcs")
-        if name not in funcs:
-            attr = getattr(object.__getattribute__(self, "_target"), name)
-            if not callable(attr):
-                return attr
-            funcs[name] = _Func(attr)
-        return funcs[name]
+    monkeypatch.setattr(windows.ctypes, "windll", SimpleNamespace(user32=FakeDll(fake)))
 
 
 def _sender(desktop: str = "") -> UiaSender:

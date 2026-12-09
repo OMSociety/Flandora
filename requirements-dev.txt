@@ -12,6 +12,7 @@
 # 测试：pytest 的临时目录在 tests/conftest.py 里钉到仓库内，避开受限机器上
 # 系统临时目录的权限问题。
 pytest==9.1.1
+pytest-asyncio>=1.5.0,<2
 
 # 面板端点冒烟要用 fastapi.testclient，它依赖 httpx。
 httpx==0.28.1

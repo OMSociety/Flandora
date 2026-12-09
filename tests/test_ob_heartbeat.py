@@ -12,7 +12,6 @@ import pytest
 from fastapi.responses import JSONResponse, Response
 
 from flandora import config, ob_network
-from flandora.runtime import events
 from flandora.webui.api import config as config_api
 
 
@@ -82,13 +81,6 @@ def test_no_heartbeat_when_interval_is_zero(monkeypatch):
             await mgr.stop()
 
     asyncio.run(main())
-
-
-@pytest.fixture()
-def saved_config(monkeypatch, tmp_path):
-    monkeypatch.setattr(events, "notify_status", lambda: None)
-    with config.temporary(tmp_path / "config.json") as store:
-        yield store
 
 
 @pytest.mark.parametrize("bad", [3, 5000, "abc", None])

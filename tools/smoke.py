@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import time
@@ -107,9 +108,18 @@ def autostart_report() -> tuple[list[str], list[str]]:
     ]
     problems: list[str] = []
     if status.get("enabled") and command:
-        target = command.strip().strip('"')
-        if not Path(target).is_file():
-            problems.append(f"自启项指向的文件不存在：{target}")
+        # status.command 由 manager_command 生成：带引号的 exe 或解释器 + 脚本路径。
+        match = re.fullmatch(r'\s*"([^"\r\n]+)"(?:\s+"([^"\r\n]+)")?\s*', command)
+        if match:
+            targets = [target for target in match.groups() if target is not None]
+        elif re.fullmatch(r'[^\s"]+', command.strip()):
+            targets = [command.strip()]
+        else:
+            targets = []
+            problems.append(f"自启项命令格式无法识别：{command}")
+        for target in targets:
+            if not Path(target).is_file():
+                problems.append(f"自启项指向的文件不存在：{target}")
     if status.get("reason"):
         lines.append(f"说明：{status['reason']}")
     return lines, problems

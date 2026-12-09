@@ -283,18 +283,25 @@ def test_repeated_field_monkeypatch_undo_returns_to_store(tmp_path):
         assert "WEB_PORT" not in vars(config)
 
 
-def test_nested_monkeypatch_cleanup_after_temporary_restores_store(tmp_path):
+def test_nested_monkeypatch_cleanup_within_temporary_restores_store(tmp_path):
+    """MonkeyPatch 在其取值的 store 生命周期内撤销，temporary 再恢复外层配置。"""
     before = config.get_store()
-    with pytest.MonkeyPatch.context() as outer:
-        with config.temporary(tmp_path / "config.json", overrides={"web_port": 5001}):
+    with config.temporary(tmp_path / "config.json", overrides={"web_port": 5001}) as store:
+        with pytest.MonkeyPatch.context() as outer:
             outer.setattr(config, "WEB_PORT", 5002)
-            with pytest.MonkeyPatch.context() as inner:
-                with config.temporary(tmp_path / "nested.json", overrides={"web_port": 5003}):
+            assert config.WEB_PORT == 5002
+            with config.temporary(
+                tmp_path / "nested.json", overrides={"web_port": 5003}
+            ) as nested_store:
+                with pytest.MonkeyPatch.context() as inner:
                     inner.setattr(config, "WEB_PORT", 5004)
                     assert config.WEB_PORT == 5004
-                assert config.WEB_PORT == 5001
+                assert config.get_store() is nested_store
+                assert config.WEB_PORT == 5003
+            assert config.get_store() is store
             assert config.WEB_PORT == 5001
-        assert config.get_store() is before
+        assert config.WEB_PORT == 5001
+    assert config.get_store() is before
     assert config.WEB_PORT == before.settings.WEB_PORT
     assert "WEB_PORT" not in vars(config)
 

@@ -65,7 +65,7 @@ exe 与动态库，不被嵌进任何 Flandora 可执行文件）。
 
 | 组件 | 版本 | 许可证 | 许可文件 |
 |---|---|---|---|
-| FFmpeg（BtbN 的 win64 LGPL 共享构建，autobuild-2026-11-11-12-39） | n8.1.3-35-gf1acb0a266 | LGPL-3.0 | `ffmpeg-LGPL-3.0.txt` |
+| FFmpeg（BtbN 的 win64 LGPL 共享构建，autobuild-2026-11-30-12-45） | n8.1.3-1018-g945159fc5b | LGPL-3.0 | `ffmpeg-LGPL-3.0.txt` |
 
 FFmpeg 本体的许可是 LGPL-2.1-or-later，这份构建以 LGPL-3.0 分发并附上许可原文；
 它的源码可从 <https://ffmpeg.org/download.html> 取得。构建脚本与校验值记在

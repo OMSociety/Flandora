@@ -17,12 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 修复微信无障碍控件未启用时，会话明明存在却无法选中、发送返回 `retcode 1500` 的问题。发送前自动定位并启用运行时无障碍状态，重新验证会话列表与搜索控件；无法确认进程、定位结果或控件能力时取消发送并报告原因。
 - 修复「微信画面」在登录完成后仍停留在登录界面的问题：窗口状态变化时自动刷新一帧，状态稳定时不轮询截图。
 - 修复发布前检查把源码模式下的 Python 解释器与管理器脚本误当成同一个路径，错误报告自启文件不存在的问题。
+- 修复全新构建环境因 FFmpeg 下载地址失效而无法打包的问题，更新随包的 LGPL 共享构建与校验值。
 
 ### Fixed
 
 - Fixed existing chats failing to be selected and sends returning `retcode 1500` when WeChat accessibility controls are disabled. Before sending, the bridge automatically locates and enables the runtime accessibility state, then verifies the session list and search controls again; if the process, location result or control capabilities cannot be verified, it cancels the send and reports the reason.
 - Fixed the "WeChat screen" remaining on the login screen after login completes: a frame is refreshed automatically when the window state changes, without polling screenshots while the state is stable.
 - Fixed the pre-release check treating the Python interpreter and manager script in source mode as a single path and incorrectly reporting that the autostart file does not exist.
+- Fixed packaging in a fresh build environment failing because the FFmpeg download URL had expired; updated the bundled LGPL shared build and its checksum.
 
 ## [1.2.0] - 2026-11-24
 

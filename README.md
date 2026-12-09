@@ -58,7 +58,8 @@ Flandora 是面向微信 PC 客户端的 Windows 桥接程序：只读解密聊�
 | 用 Python 自己写客户端，或把动作面挂给支持 MCP 的 AI 客户端 | [docs/sdk.md](docs/sdk.md) |
 | 开发环境、命令、CI 与该跑哪些闸门 | [docs/development.md](docs/development.md) |
 | 已知限制：拿不到的本体、要付出的代价、还没接通的能力 | [docs/limitations.md](docs/limitations.md) |
-| 接 AstrBot（aiocqhttp 适配器）的步骤与能力缺口清单 | [docs/astrbot.md](docs/astrbot.md) |
+| 接入 AstrBot（aiocqhttp 适配器）的步骤与能力缺口清单 | [docs/astrbot.md](docs/astrbot.md) |
+| 接入 MaiBot | [MaiBot-Flandora-Adapter](https://github.com/OMSociety/MaiBot-Flandora-Adapter) |
 | 代码结构、依赖规则与扩展点 | [docs/architecture.md](docs/architecture.md) |
 | 发布前要手工走一遍的冒烟清单 | [docs/smoke-test.md](docs/smoke-test.md) |
 | 刻意不做的事与原因、需要在真机上确认的项 | [docs/wip.md](docs/wip.md)、[docs/needs-user.md](docs/needs-user.md) |

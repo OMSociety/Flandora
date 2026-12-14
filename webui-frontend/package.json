@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
+    "screenshots": "node scripts/capture-docs-screenshots.mjs",
     "test": "playwright test"
   },
   "dependencies": {

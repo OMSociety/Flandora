@@ -45,6 +45,7 @@ cd webui-frontend
 npm install
 npm test        # Playwright，自动在 4175 起 vite
 npm run build   # 产物写入 flandora\webui\dist
+npm run screenshots  # 用当前前端源码和演示数据更新 docs\shots 的文档截图
 ```
 
 打包发行版：

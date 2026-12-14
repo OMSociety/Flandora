@@ -123,6 +123,7 @@ export const wizardFixture = {
 
 export async function mockApi(page, options = {}) {
   const requests = []
+  const status = { ...statusFixture, ...(options.status || {}) }
   const desktopStatus = {
     ok: true, enabled: true, running: false, logged_in: false,
     state: 'absent', desktop: 'FlandoraSandbox', exe_found: true, error: '', window_id: '', privilege: null,
@@ -148,7 +149,7 @@ export async function mockApi(page, options = {}) {
     if (options.auth && !authed) {
       return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ ok: false, error: '未登录', auth_required: true }) })
     }
-    if (url.pathname === '/api/status') return json(statusFixture)
+    if (url.pathname === '/api/status') return json(status)
     if (url.pathname === '/api/update/status') return json(updateFixture)
     if (url.pathname === '/api/update/check') return json({ ok: true, current: '1.0.0', newer: false, latest: { version: '1.0.0', tag: 'v1.0.0', url: 'https://github.com/OMSociety/Flandora/releases', asset: '' } })
     if (url.pathname === '/api/config' && request.method() === 'GET') return json(configFixture)

@@ -26,7 +26,7 @@ Flandora 是面向微信 PC 客户端的 Windows 桥接程序：只读解密聊�
 > **Disclaimer:** Flandora is an independent third-party project, not affiliated with or authorized by Tencent / WeChat. It is provided for study and research only, "as is" and without warranty, and you are responsible for complying with the applicable laws and the WeChat terms of service. Automating your client may result in account restrictions or bans, and you use it at your own risk. By default, the sender checks accessibility controls and enables them through runtime memory writes when needed, which may cause client errors; see [configuration](docs/config.md#发送与隔离桌面) for risks and failure handling, [development and validation](docs/development.md#微信实测基线) for the tested version, and [usage boundaries and licensing](#使用边界与许可).
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/OMSociety/Flandora/main/docs/shots/dashboard.png" width="100%" alt="Flandora 面板的仪表盘：收件源、OneBot 连接、发送通道与进程状态" />
+  <img src="https://raw.githubusercontent.com/OMSociety/Flandora/main/docs/shots/dashboard.png" width="100%" alt="Flandora 面板的仪表盘：微信登录、本地收件源、OneBot 连接与发送窗口状态" />
 </p>
 
 ## 快速开始

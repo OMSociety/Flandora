@@ -5,9 +5,8 @@
 动作只改这里一处，三处消费方自动跟上。
 
 口径：
-- ``implemented=False`` 的动作由派发层统一回 ``failed``，绝不回假成功。微信 PC
-  客户端确实没有对应能力（例如群管理、群文件）的，理由写在 ``wip`` 里如实返回给
-  调用方，而不是让它以为操作生效了。
+- ``implemented=False`` 的动作由派发层统一回 ``failed``，``wip`` 说明未接通的原因。
+  桌面操作能否自动化需要验证目标、权限和结果，不能仅凭人工操作入口判定可用。
 - ``read_only`` 只描述「有没有副作用」，MCP 的只读模式据此拒绝写动作。
 - ``id`` 类型是 OneBot 的 ``user_id`` / ``group_id``：填整数 ID，也可以直接填微信标识
   （wxid、``xxx@chatroom``），由派发层统一解析，客户端不必自己去换。
@@ -17,6 +16,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -112,8 +112,21 @@ def P(name: str, type_: str, required: bool = False, default: Any = None, desc: 
     return Param(name=name, type=type_, required=required, default=default, desc=desc)
 
 
-NOT_QQ = "微信 PC 客户端不提供对应接口"
-NOT_YET = "尚未接入，见 docs/wip.md"
+NOT_QQ = "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md"
+NEEDS_DESKTOP = "尚未验证微信桌面端的目标定位、操作权限与结果确认，见 docs/wip.md"
+FORWARD_READ_ONLY = "仅支持用 get_forward_msg 读取聊天记录，尚未接通合并转发发送"
+POKE_UNVERIFIED = "拍一拍的头像定位与双击效果待真机验证，见 docs/needs-user.md"
+CLIENT_FEATURE = "此功能由机器人客户端或独立服务处理，见 docs/wip.md"
+
+_HISTORY_PARAMS = (
+    P("count", "int", default=20, desc="每页最多 100 条，先分页再筛选"),
+    P(
+        "before_message_id",
+        "int",
+        desc="取此消息之前的一页，不含该条；首轮省略，续查传上页的 next_before_message_id",
+    ),
+    P("keyword", "string", desc="只筛选本页的消息文本；本页无匹配时仍可能有下一页"),
+)
 
 ACTIONS: tuple[Action, ...] = (
     # ---------------------------------------------------------------- 信息
@@ -231,21 +244,15 @@ ACTIONS: tuple[Action, ...] = (
     Action(
         name="get_group_msg_history",
         category=CAT_MESSAGE,
-        summary="拉取群聊历史消息",
-        params=(
-            P("group_id", "id", required=True),
-            P("count", "int", default=20, desc="最多 100 条"),
-        ),
+        summary="拉取群聊历史消息，返回 messages 和 next_before_message_id（末页为 null）",
+        params=(P("group_id", "id", required=True), *_HISTORY_PARAMS),
         read_only=True,
     ),
     Action(
         name="get_friend_msg_history",
         category=CAT_MESSAGE,
-        summary="拉取私聊历史消息",
-        params=(
-            P("user_id", "id", required=True),
-            P("count", "int", default=20, desc="最多 100 条"),
-        ),
+        summary="拉取私聊历史消息，返回 messages 和 next_before_message_id（末页为 null）",
+        params=(P("user_id", "id", required=True), *_HISTORY_PARAMS),
         read_only=True,
     ),
     Action(
@@ -257,7 +264,7 @@ ACTIONS: tuple[Action, ...] = (
             P("messages", "list", required=True),
         ),
         implemented=False,
-        wip=f"{NOT_YET}（微信没有可由外部构造的合并转发入口）",
+        wip=FORWARD_READ_ONLY,
     ),
     Action(
         name="send_private_forward_msg",
@@ -268,16 +275,16 @@ ACTIONS: tuple[Action, ...] = (
             P("messages", "list", required=True),
         ),
         implemented=False,
-        wip=f"{NOT_YET}（微信没有可由外部构造的合并转发入口）",
+        wip=FORWARD_READ_ONLY,
     ),
     Action(
         name="get_forward_msg",
         category=CAT_MESSAGE,
-        summary="展开合并转发内容",
-        params=(P("message_id", "string", required=True),),
+        summary="展开收到的合并转发，逐条内容见 messages",
+        params=(
+            P("id", "string", required=True, desc="聊天记录卡片的 Flandora message_id，传字符串"),
+        ),
         read_only=True,
-        implemented=False,
-        wip=NOT_YET,
     ),
     Action(
         name="set_msg_emoji_like",
@@ -285,13 +292,13 @@ ACTIONS: tuple[Action, ...] = (
         summary="给消息贴表情回应",
         params=(P("message_id", "int", required=True), P("emoji_id", "string", required=True)),
         implemented=False,
-        wip=NOT_QQ,
+        wip=NEEDS_DESKTOP,
     ),
     # ---------------------------------------------------------------- 好友
     Action(
         name="get_friend_list",
         category=CAT_FRIEND,
-        summary="获取好友列表（通讯录里的好友；群聊用 get_group_list，公众号与文件传输助手另有动作）",
+        summary="获取通讯录里的好友列表，不含群聊、公众号和文件传输助手",
         read_only=True,
     ),
     Action(
@@ -322,7 +329,7 @@ ACTIONS: tuple[Action, ...] = (
         summary="删除好友",
         params=(P("user_id", "id", required=True),),
         implemented=False,
-        wip=NOT_QQ,
+        wip=NEEDS_DESKTOP,
     ),
     Action(
         name="set_friend_remark",
@@ -330,7 +337,7 @@ ACTIONS: tuple[Action, ...] = (
         summary="设置好友备注",
         params=(P("user_id", "id", required=True), P("remark", "string", required=True)),
         implemented=False,
-        wip=NOT_QQ,
+        wip=NEEDS_DESKTOP,
     ),
     # ---------------------------------------------------------------- 群信息
     Action(
@@ -343,7 +350,7 @@ ACTIONS: tuple[Action, ...] = (
     Action(
         name="get_group_info",
         category=CAT_GROUP_INFO,
-        summary="获取群资料（群名与成员数来自本地库）",
+        summary="获取本机群资料，含群名、成员数和当前群公告 announcement",
         params=(P("group_id", "id", required=True),),
         read_only=True,
     ),
@@ -401,7 +408,7 @@ ACTIONS: tuple[Action, ...] = (
             P("reject_add_request", "bool", default=False),
         ),
         implemented=False,
-        wip=NOT_QQ,
+        wip=NEEDS_DESKTOP,
     ),
     Action(
         name="set_group_ban",
@@ -433,7 +440,7 @@ ACTIONS: tuple[Action, ...] = (
             P("enable", "bool", default=True),
         ),
         implemented=False,
-        wip=NOT_QQ,
+        wip=NEEDS_DESKTOP,
     ),
     Action(
         name="set_group_card",
@@ -453,7 +460,7 @@ ACTIONS: tuple[Action, ...] = (
         summary="修改群名",
         params=(P("group_id", "id", required=True), P("group_name", "string", required=True)),
         implemented=False,
-        wip=NOT_QQ,
+        wip=NEEDS_DESKTOP,
     ),
     Action(
         name="set_group_leave",
@@ -461,7 +468,7 @@ ACTIONS: tuple[Action, ...] = (
         summary="退出群聊或解散群",
         params=(P("group_id", "id", required=True), P("is_dismiss", "bool", default=False)),
         implemented=False,
-        wip=NOT_QQ,
+        wip=NEEDS_DESKTOP,
     ),
     Action(
         name="set_group_special_title",
@@ -502,7 +509,7 @@ ACTIONS: tuple[Action, ...] = (
             P("remark", "string", default=""),
         ),
         implemented=False,
-        wip=NOT_QQ,
+        wip=NEEDS_DESKTOP,
     ),
     Action(
         name="set_group_add_request",
@@ -515,7 +522,7 @@ ACTIONS: tuple[Action, ...] = (
             P("reason", "string", default=""),
         ),
         implemented=False,
-        wip=NOT_QQ,
+        wip=NEEDS_DESKTOP,
     ),
     # ---------------------------------------------------------------- 扩展
     Action(
@@ -527,7 +534,7 @@ ACTIONS: tuple[Action, ...] = (
             P("group_id", "id", default=0, desc="0 表示私聊窗口"),
         ),
         implemented=False,
-        wip="拍一拍要双击成员头像，UIA 无法稳定定位头像；见 docs/needs-user.md",
+        wip=POKE_UNVERIFIED,
     ),
     Action(
         name="friend_poke",
@@ -535,7 +542,7 @@ ACTIONS: tuple[Action, ...] = (
         summary="拍一拍好友（私聊形态）",
         params=(P("user_id", "id", required=True),),
         implemented=False,
-        wip="拍一拍要双击成员头像，UIA 无法稳定定位头像；见 docs/needs-user.md",
+        wip=POKE_UNVERIFIED,
     ),
     Action(
         name="set_essence_msg",
@@ -565,11 +572,9 @@ ACTIONS: tuple[Action, ...] = (
     Action(
         name="get_recent_contact",
         category=CAT_EXTEND,
-        summary="获取最近会话列表",
-        params=(P("count", "int", default=10),),
+        summary="获取最近会话列表，按最后活跃时间倒序返回",
+        params=(P("count", "int", default=10, desc="最多 100 条"),),
         read_only=True,
-        implemented=False,
-        wip=NOT_YET,
     ),
     Action(
         name="set_online_status",
@@ -594,7 +599,7 @@ ACTIONS: tuple[Action, ...] = (
         params=(P("image", "string", required=True),),
         read_only=True,
         implemented=False,
-        wip=NOT_QQ,
+        wip=CLIENT_FEATURE,
     ),
     Action(
         name="translate_en2zh",
@@ -606,7 +611,7 @@ ACTIONS: tuple[Action, ...] = (
         ),
         read_only=True,
         implemented=False,
-        wip=NOT_QQ,
+        wip=CLIENT_FEATURE,
     ),
 )
 
@@ -659,8 +664,14 @@ def _coerce(kind: str, value):
     """
     if kind == "int" and isinstance(value, str):
         text = value.strip()
-        if text.lstrip("+-").isdigit():
-            return int(text)
+        digits = text[1:] if text.startswith(("+", "-")) else text
+        # 即使进程放宽了十进制转换限制，协议参数仍按 Python 的默认上限校验。
+        if len(digits) <= sys.int_info.default_max_str_digits and digits.isdecimal():
+            try:
+                return int(text)
+            except ValueError:
+                # 运行时也可能设了更低的上限，留给参数校验统一报错。
+                return value
     return value
 
 

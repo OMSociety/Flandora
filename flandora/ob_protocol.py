@@ -24,11 +24,13 @@ from . import (
     config,
     file_share,
     ob_ids,
+    ob_inbound,
     ob_segments,
     ob_store,
     send_plan,
 )
 from .domain import send as domain_send
+from .domain.content import EMOJI_PLACEHOLDER, IMAGE_PLACEHOLDER
 from .domain.message import (
     Emoji,
     Face,
@@ -36,6 +38,7 @@ from .domain.message import (
     Image,
     Mention,
     Message,
+    QuoteRef,
     Reply,
     Segment,
     Text,
@@ -45,6 +48,7 @@ from .domain.message import (
 from .domain.send import MentionTarget, SendStatus
 from .ob_network import broadcast as push_event_broadcast
 from .runtime import RUNTIME, events
+from .wx_store import is_official_username
 
 log = logging.getLogger("flandora")
 
@@ -291,7 +295,7 @@ async def _handle_ob_api(data: dict):
             elif outcome.status is SendStatus.FAILED:
                 reason = _sender_error()
                 failures.append(f"{outcome.label}发送失败" + (f"（{reason}）" if reason else ""))
-                log.error(f"[OB11] {outcome.label}发送失败（消息未真正发出）: {contact}")
+                log.error("[OB11] %s发送失败或未获确认: %s", outcome.label, contact)
             else:
                 failures.append(outcome.text)
                 log.warning(f"[OB11] 段未发送：{outcome.text}")
@@ -305,13 +309,13 @@ async def _handle_ob_api(data: dict):
             # 由回读本地库时补上（见 bridge_core 的 _bind_outgoing_server）。
             _archive_sent(message_id, contact_handle, is_group, outcomes)
 
-        # 一段都没发出去时必须回报失败，否则调用方会以为消息已送达并把它记进上下文。
+        # 没有得到发送确认时必须回报失败，不能让调用方将其当作已送达。
         if not sent_count:
             if failures:
                 resp_data["status"] = "failed"
                 resp_data["retcode"] = action_catalog.RETCODE_INTERNAL
-                resp_data["message"] = "消息未发送：" + "；".join(failures)
-                log.error(f"[OB11] 消息未发出 [{contact}]：{failures}")
+                resp_data["message"] = "消息发送失败或未获确认：" + "；".join(failures)
+                log.error("[OB11] 消息发送失败或未获确认 [%s]：%s", contact, failures)
             elif skipped:
                 resp_data["status"] = "failed"
                 resp_data["retcode"] = action_catalog.RETCODE_NOT_IMPLEMENTED
@@ -421,7 +425,10 @@ async def _handle_ob_api(data: dict):
                 action_catalog.RETCODE_NOT_FOUND,
                 echo,
             )
-        resp_data["data"] = _group_object(found)
+        resp_data["data"] = {
+            **_group_object(found),
+            "announcement": found.get("announcement") or "",
+        }
 
     elif action == "get_group_list":
         rows = await asyncio.to_thread(_groups_roster)
@@ -503,24 +510,23 @@ async def _handle_ob_api(data: dict):
             )
         resp_data["data"] = event
 
-    elif action in ("get_group_msg_history", "get_friend_msg_history"):
-        # 从微信本地库拉取聊天历史（插件可主动读取上下文）
-        is_g = action == "get_group_msg_history"
-        key = "group_id" if is_g else "user_id"
-        target = params.get(key)
-        handle = ob_ids.resolve_handle(target)
-        if not handle:
-            return _failure(
-                f"未知的 {key}：{target}（这个 ID 不是 Flandora 分配过的会话）",
-                action_catalog.RETCODE_NOT_FOUND,
-                echo,
-            )
+    elif action in (
+        "get_recent_contact",
+        "get_forward_msg",
+        "get_group_msg_history",
+        "get_friend_msg_history",
+    ):
         try:
-            count = int(params.get("count", 20) or 20)
-        except (TypeError, ValueError):
-            count = 20
-        msgs = await asyncio.to_thread(_fetch_history_ob, handle, is_g, count)
-        resp_data["data"] = {"messages": msgs}
+            resp_data["data"] = await asyncio.to_thread(_query_messages, action, params)
+        except _QueryNotFound as exc:
+            return _failure(str(exc), action_catalog.RETCODE_NOT_FOUND, echo)
+        except _QueryParamError as exc:
+            return _failure(str(exc), action_catalog.RETCODE_BAD_PARAM, echo)
+        except Exception:
+            log.exception("[OB11] 本地消息查询失败：%s", action)
+            return _failure(
+                "本地消息查询失败，请检查收件源状态", action_catalog.RETCODE_INTERNAL, echo
+            )
 
     else:
         # 走到这里说明动作目录登记为「已实现」，派发链却没有对应分支——
@@ -1094,73 +1100,201 @@ def make_poke_event(
     return event
 
 
-def _history_message_id(talker: str, local_id) -> int:
-    """历史消息的 message_id：有本地行号就复用，没有就现发一个。"""
-    try:
-        lid = int(local_id or 0)
-    except (TypeError, ValueError):
-        lid = 0
-    if lid > 0:
-        return ob_ids.ensure_message_id(talker, lid)
-    return ob_ids.allocate_message_id(talker)
+class _QueryNotFound(Exception):
+    pass
 
 
-def _fetch_history_ob(talker: str, is_group: bool, count: int) -> list:
-    """从微信本地库取会话历史，转换为 OneBot v11 消息格式列表。
+class _QueryParamError(Exception):
+    pass
 
-    ``talker`` 是微信会话原始标识（wxid 或 ``xxx@chatroom``）；返回的 user_id /
-    group_id 与实时事件一样走 ID 层，因此客户端拿到的是同一套整数 ID。
-    在线程池中执行（asyncio.to_thread）。失败返回空列表，不抛异常。
-    """
-    out = []
-    if not talker:
-        return out
-    count = max(1, min(count, 100))
 
-    store = RUNTIME.store
+def _query_store():
+    store = _store()
     if store is None:
-        log.warning(f"[OB11] 收件源尚未就绪，历史拉取跳过 (talker={talker})")
-        return out
+        raise RuntimeError("收件源尚未就绪")
+    return store
 
-    # 复用 bridge 实例的成员昵称缓存（没有则用 wxid 兜底）
-    names: dict[str, str] = {}
-    bridge = RUNTIME.bridge
-    if bridge is not None:
+
+def _local_message(mid: int) -> dict:
+    if not 0 < mid < 2**63:
+        raise _QueryParamError("消息号必须是正的 64 位有符号整数")
+    row = ob_ids.message_ids().lookup(mid)
+    if not row or not row["local_id"]:
+        raise _QueryNotFound("消息号未关联本地消息")
+    return row
+
+
+def _query_messages(action: str, params: dict) -> dict | list:
+    if action == "get_recent_contact":
+        return _recent_contacts(_query_store(), max(1, min(params.get("count") or 10, 100)))
+    if action == "get_forward_msg":
+        raw = params["id"].strip()
+        if not raw.isdecimal() or len(raw) > 19:
+            raise _QueryParamError("id 应为合并记录的十进制消息号")
+        row = _local_message(int(raw))
         try:
-            names = bridge.resolve_names(talker)
-        except Exception as e:  # noqa: BLE001
-            log.warning(f"[OB11] 读取成员名册失败 (talker={talker}): {e}")
-            names = {}
+            items = _query_store().forward_items(row["talker"], row["local_id"])
+        except ValueError as exc:
+            raise _QueryParamError("合并记录超出可展开范围") from exc
+        if not items:
+            raise _QueryNotFound("本地未找到可展开的合并记录")
+        # 转发卡片只有显示名，不能按名字给发言人分配账号 ID。
+        return {
+            "messages": [
+                {"sender": {"nickname": name}, "content": [ob_segments.text_segment(body)]}
+                for name, body in items
+            ]
+        }
 
-    group_id = ob_ids.contact_id(talker) if is_group else 0
-    try:
-        for m in store.recent_messages(talker, limit=count):
-            text = (m.get("text") or "").strip()
-            if not text:
-                continue
-            if m.get("outgoing"):
-                uid = ob_ids.SELF.user_id()
-                nick = _resolve_self_name()
-            else:
-                sender_wxid = m.get("sender") or ""
-                uid = ob_ids.contact_id(sender_wxid) if sender_wxid else 0
-                nick = names.get(sender_wxid) or sender_wxid or "未知"
-            msg = {
-                "time": m.get("create_time", 0) or 0,
-                "message_type": "group" if is_group else "private",
-                "message_id": _history_message_id(talker, m.get("local_id")),
-                "user_id": uid,
-                "sender": {"user_id": uid, "nickname": nick},
-                "raw_message": text,
-                "message": [{"type": "text", "data": {"text": text}}],
+    group = action == "get_group_msg_history"
+    key = "group_id" if group else "user_id"
+    handle = ob_ids.resolve_handle(params[key])
+    if not handle or handle.endswith("@chatroom") != group:
+        raise _QueryNotFound(f"未知的 {key} 或会话类型不符")
+    before = None
+    if params.get("before_message_id") is not None:
+        row = _local_message(params["before_message_id"])
+        if row["talker"] != handle:
+            raise _QueryNotFound("当前会话中没有该游标")
+        before = row["local_id"]
+    count = max(1, min(params.get("count") or 20, 100))
+    rows = _query_store().recent_messages(handle, limit=count + 1, before_local_id=before)
+    # 游标跟随扫描窗口而非命中行，整页都不含关键词时也能继续往前翻。
+    page = rows[-count:]
+    messages, first_id = _history_messages(handle, group, page, params.get("keyword") or "")
+    return {"messages": messages, "next_before_message_id": first_id if len(rows) > count else None}
+
+
+def _recent_contacts(store, count: int) -> list:
+    names = store.display_names()
+    result = []
+    for session in store.sessions():
+        handle = session["username"]
+        if (
+            not handle
+            or session.get("is_hidden")
+            or is_official_username(handle)
+            or handle == store.my_wxid
+        ):
+            continue
+        group = session["is_group"]
+        summary = session.get("summary") or ""
+        result.append(
+            {
+                "message_type": "group" if group else "private",
+                "group_id" if group else "user_id": ob_ids.contact_id(handle),
+                "group_name" if group else "nickname": names.get(handle) or handle,
+                "last_time": int(session.get("last_timestamp") or 0),
+                "unread_count": int(session.get("unread") or 0),
+                "summary": summary if isinstance(summary, str) else "",
             }
-            if is_group:
-                msg["group_id"] = group_id
-            out.append(msg)
-        log.info(f"[OB11] 历史拉取 {talker}: {len(out)} 条")
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"[OB11] 拉取历史失败 (talker={talker}): {e}")
-    return out
+        )
+        if len(result) == count:
+            break
+    return result
+
+
+def _history_media(mid: int, kind: str) -> dict | None:
+    """只复用仍可取件的登记，不根据历史正文或存档路径重新开放文件。"""
+    expected = {
+        "image": "image",
+        "emoji": "image",
+        "voice": "record",
+        "video": "video",
+        "file": "file",
+    }.get(kind)
+    if not expected:
+        return None
+    event = ob_store.message_store().get(mid)
+    if not event:
+        return None
+    for seg in ob_segments.normalize_message(event.get("message", [])):
+        if seg["type"] != expected:
+            continue
+        registered = file_share.lookup(seg["data"].get("file_id", ""))
+        if not registered:
+            continue
+        path, name = registered
+        if kind == "file":
+            return to_segment_dict(File(path=path, name=name))
+        cls = {"image": Image, "emoji": Emoji, "voice": Voice, "video": Video}[kind]
+        return to_segment_dict(cls(path=path))
+    return None
+
+
+def _history_messages(
+    talker: str, group: bool, rows: list, keyword: str
+) -> tuple[list, int | None]:
+    bridge = RUNTIME.bridge
+    names = bridge.resolve_names(talker) if bridge else {}
+    group_id = ob_ids.contact_id(talker) if group else 0
+    messages = []
+    page_ids = {}
+    first_id = None
+
+    def quoted_id(server_id):
+        if server_id in page_ids:
+            return page_ids[server_id]
+        mid = ob_ids.message_by_server(server_id)
+        source = ob_ids.message_ids().lookup(mid) if mid else None
+        return mid if source and source["talker"] == talker else None
+
+    for row in rows:
+        server_id = str(row.get("server_id") or "")
+        mid = ob_ids.ensure_message_id(
+            talker,
+            row["local_id"],
+            server_id=server_id,
+            outgoing=bool(row.get("outgoing")),
+            history=True,
+        )
+        if first_id is None:
+            first_id = mid
+        if server_id and server_id != "0":
+            page_ids[server_id] = mid
+        kind = row.get("kind")
+        text = {"image": IMAGE_PLACEHOLDER, "emoji": EMOJI_PLACEHOLDER}.get(
+            kind, row.get("text") or ""
+        )
+        if keyword not in text:
+            continue
+        media = _history_media(mid, kind)
+        segments = []
+        server_id = (row.get("quote") or {}).get("server_id")
+        if server_id and server_id != "0":
+            segments.append(ob_inbound.reply_segment(QuoteRef(str(server_id)), quoted_id))
+        if not media or kind == "file":
+            segments.extend(
+                ob_inbound.split_mentions(
+                    text, lambda name: ob_inbound.resolve_from_names(names, name)
+                )
+            )
+        rendered = [to_segment_dict(segment) for segment in segments]
+        if media:
+            rendered.append(media)
+        if not rendered:
+            continue
+        if row.get("outgoing"):
+            uid, nick = ob_ids.SELF.user_id(), _resolve_self_name()
+        else:
+            sender = row.get("sender") or ""
+            uid = ob_ids.contact_id(sender) if sender else 0
+            nick = names.get(sender) or sender or "未知"
+        msg = {
+            "time": row.get("create_time") or 0,
+            "message_type": "group" if group else "private",
+            "message_id": mid,
+            "user_id": uid,
+            "sender": {"user_id": uid, "nickname": nick},
+            "raw_message": ob_segments.segments_to_cq(rendered),
+            "message": rendered,
+        }
+        if group:
+            msg["group_id"] = group_id
+        if row.get("card"):
+            msg["card"] = row["card"]
+        messages.append(msg)
+    return messages, first_id
 
 
 def _sender_error() -> str:

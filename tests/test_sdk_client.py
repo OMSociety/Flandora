@@ -205,6 +205,23 @@ def test_ws_send_by_handle_keeps_the_handle(bridge):
     assert bridge.received[-1]["params"]["group_id"] == "50071592949@chatroom"
 
 
+def test_query_helpers_send_only_selected_filters(bridge):
+    with FlandoraWS(f"ws://127.0.0.1:{bridge.port}", timeout=5) as client:
+        client.get_recent_contact()
+        client.get_forward_msg(72)
+        client.get_group_msg_history(" 123@chatroom ", 5, before_message_id=72, keyword="通知")
+        client.get_friend_msg_history(42)
+    assert [(p["action"], p["params"]) for p in bridge.received] == [
+        ("get_recent_contact", {"count": 10}),
+        ("get_forward_msg", {"id": "72"}),
+        (
+            "get_group_msg_history",
+            {"group_id": "123@chatroom", "count": 5, "before_message_id": 72, "keyword": "通知"},
+        ),
+        ("get_friend_msg_history", {"user_id": 42, "count": 20}),
+    ]
+
+
 def test_ws_connect_refused_is_transport_error():
     client = FlandoraWS("ws://127.0.0.1:1", timeout=0.5)
     with pytest.raises(TransportError):

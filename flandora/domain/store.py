@@ -33,8 +33,13 @@ class Store(Protocol):
     ) -> list[dict[str, Any]]:
         """某个会话里 ``local_id`` 之后的消息；``after_local_id=0`` 取最新一批。"""
 
-    def recent_messages(self, username: str, limit: int = 20) -> list[dict[str, Any]]:
-        """某个会话最近的消息（历史查询用，与增量轮询无关）。"""
+    def recent_messages(
+        self, username: str, limit: int = 20, *, before_local_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """同一会话游标之前的最近一页，按 local_id 升序，不含游标行。"""
+
+    def forward_items(self, username: str, local_id: int) -> list[tuple[str, str]]:
+        """指定会话与行的合并记录（发言人、内容）；缺失返回空表，超限抛 ValueError。"""
 
     def contacts(self) -> list[dict[str, Any]]:
         """联系人名册（好友、公众号、已删好友都过滤掉）。"""

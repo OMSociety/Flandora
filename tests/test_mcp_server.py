@@ -84,6 +84,8 @@ def test_list_actions_can_filter_by_category_and_implementation():
     )
     payload = json.loads(done["result"]["content"][0]["text"])
     assert payload["actions"] and all(a["implemented"] for a in payload["actions"])
+    reads = {a["name"] for a in payload["actions"] if a["readOnly"]}
+    assert {"get_recent_contact", "get_forward_msg"} <= reads
 
 
 def test_get_action_carries_wip_reason_for_unimplemented():
@@ -141,6 +143,20 @@ def test_query_action_refuses_write_actions():
     )
     assert response["result"]["isError"] is True
     assert "只读" in response["result"]["content"][0]["text"]
+
+
+def test_docs_mode_refuses_direct_queries_even_with_endpoint(monkeypatch):
+    def unexpected_call(*args):
+        raise AssertionError("docs 模式不能请求桥接")
+
+    monkeypatch.setattr(server.client, "call", unexpected_call)
+    response = rpc(
+        make_config("docs", endpoint="http://127.0.0.1:1/"),
+        "tools/call",
+        {"name": "query_action", "arguments": {"action": "get_recent_contact"}},
+    )
+    assert response["result"]["isError"] is True
+    assert "docs 模式" in response["result"]["content"][0]["text"]
 
 
 def test_unknown_tool_and_unknown_method():

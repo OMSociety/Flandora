@@ -97,6 +97,17 @@ def _contact(value: int | str) -> int | str:
     return str(value).strip()
 
 
+def _history_params(
+    count: int, before_message_id: int | None, keyword: str | None
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"count": count}
+    if before_message_id is not None:
+        params["before_message_id"] = before_message_id
+    if keyword is not None:
+        params["keyword"] = keyword
+    return params
+
+
 class _Actions:
     """放在客户端上的便捷方法；真正干活的是 `self.call`。"""
 
@@ -135,6 +146,40 @@ class _Actions:
 
     def get_msg(self, message_id: int) -> dict[str, Any]:
         return self.call("get_msg", message_id=int(message_id))
+
+    def get_recent_contact(self, count: int = 10) -> list[dict[str, Any]]:
+        return self.call("get_recent_contact", count=count)
+
+    def get_forward_msg(self, id: str | int) -> dict[str, Any]:
+        return self.call("get_forward_msg", id=str(id))
+
+    def get_group_msg_history(
+        self,
+        group_id: int | str,
+        count: int = 20,
+        *,
+        before_message_id: int | None = None,
+        keyword: str | None = None,
+    ) -> dict[str, Any]:
+        return self.call(
+            "get_group_msg_history",
+            group_id=_contact(group_id),
+            **_history_params(count, before_message_id, keyword),
+        )
+
+    def get_friend_msg_history(
+        self,
+        user_id: int | str,
+        count: int = 20,
+        *,
+        before_message_id: int | None = None,
+        keyword: str | None = None,
+    ) -> dict[str, Any]:
+        return self.call(
+            "get_friend_msg_history",
+            user_id=_contact(user_id),
+            **_history_params(count, before_message_id, keyword),
+        )
 
 
 class FlandoraHttp(_Actions):

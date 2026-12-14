@@ -177,6 +177,7 @@ def test_group_info_and_member_info(tmp_path, monkeypatch, isolated_ids):
     assert info["status"] == "ok"
     assert info["data"]["group_name"] == "测试群"
     assert info["data"]["member_count"] == 3
+    assert info["data"]["announcement"] == "今晚八点开会"
 
     uid = ob_ids.contact_id("wxid_zhangsan")
     member = _call(

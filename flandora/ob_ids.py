@@ -183,23 +183,45 @@ class MessageIds:
         *,
         server_id: str = "",
         outgoing: bool = False,
+        history: bool = False,
     ) -> int:
-        """按 (会话, 本地行号) 取已有 ID，没有就分配。同一行永远只对应一个 ID。"""
+        """按 (会话, 本地行号) 发号；历史查询只能复用已绑定的服务端号。"""
         if not isinstance(talker, str) or not talker:
             raise ValueError("会话标识必须是非空字符串")
         if not isinstance(local_id, int) or isinstance(local_id, bool):
             raise ValueError("本地行号必须是整数")
         with self._lock:
             row = self._conn.execute(
-                "SELECT message_id FROM msg_ids WHERE talker = ? AND local_id = ?",
+                "SELECT message_id, server_id FROM msg_ids WHERE talker = ? AND local_id = ?",
                 (talker, local_id),
             ).fetchone()
             if row is not None:
+                # 历史查询可能先于收件轮询分配行号，实时入站时才知道可回查的服务端号。
+                if not history and server_id and server_id != "0" and not row["server_id"]:
+                    self._conn.execute(
+                        "UPDATE msg_ids SET server_id = ? WHERE message_id = ?",
+                        (server_id, row["message_id"]),
+                    )
+                    self._conn.commit()
                 return int(row["message_id"])
+            if outgoing and server_id and server_id != "0":
+                # 发送动作先返回消息号，微信落库后才能用同会话的服务端号补齐行号。
+                matches = self._conn.execute(
+                    "SELECT message_id FROM msg_ids WHERE talker = ? AND outgoing = 1"
+                    " AND server_id = ? AND server_id != '' AND local_id IS NULL LIMIT 2",
+                    (talker, server_id),
+                ).fetchall()
+                if len(matches) == 1:
+                    mid = int(matches[0]["message_id"])
+                    self._conn.execute(
+                        "UPDATE msg_ids SET local_id = ? WHERE message_id = ?", (local_id, mid)
+                    )
+                    self._conn.commit()
+                    return mid
             cur = self._conn.execute(
                 "INSERT INTO msg_ids (talker, local_id, server_id, outgoing, created)"
                 " VALUES (?, ?, ?, ?, ?)",
-                (talker, local_id, server_id, int(bool(outgoing)), time.time()),
+                (talker, local_id, "" if history else server_id, int(bool(outgoing)), time.time()),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -257,7 +279,7 @@ class MessageIds:
         with self._lock:
             row = self._conn.execute(
                 "SELECT message_id FROM msg_ids"
-                " WHERE talker = ? AND outgoing = 1 AND server_id = ''"
+                " WHERE talker = ? AND outgoing = 1 AND local_id IS NULL AND server_id = ''"
                 " AND ABS(created - ?) <= ?"
                 " ORDER BY message_id ASC LIMIT 1",
                 (talker, when, max(0.0, float(tolerance))),

@@ -78,6 +78,13 @@ def test_numeric_string_is_taken_as_int():
     assert params["message_id"] == 402
 
 
+def test_invalid_integer_strings_are_validation_errors():
+    for value in ("+-1", "²", "9" * 5000):
+        params = {"before_message_id": value, "group_id": 7}
+        errors = action_catalog.validate_params("get_group_msg_history", params)
+        assert errors and "before_message_id" in errors[0]
+
+
 def test_empty_message_is_refused():
     """空消息没有可发送的内容，必须报错而不是回一个空成功的 message_id。"""
     resp = _call({"action": "send_private_msg", "params": {"user_id": 1, "message": []}})

@@ -284,7 +284,7 @@
     {
       "name": "get_group_msg_history",
       "category": "消息",
-      "summary": "拉取群聊历史消息",
+      "summary": "拉取群聊历史消息，返回 messages 和 next_before_message_id（末页为 null）",
       "readOnly": true,
       "implemented": true,
       "wip": "",
@@ -301,14 +301,28 @@
           "type": "int",
           "required": false,
           "default": 20,
-          "desc": "最多 100 条"
+          "desc": "每页最多 100 条，先分页再筛选"
+        },
+        {
+          "name": "before_message_id",
+          "type": "int",
+          "required": false,
+          "default": null,
+          "desc": "取此消息之前的一页，不含该条；首轮省略，续查传上页的 next_before_message_id"
+        },
+        {
+          "name": "keyword",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "desc": "只筛选本页的消息文本；本页无匹配时仍可能有下一页"
         }
       ]
     },
     {
       "name": "get_friend_msg_history",
       "category": "消息",
-      "summary": "拉取私聊历史消息",
+      "summary": "拉取私聊历史消息，返回 messages 和 next_before_message_id（末页为 null）",
       "readOnly": true,
       "implemented": true,
       "wip": "",
@@ -325,7 +339,21 @@
           "type": "int",
           "required": false,
           "default": 20,
-          "desc": "最多 100 条"
+          "desc": "每页最多 100 条，先分页再筛选"
+        },
+        {
+          "name": "before_message_id",
+          "type": "int",
+          "required": false,
+          "default": null,
+          "desc": "取此消息之前的一页，不含该条；首轮省略，续查传上页的 next_before_message_id"
+        },
+        {
+          "name": "keyword",
+          "type": "string",
+          "required": false,
+          "default": null,
+          "desc": "只筛选本页的消息文本；本页无匹配时仍可能有下一页"
         }
       ]
     },
@@ -335,7 +363,7 @@
       "summary": "发送群聊合并转发",
       "readOnly": false,
       "implemented": false,
-      "wip": "尚未接入，见 docs/wip.md（微信没有可由外部构造的合并转发入口）",
+      "wip": "仅支持用 get_forward_msg 读取聊天记录，尚未接通合并转发发送",
       "params": [
         {
           "name": "group_id",
@@ -359,7 +387,7 @@
       "summary": "发送私聊合并转发",
       "readOnly": false,
       "implemented": false,
-      "wip": "尚未接入，见 docs/wip.md（微信没有可由外部构造的合并转发入口）",
+      "wip": "仅支持用 get_forward_msg 读取聊天记录，尚未接通合并转发发送",
       "params": [
         {
           "name": "user_id",
@@ -380,17 +408,17 @@
     {
       "name": "get_forward_msg",
       "category": "消息",
-      "summary": "展开合并转发内容",
+      "summary": "展开收到的合并转发，逐条内容见 messages",
       "readOnly": true,
-      "implemented": false,
-      "wip": "尚未接入，见 docs/wip.md",
+      "implemented": true,
+      "wip": "",
       "params": [
         {
-          "name": "message_id",
+          "name": "id",
           "type": "string",
           "required": true,
           "default": null,
-          "desc": ""
+          "desc": "聊天记录卡片的 Flandora message_id，传字符串"
         }
       ]
     },
@@ -400,7 +428,7 @@
       "summary": "给消息贴表情回应",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "尚未验证微信桌面端的目标定位、操作权限与结果确认，见 docs/wip.md",
       "params": [
         {
           "name": "message_id",
@@ -421,7 +449,7 @@
     {
       "name": "get_friend_list",
       "category": "好友",
-      "summary": "获取好友列表（通讯录里的好友；群聊用 get_group_list，公众号与文件传输助手另有动作）",
+      "summary": "获取通讯录里的好友列表，不含群聊、公众号和文件传输助手",
       "readOnly": true,
       "implemented": true,
       "wip": "",
@@ -467,7 +495,7 @@
       "summary": "给好友资料页点赞",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "user_id",
@@ -491,7 +519,7 @@
       "summary": "删除好友",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "尚未验证微信桌面端的目标定位、操作权限与结果确认，见 docs/wip.md",
       "params": [
         {
           "name": "user_id",
@@ -508,7 +536,7 @@
       "summary": "设置好友备注",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "尚未验证微信桌面端的目标定位、操作权限与结果确认，见 docs/wip.md",
       "params": [
         {
           "name": "user_id",
@@ -538,7 +566,7 @@
     {
       "name": "get_group_info",
       "category": "群信息",
-      "summary": "获取群资料（群名与成员数来自本地库）",
+      "summary": "获取本机群资料，含群名、成员数和当前群公告 announcement",
       "readOnly": true,
       "implemented": true,
       "wip": "",
@@ -599,7 +627,7 @@
       "summary": "查询剩余 @全体成员 次数",
       "readOnly": true,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -616,7 +644,7 @@
       "summary": "获取群荣誉（龙王、群聊之火等）",
       "readOnly": true,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -640,7 +668,7 @@
       "summary": "获取群系统消息（待处理入群邀请）",
       "readOnly": true,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": []
     },
     {
@@ -649,7 +677,7 @@
       "summary": "踢出群成员",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "尚未验证微信桌面端的目标定位、操作权限与结果确认，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -680,7 +708,7 @@
       "summary": "禁言群成员",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -711,7 +739,7 @@
       "summary": "全员禁言",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -735,7 +763,7 @@
       "summary": "设置或取消群管理员",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "尚未验证微信桌面端的目标定位、操作权限与结果确认，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -766,7 +794,7 @@
       "summary": "设置群名片",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -797,7 +825,7 @@
       "summary": "修改群名",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "尚未验证微信桌面端的目标定位、操作权限与结果确认，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -821,7 +849,7 @@
       "summary": "退出群聊或解散群",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "尚未验证微信桌面端的目标定位、操作权限与结果确认，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -845,7 +873,7 @@
       "summary": "设置群头衔",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -876,7 +904,7 @@
       "summary": "开启或关闭匿名聊天",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -900,7 +928,7 @@
       "summary": "禁言匿名成员",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -924,7 +952,7 @@
       "summary": "处理好友添加请求",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "尚未验证微信桌面端的目标定位、操作权限与结果确认，见 docs/wip.md",
       "params": [
         {
           "name": "flag",
@@ -955,7 +983,7 @@
       "summary": "处理入群请求或邀请",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "尚未验证微信桌面端的目标定位、操作权限与结果确认，见 docs/wip.md",
       "params": [
         {
           "name": "flag",
@@ -993,7 +1021,7 @@
       "summary": "拍一拍",
       "readOnly": false,
       "implemented": false,
-      "wip": "拍一拍要双击成员头像，UIA 无法稳定定位头像；见 docs/needs-user.md",
+      "wip": "拍一拍的头像定位与双击效果待真机验证，见 docs/needs-user.md",
       "params": [
         {
           "name": "user_id",
@@ -1017,7 +1045,7 @@
       "summary": "拍一拍好友（私聊形态）",
       "readOnly": false,
       "implemented": false,
-      "wip": "拍一拍要双击成员头像，UIA 无法稳定定位头像；见 docs/needs-user.md",
+      "wip": "拍一拍的头像定位与双击效果待真机验证，见 docs/needs-user.md",
       "params": [
         {
           "name": "user_id",
@@ -1034,7 +1062,7 @@
       "summary": "设为群精华消息",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "message_id",
@@ -1051,7 +1079,7 @@
       "summary": "移除群精华消息",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "message_id",
@@ -1068,7 +1096,7 @@
       "summary": "获取群精华消息列表",
       "readOnly": true,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "group_id",
@@ -1082,17 +1110,17 @@
     {
       "name": "get_recent_contact",
       "category": "扩展",
-      "summary": "获取最近会话列表",
+      "summary": "获取最近会话列表，按最后活跃时间倒序返回",
       "readOnly": true,
-      "implemented": false,
-      "wip": "尚未接入，见 docs/wip.md",
+      "implemented": true,
+      "wip": "",
       "params": [
         {
           "name": "count",
           "type": "int",
           "required": false,
           "default": 10,
-          "desc": ""
+          "desc": "最多 100 条"
         }
       ]
     },
@@ -1102,7 +1130,7 @@
       "summary": "设置在线状态",
       "readOnly": false,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": [
         {
           "name": "status",
@@ -1126,7 +1154,7 @@
       "summary": "获取当前在线终端",
       "readOnly": true,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "桥接未提供与该 OneBot 动作等价的微信接口，见 docs/wip.md",
       "params": []
     },
     {
@@ -1135,7 +1163,7 @@
       "summary": "图片文字识别",
       "readOnly": true,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "此功能由机器人客户端或独立服务处理，见 docs/wip.md",
       "params": [
         {
           "name": "image",
@@ -1152,7 +1180,7 @@
       "summary": "英译中",
       "readOnly": true,
       "implemented": false,
-      "wip": "微信 PC 客户端不提供对应接口",
+      "wip": "此功能由机器人客户端或独立服务处理，见 docs/wip.md",
       "params": [
         {
           "name": "words",

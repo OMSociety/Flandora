@@ -25,7 +25,7 @@ def handle(event):
 client.run_forever()
 ```
 
-用法、错误分类与已知边界见 [sdk/python/README.md](../sdk/python/README.md)。
+用 `get_recent_contact()` 查最近会话，`get_group_msg_history()` 和 `get_friend_msg_history()` 按页查本机历史，`get_forward_msg()` 展开收到的聊天记录卡片。群公告通过 `client.call("get_group_info", group_id=群号)` 取得。详见 [Python 查询示例](../sdk/python/README.md#查询会话与历史)和[协议说明](protocol.md#会话与历史查询)。
 
 ## MCP 服务
 
@@ -36,4 +36,4 @@ python -m pip install -e mcp\python
 python -m flandora_mcp.server --selftest
 ```
 
-客户端配置、三种模式与工具清单见 [mcp/python/README.md](../mcp/python/README.md)。
+在 `read` 或 `write` 模式下，向 `query_action` 传入动作名和参数，例如 `{"action":"get_recent_contact","params":{"count":5}}`。`docs` 模式不能查询会话和消息；查看动作定义不需要开放聊天记录。客户端配置、三种模式与工具清单见 [mcp/python/README.md](../mcp/python/README.md)。

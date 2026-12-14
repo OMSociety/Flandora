@@ -32,18 +32,43 @@
 
 | 分类 | 动作 |
 | --- | --- |
-| 消息 | `send_msg`、`send_private_msg`、`send_group_msg`、`get_msg`、`get_group_msg_history`、`get_friend_msg_history`、`get_group_file_url`、`get_private_file_url` |
+| 消息 | `send_msg`、`send_private_msg`、`send_group_msg`、`get_msg`、`get_forward_msg`、`get_group_msg_history`、`get_friend_msg_history`、`get_group_file_url`、`get_private_file_url` |
 | 信息 | `get_login_info`、`get_status`、`get_version_info`、`can_send_image`、`can_send_record`、`get_contact_id`、`get_contact_handle`、`get_contact_ids` |
 | 好友 | `get_friend_list`、`get_stranger_info`、`get_friend_info` |
 | 群 | `get_group_list`、`get_group_info`、`get_group_member_list`、`get_group_member_info` |
+| 扩展 | `get_recent_contact` |
 
 `user_id` / `group_id` 一类参数在目录里的类型写作 `id`：整数或微信标识都收（见上面的「ID 约定」）。
 
-名册类查询读的是微信本地库：好友列表只列好友（群聊、公众号、文件传输助手各有自己的动作），群成员带 `owner` / `member` 角色。本地库没有的字段（性别、年龄、入群时间、群容量）如实回 `unknown` / `0`，不猜。
+名册类查询读的是微信本地库：好友列表只列好友，群成员带 `owner` / `member` 角色。本地库没有的字段（性别、年龄、入群时间、群容量）如实回 `unknown` / `0`。`get_group_info(group_id)` 的 `announcement` 是本机同步到的当前群公告，取不到公告正文时为空字符串；`get_group_list` 不带此字段。
 
 `get_msg` 取的是 Flandora 存档过的消息——每条上报的事件、以及机器人自己发出去的消息，都在 `data/messages.db` 里留了副本，客户端可以用收到的 `message_id` 回查原文。存档不自动清理：`message_id` 是撤回、引用与取原文的长期凭据，静默回收会让老客户端的引用指向不存在的消息。
 
-微信 PC 客户端确实没有对应能力的动作（群管理、群文件、点赞等）返回 `failed` 并在 `message` 里写明原因，不会回一个空对象假装成功：
+### 会话与历史查询
+
+`get_recent_contact` 按最后活跃时间从新到旧返回会话数组，`count` 默认 10，最多 100。先排除隐藏会话、本人、公众号和系统通知等官方会话，再取指定条数；文件传输助手不属于官方会话。每项包含 `message_type`、`last_time`、`unread_count` 和 `summary`，群聊另带 `group_id`、`group_name`，私聊另带 `user_id`、`nickname`。
+
+`get_group_msg_history` 传 `group_id`，`get_friend_msg_history` 传 `user_id`。两者读取微信本地历史，和只查桥接存档的 `get_msg` 不同。历史里有消息号，不代表 `get_msg` 一定有这条消息的副本。
+
+1. 首次省略 `before_message_id`，取最新一页。`count` 默认 20，最多 100。页内 `data.messages` 从旧到新排列。
+2. 续查时把 `data.next_before_message_id` 原样传给同一会话的 `before_message_id`，取更早的一页，不含游标那条消息。末页游标为 `null`。
+3. 可选的 `keyword` 在取页后按字面筛选本页的消息文本，`%` 不作通配符。**空结果不代表已到末页**：只要还有游标，就能继续向前查。不要用最后一条命中的消息号代替游标。
+
+每条历史消息的 `message` 是段数组，`raw_message` 是相应的 CQ 码字符串。能定位成员的真提及还原为 `at`，否则保留文字。引用目标在本页前文或已在同一会话建立映射时，`reply.data.id` 为被引消息号；有引用服务端号但查不到目标时为 `0`。卡片另带 `card`，字段见[事件面](#事件面)。历史媒体只复用存档中当前仍能取件的登记，缺失或失效时以文本占位，不根据历史路径重新开放文件。
+
+### 展开聊天记录卡片
+
+把收到的聊天记录卡片本身的 `message_id` 转为十进制字符串，传给 `get_forward_msg` 的 `id`。例如 `{"action":"get_forward_msg","params":{"id":"72"}}`。回复中的 `data.messages` 按原顺序列出第一层条目：
+
+```json
+{"messages":[{"sender":{"nickname":"甲"},"content":[{"type":"text","data":{"text":"第一行\n第二行"}}]}]}
+```
+
+`sender.nickname` 来自卡片显示名，不推断账号 ID。文本保留换行，不按卡片预览截断；图片、文件和嵌套聊天记录等返回文字说明，不递归展开或下载附件。展开上限为 4 MiB 原文、1,000 个第一层条目，超限返回 `1400`。消息号未关联本地记录、不是聊天记录卡片或没有可展开内容时返回 `1406`。此动作只读，不能构造或发送合并转发。
+
+### 返回码
+
+已登记但未接通的动作返回 `failed` 并在 `message` 里写明原因：
 
 | `retcode` | 含义 |
 | --- | --- |
@@ -57,12 +82,12 @@
 
 ## 消息段
 
-发送方向按段类型分派，每一段要么真的发出去，要么在响应里留下原因，没有静默跳过的分支：
+发送方向按段类型分派。发送成功表示桥接在本机微信中确认了本次发送，不是接收方的送达回执。结果不明时桥接不自动重发，调用方应先核对会话再决定是否重试。
 
 | 段类型 | 发送 | 说明 |
 | --- | --- | --- |
-| `text` | 支持 | 逐字符投递并回读校验，回显不符会清空重打；正文里带 emoji 这类非 BMP 字符时改走剪贴板粘贴 |
-| `at` | 群内支持 | 走成员选择弹层：输入 `@`、按昵称筛选、点中唯一匹配项；弹层认不出来就清空输入框并返回失败。`@全体成员` 直接拒绝（桌面端没有这个入口） |
+| `text` | 支持 | 无提及时优先整段写入，有提及时在选中的成员后追加。发送前回读并核对正文和提及；不符则取消发送。哪些文本会覆盖系统剪贴板见[正文输入与发送确认](known-limits-desktop.md#正文输入与发送确认) |
+| `at` | 群内支持 | 走成员选择弹层：输入 `@`、按昵称筛选、点中唯一匹配项；弹层或草稿无法核实时取消发送，保留未核实的草稿。`@全体成员` 直接拒绝（桌面端没有这个入口） |
 | `image` | 支持 | `base64://`，或只给文件名由桥接到 `client_attachments`（含其 `wechat_images` 子目录）里找；带路径分隔符的值先收窄成文件名，绝对路径不接受 |
 | `face` | 支持 | 有 `file` 当图片发；只有 QQ 表情 id 时映射成微信文本表情（`[微笑]` 等） |
 | `record` | 降级 | 以 mp3 文件发送（对方收到文件卡片，双击可播放） |
@@ -87,7 +112,7 @@
 
 被引的是机器人自己发出的消息时，事件带 `reply_to_self: true`，消息段照旧只有 `reply` 与正文：发出去的消息也会进存档（`post_type` 为 `message_sent`），被引消息的 `server_id` 与 `message_id` 绑得上，`reply` 段的 `id` 取得到原文。正文不改写——发消息的人没打的 @ 不会出现在消息里，要不要当成「在跟我说话」由客户端按这个字段决定。接 AstrBot 时的来龙去脉见 [astrbot.md](astrbot.md)。
 
-做不到的能力与各自原因写在 [wip.md](wip.md)；需要在真机上确认的两项（撤回、拍一拍）连同实验步骤写在 [needs-user.md](needs-user.md)；接 AstrBot 的步骤与能力缺口清单见 [astrbot.md](astrbot.md)。
+能力边界见 [wip.md](wip.md)；撤回、拍一拍和引用回复的实验记录见 [needs-user.md](needs-user.md)；接 AstrBot 的步骤与能力缺口清单见 [astrbot.md](astrbot.md)。
 
 ## 事件面
 
@@ -102,7 +127,7 @@
 
 撤回与拍一拍**只走 notice，不作为消息事件推送**：这两类内容在微信里是系统提示行，没有可回复的正文，混在消息流里会让客户端对着一行「XX 撤回了一条消息」生成回复。
 
-公众号文章、B 站分享、小程序、聊天记录、视频号、接龙、群公告、转账与红包、位置、名片这类卡片，正文是多行文本（`[链接] 标题`、描述、来源、清洗过追踪参数的链接；聊天记录逐行展开为「发言人: 内容」，最多 30 行），事件另带结构化字段 `card`（`kind`、`label`、`title`、`desc`、`url`、`source`、`extra`、`lines`）。不认 `card` 的客户端读正文即可。
+公众号文章、小程序、聊天记录、群公告、位置、名片等卡片既有可读正文，也有结构化的 `card`。`card.type` 是中文标签（如 `聊天记录`）；`title`、`desc`、`url`、`source`、`lines` 按内容提供，空字段省略。类型专有字段直接放在 `card` 下，例如聊天记录的 `card.app_type` 为 `19`。聊天记录的 `lines` 最多预览 30 条，超出时另附剩余条数；逐条正文见[展开聊天记录卡片](#展开聊天记录卡片)。
 
 图片与表情包都走 `image` 段，`file` 是本机文件 URI，`url` 是面板上的下载地址，`file_id` 是令牌，客户端与桥接不同机时按 `url` 取件。表情包多一个 `sub_type: 1`（go-cqhttp 的口径，`0` 是普通图片），认这个字段的客户端会把表情包与普通图片分开显示；不认的客户端当普通图片渲染，也能看到图。
 

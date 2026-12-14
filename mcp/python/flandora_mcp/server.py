@@ -178,6 +178,8 @@ def call_tool(config: Config, name: str, arguments: dict[str, Any]) -> dict[str,
         return {"content": _text({"categories": items})}
 
     if name == "query_action":
+        if config.mode not in ("read", "write"):
+            return _fail(_MODE_HINT[config.mode])
         problem = _need_endpoint(config)
         if problem:
             return _fail(problem)

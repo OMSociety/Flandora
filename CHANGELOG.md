@@ -15,13 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 新增
 
 - 运行日志支持在本地预览和复制脱敏诊断信息，不包含账号、聊天内容和日志原文。
+- 诊断信息可显示最近一次发送异常的阶段与结果，以及最近一次媒体退回文字的原因。尝试点击发送后未获确认时会提示核对会话，避免重复发送。
 - 新增 `get_recent_contact` 查询可见的最近会话，`get_group_info` 返回本机同步的群公告 `announcement`。
 - 新增 `get_forward_msg`，按聊天记录卡片的消息号展开第一层条目，返回发言人显示名和文本段。
 - 群聊与私聊历史支持 `before_message_id` 翻页和 `keyword` 页内字面筛选。Python SDK 提供最近会话、合并转发与历史查询方法，MCP 的 `read` 和 `write` 模式可通过 `query_action` 调用只读查询。
 
 ### 变更
 
-- 仪表盘分别显示微信登录、本地收件源、OneBot 连接和发送窗口。接入向导区分基础接入和可选的图片支持。缺失或过期的状态显示为待确认。
+- 仪表盘分别显示微信登录、本地收件源、OneBot 连接和发送窗口。接入向导分列基础配置和图片配置。缺失或过期的状态显示为待确认。
 - 调试面板在真实发送或执行非只读动作前展示确认内容。节点配置标明整页保存范围，系统设置分别提示各区域未保存的改动。
 - 普通图片支持将单帧 `wxgf` 解成 PNG。优先取本地高清副本，其次取主图，无法解码时再尝试气泡预览和缩略图。
 - 历史查询保留可识别的提及、引用和卡片。媒体只复用仍有效的取件登记，不可用时以文字占位。
@@ -38,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 保存配置期间锁定设置表单，防止不同分区同时写入。修改面板监听或 HTTPS 设置后，提示从托盘重启桥接。
 - 在确认结束微信前重新核对状态，检测到窗口变化时取消操作。
 - 修复消息记录和运行日志误报实时连接断开的问题。消息列表读取失败时可重试。
+- 修复多段消息或并发发送时，后续操作可能覆盖前一段失败原因的问题。
 - 修复在部分 64 位 Windows 环境下，发送含 emoji 或换行的文本时因剪贴板内存句柄溢出而失败的问题。
 - 修复群聊提及可能在重新输入正文时丢失的问题。发送前统一校验提及和正文，识别微信将表情码转换成的内嵌对象。
 - 修复连续发送图片或文件时，上一条同类消息的摘要可能导致误报成功的问题。只有目标输入框已清空且有本次发送的证据时才报告成功。
@@ -46,13 +48,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - The Logs page can preview and copy a diagnostic report locally without including account details, chat content or raw logs.
+- Diagnostics can show the stage and outcome of the latest send issue and the reason for the latest media fallback to text. If a Send click was attempted but not confirmed, users are prompted to check the chat to avoid duplicates.
 - Added `get_recent_contact` for visible recent chats. `get_group_info` returns the locally synced group announcement in `announcement`.
 - Added `get_forward_msg` to expand the first level of a chat history card by message ID and return sender display names and text segments.
 - Group and private chat history support pagination with `before_message_id` and literal filtering within each page with `keyword`. The Python SDK provides methods for recent chats, forwarded records and history. MCP exposes read-only queries through `query_action` in `read` and `write` modes.
 
 ### Changed
 
-- The dashboard shows WeChat login, local message source, OneBot connections and the send window separately. The setup wizard distinguishes basic setup from optional image support. Missing or stale readings are marked as unconfirmed.
+- The dashboard shows WeChat login, local message source, OneBot connections and the send window separately. The setup wizard lists basic and image settings separately. Missing or stale readings are marked as unconfirmed.
 - The debug panel previews real sends and non-read-only actions for confirmation. The node editor explains what a page-wide save includes, and settings identify unsaved changes by section.
 - Single-frame `wxgf` images can now be decoded to PNG. Flandora prefers the local high-resolution copy, then the main image, and falls back to the chat bubble preview and thumbnail if decoding fails.
 - History queries preserve identifiable mentions, replies and cards. Media reuse only valid file registrations and fall back to text placeholders when unavailable.
@@ -69,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Locked settings forms during saves to prevent concurrent writes across sections. Changes to the panel listener or HTTPS settings prompt a restart from the system tray.
 - Recheck WeChat status before closing it and cancel the operation if the window has changed.
 - Fixed false disconnection warnings in the message and log views. Failed message list requests can be retried.
+- Fixed later operations overwriting the reason for an earlier segment’s failure during multi-segment or concurrent sends.
 - Fixed text containing emoji or line breaks failing to send on some 64-bit Windows systems due to a clipboard memory handle overflow.
 - Fixed group mentions being lost when retyping a message. The sender checks both mentions and text before sending and recognizes embedded objects that WeChat creates from emoji codes.
 - Fixed false success reports caused by the previous message’s preview when sending consecutive images or files. The sender reports success only when the target input box is empty and there is evidence of the current send.

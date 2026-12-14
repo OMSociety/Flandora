@@ -67,7 +67,7 @@ const shots = [
     ready: async (page) => {
       await page.getByRole('heading', { name: '本机账号' }).waitFor()
       await page.getByRole('heading', { name: 'OneBot 协议端点' }).waitFor()
-      await page.getByText('wxid_demouser10001', { exact: false }).waitFor()
+      await page.getByText('wxid_flandrescarlet', { exact: false }).waitFor()
       const tab = page.getByRole('tab', { name: /WS 服务端/ })
       await tab.click()
       await page.getByRole('button', { name: '编辑 default' }).waitFor()

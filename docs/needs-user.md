@@ -17,7 +17,7 @@
   2. 弹层内部：`GroupControl mmui::ChatMentionList` → `ListControl mmui::XTableView` → `ListItemControl mmui::XTableCell`，每项的 `Name` 就是成员显示名（如 `示例成员A`、`示例成员B`）。
   3. 往主窗口投 `WM_CHAR '@'` 就能打开弹层；继续投昵称前缀（`斯兰`）会就地筛选，弹层窗口不重建。
   4. 点中列表项后，输入框文本里带 U+2005 分隔符——与历史真 @ 消息的存储形态一致，说明选中的是提及对象而不是纯文本。
-  5. 弹层打开期间投退格清不掉输入框，要靠 `ValuePattern.SetValue("")` 兜底（`_clear_input` 已有这条兜底）。
+  5. 弹层打开期间投退格清不掉输入框。`_clear_input` 只对核实过的目标控件调用 `ValuePattern.SetValue("")`，再回读确认。
 - 已验证（2026-10-24，在「测试群」真发了一条 `@示例成员A 提及自检，可忽略`）：
   - `send_group_msg` 带 `at` 段返回 `retcode=0` 与 `message_id`，日志为 `[UIA成功] … @示例成员A  提及自检，可忽略`。
   - 落库的原始内容是 `@示例成员A\u2005 提及自检，可忽略`——带 U+2005 分隔符，证明是真提及而不是纯文本；对照那条打错的纯文本消息，内容是 `@示例成员A`，不带分隔符。

@@ -16,7 +16,7 @@
 | 收件 | `wx_source.py`、`wx_store.py`、`wx_crypto.py`、`wx_image.py`、`wx_image_key.py`、`wechat_account.py`、`ob_inbound.py` | 轮询微信本地库、解密、把正文解成消息段 | 决定要不要回、拼上下文 |
 | 协议 | `ob_protocol.py`、`ob_network.py`、`ob_server.py`、`ob_segments.py`、`action_catalog.py`、`ob_ids.py`、`ob_store.py` | OneBot v11 编解码、四类网络入口、动作目录、ID 与名字映射 | 直接碰微信窗口 |
 | 发送 | `senders.py`、`uia_sender.py`、`send_plan.py`、`wx_desktop.py`、`win32/windows.py`、`win32/accessibility.py` | 把动作投递进微信输入框、隔离桌面、窗口枚举与状态、动态结构核验与运行时无障碍启用 | 解析 OneBot 请求 |
-| 取钥 | `wizard.py`、`wxkey/`（`capture.py`、`locator.py`、`recover.py`、`store.py`） | 四步向导、内存取钥、DPAPI 落盘 | 收发消息 |
+| 取钥 | `wizard.py`、`wxkey/`（`capture.py`、`locator.py`、`recover.py`、`store.py`） | 接入向导、内存取钥、DPAPI 落盘 | 收发消息 |
 | 配置 | `flandora/config/`（`fields.py`、`store.py`、`paths.py`、`logging_setup.py`） | 字段声明与校验、读写 `data/config.json`、日志装配 | 任何运行期业务状态 |
 
 `bridge_core.py` 是收件的组装点（把收件源的 dict 变成领域消息，再交给协议层渲染），

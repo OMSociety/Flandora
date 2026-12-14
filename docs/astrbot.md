@@ -79,7 +79,7 @@ AstrBot 把消息链转成 OneBot 段名再发下来，它的语音段是 `recor
 
 | 段 | Flandora | 说明 |
 | --- | --- | --- |
-| `text` | 支持 | 逐字符投递并回读校验 |
+| `text` | 支持 | 优先整段写入，带 `at` 时在真提及后追加正文；发送前回读校验。长文本、换行或 emoji 可能占用[系统剪贴板](known-limits-desktop.md#正文输入与发送确认) |
 | `at` | 群内支持 | `qq` 填成员 ID；`@全体成员` 拒绝（桌面端没有这个入口） |
 | `image` | 支持 | `base64://` 或 `client_attachments` 下的相对路径 |
 | `face` | 支持 | 有图当图片发；只有 QQ 表情 id 时映射成微信文本表情 |

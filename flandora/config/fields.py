@@ -27,8 +27,6 @@ KIND_SECRET = "SECRET"
 # web_bind_host 只认回环与全网卡：桥接没有别的网卡语义，写错地址只会让人以为面板没起
 ALLOWED_BIND_HOSTS = ("127.0.0.1", "0.0.0.0")
 MESSAGE_FORMATS = ("array", "string")
-# 发送方式：auto 先按回车发，发不出去再点「发送」按钮并记住结论
-SEND_KEYS = ("auto", "enter", "button")
 
 _HOT = frozenset({KIND_HOT})
 _RESTART = frozenset({KIND_RESTART})
@@ -226,21 +224,6 @@ def _clean_message_format(value: Any, strict: bool, context: Mapping) -> Cleaned
     return Cleaned(
         "array",
         warnings=(f"ob_message_format={raw!r} 不认识，已按 array 处理（可选：array / string）",),
-    )
-
-
-def _clean_send_key(value: Any, strict: bool, context: Mapping) -> Cleaned:
-    raw = _as_text(value).strip().lower() or "auto"
-    if raw in SEND_KEYS:
-        return Cleaned(raw)
-    if strict:
-        raise ConfigError("send_key 只能是 auto、enter 或 button")
-    return Cleaned(
-        "auto",
-        warnings=(
-            f"send_key={raw!r} 不认识，已按 auto 处理"
-            "（可选：auto = 自动试出来 / enter = 回车 / button = 点发送按钮）",
-        ),
     )
 
 
@@ -508,18 +491,6 @@ FIELDS: tuple[Field, ...] = (
         "只发生在另一张桌面上。",
     ),
     Field(
-        key="send_key",
-        attr="SEND_KEY",
-        kinds=_HOT,
-        default="auto",
-        clean=_clean_send_key,
-        desc="发送消息时用哪种方式。auto（默认）先按回车，没发出去就清掉输入框、重新"
-        "输入后点输入框右下角的「发送」按钮，成功就记住、后续照此发送；enter 固定按回车；"
-        "button 固定点「发送」按钮。微信「设置 → 快捷键」里可以把发送键换成 Ctrl+回车，"
-        "换了之后回车只会插一个换行、消息留在输入框里——点按钮与这条设置无关，所以选 "
-        "button 就不必每次都等一次失败。",
-    ),
-    Field(
         key="group_name_map",
         attr="GROUP_NAME_MAP",
         kinds=_HOT,
@@ -585,9 +556,7 @@ FIELDS: tuple[Field, ...] = (
         attr="WX_IMAGE_KEY_FILE",
         kinds=_RESTART,
         desc="微信图片密钥文件，留空 = 配置文件同目录下的 wx_image_key.json。缺它时图片消息"
-        "退回占位符（文字消息不受影响）。密钥只在微信解码图片的那几秒驻留内存，所以要在 "
-        "面板 的取钥向导里按提示让微信打开一张没看过的图片时抓（源码开发者也可以直接跑 "
-        "tools/imagekey.py）。",
+        "退回占位符（文字消息不受影响）。可在「接入向导」的「图片支持」中查看状态。",
     ),
     Field(
         key="wxkey_manual_rva",
@@ -595,10 +564,8 @@ FIELDS: tuple[Field, ...] = (
         kinds=_RESTART,
         default=0,
         clean=_clean_plain_int,
-        desc="取数据库口令时手动指定的函数地址，0 = 自动定位。自动定位靠识别微信 DLL 里的"
-        "调用形态，微信改版后可能失手；那时在取钥向导的「高级」里填一个地址即可继续，"
-        "形式同 0x6148a0，不必正好是函数开头，落在函数里就行。地址在向导定位失败时会"
-        "连同当时的 DLL 版本一起显示，便于排查。",
+        desc="基础配置的高级定位选项，0 = 自动定位。一般无需修改。"
+        "可在「接入向导」的「高级选项」中查看当前值。",
     ),
     Field(
         key="isolated_desktop",

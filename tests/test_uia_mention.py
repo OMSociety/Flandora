@@ -1,32 +1,33 @@
-"""提及验收判定的单元测试：连接对象、U+2005 退化形态与完全没有提及。"""
+"""逐次验证群提及：已有前缀必须保留，新增部分必须是真实提及。"""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from flandora.uia_sender import UiaSender  # noqa: E402
 
 
-def make_sender(text: str) -> UiaSender:
-    sender = object.__new__(UiaSender)
-    sender._input_text = lambda: text  # type: ignore[method-assign]
-    return sender
-
-
-def test_mention_object_is_recognised_by_object_char():
-    assert make_sender("@\ufffc 提及自检")._mention_selected("示例成员A")
-
-
-def test_mention_token_with_u2005_is_recognised():
-    assert make_sender("@示例成员A\u2005 提及自检")._mention_selected("示例成员A")
-
-
-def test_plain_text_at_name_is_not_a_mention():
-    assert not make_sender("@示例成员A 提及自检")._mention_selected("示例成员A")
-
-
-def test_other_members_mention_does_not_count():
-    assert not make_sender("@示例成员B\u2005 你好")._mention_selected("示例成员A")
+@pytest.mark.parametrize(
+    ("prefix", "current", "expected"),
+    [
+        ("", "@\ufffc ", True),
+        ("", "@乙\u2005", True),
+        ("", "@乙 提及自检", False),
+        ("", "@乙\u2005 多余正文", False),
+        ("\ufffc", "\ufffc", False),
+        ("\ufffc", "\ufffc@乙", False),
+        ("\ufffc", "\ufffc@丙\u2005", False),
+        ("\ufffc", "@乙\u2005", False),
+        ("\ufffc", "\ufffc\ufffc", True),
+        ("\ufffc", "\ufffc@乙\u200b", True),
+    ],
+)
+def test_mention_must_extend_the_existing_prefix(prefix, current, expected):
+    sender = UiaSender.__new__(UiaSender)
+    sender._input_text = lambda: current
+    assert sender._mention_selected("乙", prefix) is expected

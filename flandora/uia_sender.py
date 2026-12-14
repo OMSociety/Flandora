@@ -12,11 +12,9 @@ uia_sender.py — 微信消息发送器
 - 开启后每条消息发完立刻把前台还给发送前的前台窗口（实测 3-11 毫秒），
   用户看到的是一次短暂切换，而不是前台被微信占住
 - 联系人切换优先点会话列表项，列表里没有时才退回顶部搜索框
-- 文本用 WM_CHAR 逐字符输入（中文走这条路最快，也不碰剪贴板）；正文里出现
-  U+FFFF 以上的字符（emoji）时改走剪贴板粘贴——WM_CHAR 的 wParam 只有一个
-  16 位码元，这种字符投进去会被微信输入框丢掉（代理项拆开投递也一样）
-- 图片/文件/含 emoji 的文本用剪贴板 + 伪造 Ctrl 键态的 Ctrl+V
-- 发送前回读输入框校验，发送后按会话摘要行确认；任一步不符即报失败
+- 空输入框用 ValuePattern 整段写入；已有提及对象时只能追加，不能覆盖富文本
+- 追加或控件不支持整段写入时，短单行文本用 WM_CHAR，其余用剪贴板粘贴
+- 复核会话和草稿后只点一次发送按钮；结合空输入框与本次消息的界面变化确认结果
 - 不移动窗口、不改动窗口尺寸与位置、不改动置顶状态
 
 依赖:
@@ -33,6 +31,7 @@ import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from ctypes import wintypes
 
 from . import config
@@ -52,7 +51,6 @@ VK_CONTROL = 0x11
 VK_LCONTROL = 0xA2
 VK_RETURN = 0x0D
 VK_BACK = 0x08
-VK_END = 0x23
 VK_ESCAPE = 0x1B
 VK_DOWN = 0x28
 VK_V = 0x56
@@ -87,14 +85,8 @@ def has_non_bmp(text: str) -> bool:
 
 
 def needs_paste(text: str) -> bool:
-    """正文是否必须走剪贴板：含 emoji 或换行。
-
-    两类字符 WM_CHAR 都送不进去：
-    - U+FFFF 以上（emoji）：wParam 只有一个 16 位码元，投进去会被微信丢掉；
-    - 换行：微信输入框把 LF 整行吞掉（实测一次 270 字的正文回读只有 261 字，
-      每个换行少一个字），而按 Enter 是「发送」而不是换行，只能靠粘贴带进去。
-    """
-    return has_non_bmp(text) or "\n" in text
+    """追加时微信会丢失代理项和换行；长文逐字等待会阻塞其他会话。"""
+    return len(text) >= 64 or has_non_bmp(text) or "\n" in text or "\r" in text
 
 
 def _looks_like_pil_repr(text: str) -> bool:
@@ -108,6 +100,17 @@ def _looks_like_pil_repr(text: str) -> bool:
 
 _OBJECT_MARK = "\ufffc"  # 输入框里内嵌对象的占位符
 _EMOJI_CODE = re.compile(r"\[[^\[\]\s]{1,8}\]")
+
+
+def _has_new_mention(current: str, name: str, prefix: str) -> bool:
+    """微信将提及读作内嵌对象或昵称加分隔符；旧对象不能算本次选中。"""
+    if not current.startswith(prefix):
+        return False
+    added = current[len(prefix) :].removeprefix("@")
+    return added.rstrip(" \u2005\u200b") == _OBJECT_MARK or added.rstrip(" ") in (
+        name + "\u2005",
+        name + "\u200b",
+    )
 
 
 def staged_text_matches(want: str, got: str) -> bool:
@@ -233,12 +236,34 @@ def enum_process_windows(pid: int, desktop_name: str = "") -> list[int]:
     return out
 
 
-# 会话摘要里代表「一张图片」的词：中文界面写「图片」，英文界面写 Photo / Image。
-_IMAGE_SUMMARY_WORDS = ("图片", "Photo", "Image")
+def _text_summary_matches(summary: str, text: str, names: tuple[str, ...]) -> bool:
+    # 只从行首匹配，不能把「其他成员：正文」当作自己刚发出的消息。
+    content = "".join(summary.split())
+    prefix = "".join("@" + "".join(name.split()) for name in names)
+    body = "".join(text.split())
+    first_line = "".join(text.strip().replace("\r", "\n").partition("\n")[0].split())
+    for mention in (prefix, _OBJECT_MARK * len(names)) if names else ("",):
+        expected = mention + body
+        if not expected:
+            continue
+        if staged_text_matches(expected, content):
+            return True
+        # 多行可能只显示首行；长文可能在会话列表中截断。
+        visible = content.removesuffix("…").removesuffix("...")
+        if content == mention + first_line or (len(visible) >= 16 and expected.startswith(visible)):
+            return True
+    return False
 
 
 def _is_image_summary(summary: str) -> bool:
-    return any(word in (summary or "") for word in _IMAGE_SUMMARY_WORDS)
+    return summary.strip() in ("[图片]", "[Photo]", "[Image]", "图片", "Photo", "Image")
+
+
+def _is_file_summary(summary: str, name: str) -> bool:
+    content = summary.strip()
+    return content == name or bool(
+        re.fullmatch(r"\[(?:文件|File)\](?:\s*" + re.escape(name) + r")?", content)
+    )
 
 
 class UiaSender(BaseSender):
@@ -254,6 +279,7 @@ class UiaSender(BaseSender):
     FOLD_CELL_CLASS = "mmui::ChatStickyFoldCell"
     # 输入框右下角的「发送」按钮：只认精确名字（输入栏里另有「发送表情」等按钮）
     SEND_BUTTON_NAMES = ("发送", "发送(S)", "Send")
+    SEND_BUTTON_CLASS = "mmui::XOutlineButton"
     SEARCH_FIELD_CLASS = "mmui::XSearchField"
     SEARCH_RESULT_CLASS = "mmui::SearchContentCellView"
     # 搜索结果项实测类名是 mmui::XTableCell（搜狗网络结果与「功能」动作项也是
@@ -314,8 +340,6 @@ class UiaSender(BaseSender):
         self._fg_before = 0
         # 最近一次发送失败的原因（供面板回显，不只是留在日志里）
         self._last_error = ""
-        # 微信里配置的发送快捷键："" 表示还没探过，"enter" 回车，"ctrl_enter" Ctrl+回车
-        self._send_key = ""
 
         self.search_enabled = search_enabled
         # 是否允许发送时把微信窗口提到前台。关闭时发送通道整体不可用。
@@ -1027,113 +1051,45 @@ class UiaSender(BaseSender):
             time.sleep(0.02)
 
     def _send_button(self):
-        """输入框右下角的「发送」按钮；没有打开会话时返回 None。
-
-        输入栏里另有「发送表情」「发送文件」这类按钮，按名字前缀认会认错，所以
-        只认精确的名字。
-        """
-        for _, node in self._walk():
-            try:
-                if node.ControlTypeName != "ButtonControl":
-                    continue
-                name = (node.Name or "").strip()
-            except Exception:
-                continue
-            if name in self.SEND_BUTTON_NAMES:
-                return node
+        """只接受唯一、可用的聊天发送按钮，不匹配「发送表情」等邻近控件。"""
+        try:
+            matches = [
+                node
+                for node in self._chat_controls(self.SEND_BUTTON_CLASS)
+                if node.ControlTypeName == "ButtonControl"
+                and (node.Name or "").strip() in self.SEND_BUTTON_NAMES
+            ]
+            if len(matches) == 1 and matches[0].IsEnabled and not matches[0].IsOffscreen:
+                return matches[0]
+        except Exception as exc:
+            log.debug("无法确认发送按钮：%s", exc)
         return None
 
-    def _click_send_button(self) -> bool:
-        """点「发送」按钮发出去。
-
-        微信「设置 → 快捷键」里把发送键改成 Ctrl+回车之后，回车只会在正文里插
-        换行；点按钮与按键设置无关，是这条路径最稳的入口。找不到按钮时说明当前
-        界面没有会话输入区（未登录、窗口没打开），直接返回 False。
-        """
-        button = self._send_button()
-        if button is None:
-            log.error("找不到微信的「发送」按钮，本次发送已取消")
-            return False
-        try:
-            log.debug(
-                "点「发送」按钮：name=%r class=%r rect=%s",
-                button.Name,
-                button.ClassName,
-                button.BoundingRectangle,
-            )
-        except Exception:  # noqa: BLE001
-            pass
-        return self._post_click(button)
-
-    def _configured_send_mode(self) -> str:
-        """配置里指定的发送方式：auto / enter / button。
-
-        每次发送都读一次配置，面板里改完立刻生效，不必重启桥接；配置读不出来或
-        取值不认识时按 auto 处理，与默认行为一致。
-        """
-        try:
-            mode = str(getattr(config, "SEND_KEY", "auto") or "auto").strip().lower()
-        except Exception:  # noqa: BLE001
-            return "auto"
-        return mode if mode in ("auto", "enter", "button") else "auto"
-
-    def _press_send(self) -> None:
-        """用当前认定的方式发送。
-
-        配置里指定了 enter / button 就照办；auto 时用试出来的结论（默认回车）。
-        """
-        mode = self._configured_send_mode()
-        if mode == "auto":
-            mode = self._send_key or "enter"
-        if mode == "button":
-            self._click_send_button()
-            return
-        self._post_key(VK_RETURN)
-
-    def _may_retry_by_button(self) -> bool:
-        """这一轮发送失败后还能不能再点「发送」按钮试。
-
-        配置里固定了发送方式就照办、不去猜；auto 时按键发送落空，说明微信的发送键
-        不是回车，改点按钮试一次，已经试成过就不必再试。
-        """
-        return self._configured_send_mode() == "auto" and self._send_key != "button"
-
-    def _retry_by_send_button(self, contact: str, text: str, summary_before: str) -> bool:
-        """按键没发出去时，改点「发送」按钮再发一次，成功了就把结论记住。
-
-        微信允许把发送键改成 Ctrl+回车，那时回车只在正文里插一个换行、消息留在
-        输入框里。这里不读微信的设置，直接按结果判定：清空输入框（回车插进去的
-        那个换行也一并清掉）、重新输入、点「发送」按钮，摘要更新了就是按钮这条路
-        走得通。每次进程只试一次，之后一律点按钮发送。
-        """
-        if not self._clear_input():
-            return False
-        if not self._type_text(text):
-            self._clear_input()
-            return False
-        if not self._click_send_button():
-            return False
-        self._release_foreground()
-        time.sleep(0.8)
-        if not self._confirm_sent(contact, text, summary_before):
-            return False
-        self._send_key = "button"
-        log.info("按键发不出去、点「发送」按钮发得出去：后续改用按钮发送")
-        return True
-
     def _post_char(self, ch: str) -> None:
-        """投递一个可见字符（WM_CHAR，支持中文与 emoji）。"""
+        """按 UTF-16 码元投递；微信不一定接受代理项。"""
         user32 = self._user32_inst()
         if self._hwnd:
             for unit in utf16_units(ch):
                 user32.PostMessageW(self._hwnd, WM_CHAR, unit, 1)
 
-    def _client_lparam(self, sx: float, sy: float, hwnd: int = 0) -> int:
+    def _client_lparam(self, sx: float, sy: float, hwnd: int = 0) -> int | None:
         """屏幕坐标 → 指定窗口客户区坐标，并打包成鼠标消息的 lParam。"""
         target = hwnd or self._hwnd
         point = wintypes.POINT(int(sx), int(sy))
-        self._user32_inst().ScreenToClient(target, ctypes.byref(point))
+        if not self._user32_inst().ScreenToClient(target, ctypes.byref(point)):
+            return None
         return ((point.y & 0xFFFF) << 16) | (point.x & 0xFFFF)
+
+    def _click_position(self, control, target: int) -> int | None:
+        try:
+            rect = control.BoundingRectangle
+        except Exception:
+            return None
+        if not target or rect.right <= rect.left or rect.bottom <= rect.top:
+            return None
+        return self._client_lparam(
+            (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2, target
+        )
 
     def _post_click(self, control, hwnd: int = 0) -> bool:
         """向控件中心投递一次鼠标点击。
@@ -1145,21 +1101,17 @@ class UiaSender(BaseSender):
         （Qt popup 有自己的 HWND，类名 Qt51514QWindowToolSaveBits），消息发给
         主窗到不了它，点结果项必须显式把消息投给弹层自己。
         """
-        user32 = self._user32_inst()
-        try:
-            rect = control.BoundingRectangle
-        except Exception:
-            return False
-        if rect.right <= rect.left or rect.bottom <= rect.top:
-            return False
         target = hwnd or self._hwnd
-        if not target:
+        lp = self._click_position(control, target)
+        return lp is not None and self._post_click_at(target, lp)
+
+    def _post_click_at(self, target: int, lp: int) -> bool:
+        user32 = self._user32_inst()
+        if not user32.PostMessageW(target, WM_MOUSEMOVE, 0, lp):
             return False
-        lp = self._client_lparam((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2, target)
-        user32.PostMessageW(target, WM_MOUSEMOVE, 0, lp)
-        user32.PostMessageW(target, WM_LBUTTONDOWN, 1, lp)
-        user32.PostMessageW(target, WM_LBUTTONUP, 0, lp)
-        return True
+        if not user32.PostMessageW(target, WM_LBUTTONDOWN, MK_LBUTTON, lp):
+            return False
+        return bool(user32.PostMessageW(target, WM_LBUTTONUP, 0, lp))
 
     # ================================================================
     # 控件树查询
@@ -1197,9 +1149,31 @@ class UiaSender(BaseSender):
                 return node
         return None
 
+    def _chat_controls(self, class_name: str) -> list:
+        """让 UIA 在微信窗口内筛选，避免每次复核都跨进程逐节点读取整棵树。"""
+        try:
+            from uiautomation.uiautomation import _AutomationClient
+
+            client = _AutomationClient.instance()
+            condition = client.IUIAutomation.CreatePropertyCondition(
+                self._auto.PropertyId.ClassNameProperty, class_name
+            )
+            matches = self._window.Element.FindAll(
+                client.UIAutomationCore.TreeScope_Descendants, condition
+            )
+            return [
+                self._auto.Control.CreateControlFromElement(matches.GetElement(i))
+                for i in range(matches.Length)
+            ]
+        except Exception as exc:
+            # 部分 UIA 提供方不支持条件查询，仍可通过 RawViewWalker 逐层读取。
+            log.debug("UIA 条件查询失败，逐层查找 %s：%s", class_name, exc)
+            return [n for _, n in self._walk() if self._class_of(n) == class_name]
+
     def _input_box(self):
-        """当前会话的输入框；没有打开任何会话时返回 None。"""
-        return self._find_by_class(self.INPUT_FIELD_CLASS)
+        """会话切换时可能同时读到新旧控件，只接受唯一的输入框。"""
+        boxes = self._chat_controls(self.INPUT_FIELD_CLASS)
+        return boxes[0] if len(boxes) == 1 else None
 
     def _input_text(self) -> str:
         """输入框里当前的文本（拿不到就返回空串）。"""
@@ -1230,7 +1204,7 @@ class UiaSender(BaseSender):
             return ""
 
     def _session_cells(self):
-        return [n for _, n in self._walk() if self._class_of(n) == self.SESSION_CELL_CLASS]
+        return self._chat_controls(self.SESSION_CELL_CLASS)
 
     def _session_summary(self, contact: str):
         """会话列表里该会话的摘要行，即微信自己渲染的「最后一条消息」。"""
@@ -1411,19 +1385,24 @@ class UiaSender(BaseSender):
     # ================================================================
 
     def send_text(self, contact: str, text: str) -> bool:
-        """发送文本消息。
+        return self._run_send(contact, self._send_text_impl, text)
 
-        顶层防护：通道未启用时直接拒绝；微信重启/COM 失效时安全失败并自动重绑；
-        发送结束后把前台还给发送前的前台窗口。
-        """
-        self._last_error = ""
+    def send_mention_text(self, contact: str, mentions: list[str], text: str) -> bool:
+        names = tuple(n for name in mentions or () if (n := str(name or "").strip()))
+        if not names:
+            self._last_error = "没有可以 @ 的成员名"
+            return False
+        return self._run_send(contact, self._send_text_impl, text, names)
+
+    def _run_send(self, contact: str, send: Callable[..., bool], *args) -> bool:
         if not self._foreground_gate(contact):
             self._last_error = "发送通道未启用或被前台占用"
             return False
         with self._send_lock:
+            self._last_error = ""
             self._fg_before = self._foreground_window()
             try:
-                return self._send_text_impl(contact, text)
+                return send(contact, *args)
             except Exception as e:
                 self._last_error = f"发送异常，窗口可能已失效: {e}"
                 log.error(f"[UIA失败] {contact}: {self._last_error}")
@@ -1434,125 +1413,179 @@ class UiaSender(BaseSender):
                 self._restore_foreground(self._fg_before)
                 self._fg_before = 0
 
-    def _clear_input(self) -> bool:
-        """清空输入框并回读确认。
-
-        两条路依次走：先显式把焦点给输入控件，再投 VK_END + 退格逐字符删；退格
-        没生效（输入框里的内容可能是别的程序写进去的，也可能根本收不到投递的
-        按键，此时看起来「清不掉」）就退回 UIA 的 ValuePattern 直接置空。
-        清空前由调用方确保已切到目标会话，失败时把原因写进 self._last_error。
-        """
+    def _clear_input(self, contact: str, expected: str) -> bool:
+        """只操作核对过的输入控件。投递到主窗的退格可能落在另一会话。"""
         box = self._input_box()
-        if box is not None:
+        if box is None or box.Name != contact:
+            self._last_error = "无法确认目标会话，未清理输入框"
+            return False
+        box.SetFocus()
+        pattern = box.GetValuePattern()
+        if pattern.Value != expected or box.Name != contact or self._draft(contact) != expected:
+            self._last_error = "会话或草稿已变化，未清理输入框"
+            return False
+        if not expected:
+            return True
+        try:
+            pattern.SetValue("")
+        except Exception as exc:
+            log.warning("ValuePattern 清空输入框失败: %s", exc)
+        if self._draft(contact) == "":
+            return True
+        self._last_error = "输入框有清不掉的残留或无法回读，请核对会话"
+        return False
+
+    def _draft(self, contact: str) -> str | None:
+        """标题与正文必须来自同一控件。无法读取不等于输入框已空。"""
+        box = self._input_box()
+        try:
+            if box is not None and box.Name == contact:
+                return box.GetValuePattern().Value
+        except Exception as exc:
+            log.debug("无法读取目标输入框：%s", exc)
+        return None
+
+    def _enter_text(self, contact: str, text: str, prefix: str) -> bool:
+        """整段设置会覆盖富文本对象，真提及后只能在原位置追加。"""
+        if not text:
+            return bool(prefix)
+        if not prefix:
+            box = self._input_box()
+            if box is None or box.Name != contact:
+                return False
+            pattern = box.GetValuePattern()
+            if pattern.Value != "":
+                return False
             try:
-                box.SetFocus()
-                time.sleep(0.05)
-            except Exception as e:  # noqa: BLE001
-                log.debug(f"输入框聚焦失败（继续尝试投递按键）: {e}")
-
-        if not self._input_text():
-            return True
-
-        user32 = self._user32_inst()
-        for _ in range(8):
-            current = self._input_text()
-            if not current:
-                return True
-            user32.PostMessageW(self._hwnd, WM_KEYDOWN, VK_END, 1)
-            user32.PostMessageW(self._hwnd, WM_KEYUP, VK_END, KEYUP_LPARAM)
-            time.sleep(0.05)
-            for _ in range(len(current) + 4):
-                user32.PostMessageW(self._hwnd, WM_KEYDOWN, VK_BACK, 1)
-                user32.PostMessageW(self._hwnd, WM_KEYUP, VK_BACK, KEYUP_LPARAM)
-                time.sleep(0.01)
-            time.sleep(0.2)
-
-        left = self._input_text()
-        if not left:
-            return True
-
-        # 退格路径没删掉：改用 UIA 直接把值置空
-        if box is not None:
+                pattern.SetValue(text)
+            except Exception as exc:
+                # COM 可能在写入之后才报错，必须先核实当前内容，不能直接追加。
+                log.debug("控件未确认整段写入：%s", exc)
             try:
-                box.GetValuePattern().SetValue("")
-                time.sleep(0.2)
-            except Exception as e:  # noqa: BLE001
-                log.warning(f"ValuePattern 清空输入框失败: {e}")
-            if not self._input_text():
-                log.info("输入框由 ValuePattern 清空（退格路径未生效）")
-                return True
+                got = box.GetValuePattern().Value if box.Name == contact else None
+            except Exception as exc:
+                log.debug("整段写入后无法回读：%s", exc)
+                return False
+            if got != "":
+                # 最终校验重新定位控件，不能仅信任写入时取得的对象。
+                return got is not None
+            if self._draft(contact) != "":
+                return False
+        if needs_paste(text):
+            if not self._copy_text_to_clipboard(text):
+                return False
+            return self._paste_clipboard(expect_image=False)
+        for ch in text:
+            self._post_char(ch)
+            time.sleep(random.uniform(0.02, 0.04))
+        time.sleep(0.3)
+        return True
 
-        left = self._input_text()
-        log.warning(f"输入框未能清空，残留 {left[:40]!r}")
-        self._last_error = f"输入框有清不掉的残留（{left[:20]}），本次发送已取消"
-        return False
+    def _stage_text(self, contact: str, text: str, names: tuple[str, ...]) -> str | None:
+        """返回含提及对象的完整草稿，供点击前再次核对。"""
+        box = self._input_box()
+        if box is None or box.Name != contact:
+            return None
+        initial = box.GetValuePattern().Value
+        if initial is None:
+            return None
+        if initial:
+            if not self._clear_input(contact, initial):
+                return None
+        else:
+            box.SetFocus()
+        self._release_foreground()
+        prefix = ""
+        for name in names:
+            if self._draft(contact) != prefix or not self._pick_mention(name):
+                return None
+            self._release_foreground()
+            current = self._draft(contact)
+            if current is None or not _has_new_mention(current, name, prefix):
+                return None
+            prefix = current
+        if not self._enter_text(contact, text, prefix):
+            return None
+        self._release_foreground()
+        got = self._draft(contact)
+        if got and got.startswith(prefix):
+            if staged_text_matches(text, got[len(prefix) :]):
+                return got
+            log.warning("正文回读不符：%s", mismatch_window(text, got[len(prefix) :]))
+        return None
 
-    def _send_failure_hint(self) -> str:
-        """发送没确认成功时的说明。
+    def _matching_bubbles(self, matches: Callable[[str], bool]) -> list[tuple[int, ...]] | None:
+        """重复摘要需要额外证据。只比较聊天区气泡，不把左侧会话项计入。"""
+        try:
+            field = self._input_box().BoundingRectangle
+            rows = []
+            for _, node in self._walk():
+                if node.ControlTypeName != "ListItemControl" or node.IsOffscreen:
+                    continue
+                rect = node.BoundingRectangle
+                if not (
+                    field.left <= (rect.left + rect.right) / 2 <= field.right
+                    and rect.top < rect.bottom <= field.top
+                ):
+                    continue
+                if matches(node.Name or ""):
+                    identity = tuple(node.GetRuntimeId())
+                    if not identity:
+                        return None
+                    rows.append((rect.top, identity))
+            return [identity for _, identity in sorted(rows)]
+        except Exception as exc:
+            log.debug("无法核对聊天区消息：%s", exc)
+            return None
 
-        输入框里还留着刚才的内容，说明那一下回车没被当成发送键（被改成了换行），
-        或者输入框在发送时被别的窗口抢走了焦点；两种都直接说清楚，并把残留清掉，
-        否则残留内容会在下一条消息准备好后被一起发出去。
-        """
-        leftover = self._input_text()
-        if leftover:
-            self._clear_input()
-            return (
-                "按发送键后消息没发出去，输入框里的内容已清掉。"
-                "可能是微信的发送键设成了别的组合，也可能发送时输入框被别的窗口抢走了焦点"
-            )
-        return "发了但会话摘要没更新，消息可能没发出去"
-
-    def _type_text(self, text: str) -> bool:
-        """逐字符投递 WM_CHAR 并回读校验。
-
-        输入法会扰动字符（实测输入 `t` 落到输入框里变成 `上`），所以打完必须
-        回读比对；不符就清空重打，三次仍不符判定失败。
-
-        走窗口消息投递；文本里有 emoji 或换行时，交给 :meth:`_enter_text` 粘贴。
-        """
-        for _ in range(3):
-            for ch in text:
-                self._post_char(ch)
-                time.sleep(random.uniform(0.02, 0.04))
-            time.sleep(0.3)
-            got = self._input_text()
-            if got == text:
-                return True
-            log.warning(f"输入框回读不符（{mismatch_window(text, got)}），清空重打")
-            self._clear_input()
-        return False
-
-    def _enter_text(self, text: str) -> bool:
-        """把正文送进输入框，按内容挑通路（输入框此刻应为空）。
-
-        普通文本逐字符投 WM_CHAR；含 emoji 或换行的正文改走剪贴板粘贴（判据见
-        :func:`needs_paste`）——这两类字符 WM_CHAR 传不进去。
-        """
-        if not needs_paste(text):
-            return self._type_text(text)
-        log.info("正文含 emoji 或换行，改用剪贴板粘贴投递")
-        if self._paste_text(text):
-            return True
-        self._clear_input()
-        return False
-
-    def _confirm_sent(self, contact: str, text: str, summary_before: str) -> bool:
-        """按会话列表的摘要行确认消息确实发出去了。
-
-        摘要行是微信渲染的「最后一条消息」，比任何自报都硬。正文可能被截断，
-        所以只比前 20 个非空白字符；再兜一层：输入框已空且摘要确实变了。
-        """
-        probe = "".join(text.split())[:20]
-        for _ in range(8):
-            summary = self._session_summary(contact) or ""
-            if probe and probe in "".join(summary.split()):
-                return True
+    def _dispatch(self, contact: str, staged: str, matches: Callable[[str], bool]) -> bool:
+        """每次只点击一次。操作入队不等于微信已发送，结果不明时不能重投。"""
+        before = self._session_summary(contact)
+        bubbles = self._matching_bubbles(matches) if before is None or matches(before) else None
+        button = self._send_button()
+        if button is None:
+            self._last_error = "无法唯一确定可用的微信发送按钮，已取消发送"
+            return False
+        # 读取矩形涉及跨进程调用，坐标转换完再做最后一次会话核对。
+        target = self._hwnd
+        position = self._click_position(button, target)
+        if position is None:
+            self._last_error = "无法定位发送按钮，已取消发送"
+            return False
+        if not staged or self._draft(contact) != staged or target != self._hwnd:
+            self._last_contact = ""
+            self._last_error = "目标会话或草稿已变化，已取消发送"
+            return False
+        if not self._post_click_at(target, position):
+            self._last_error = "发送按钮点击投递失败，请核对会话"
+            return False
+        self._release_foreground()
+        deadline = time.monotonic() + 3.0
+        time.sleep(0.15)
+        for _ in range(9):
+            draft = self._draft(contact)
+            if draft not in (staged, ""):
+                break
+            if draft == "":
+                summary = self._session_summary(contact)
+                if summary and matches(summary):
+                    if before is not None and summary != before and self._draft(contact) == "":
+                        return True
+                    if bubbles:
+                        current = self._matching_bubbles(matches)
+                        # 允许旧气泡从顶部滚出，但必须有连续的旧尾部和一个新尾项。
+                        if (
+                            current
+                            and len(current) >= 2
+                            and current[-1] not in bubbles
+                            and current[:-1] == bubbles[-(len(current) - 1) :]
+                            and self._draft(contact) == ""
+                        ):
+                            return True
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.35)
-        summary = self._session_summary(contact) or ""
-        if not self._input_text() and summary and summary != summary_before:
-            log.warning(f"{contact}: 摘要未匹配正文，但输入框已清空且摘要已更新")
-            return True
+        self._last_error = "无法确认本次发送结果，请核对会话，勿重复发送"
         return False
 
     def _reattach_input(self) -> bool:
@@ -1575,7 +1608,9 @@ class UiaSender(BaseSender):
         回读校验，不符即当失败。
         """
         user32 = self._user32_inst()
-        self._reattach_input()
+        if not self._reattach_input():
+            self._last_error = "粘贴前无法重新附着微信输入队列"
+            return False
         user32.SetKeyboardState.argtypes = [ctypes.c_char_p]
         state = bytearray(256)
         state[VK_CONTROL] = 0x80
@@ -1596,177 +1631,54 @@ class UiaSender(BaseSender):
         staged = self._input_text()
         return self.IMAGE_MARK in staged if expect_image else bool(staged)
 
-    def _paste_text(self, text: str, read=None) -> bool:
-        """把整段文本写进剪贴板再粘贴，并按原样回读校验。
-
-        `read` 指定从哪里回读（默认聊天输入框；搜索框传它自己的读取函数）。
-        调用前输入框应当是空的，失败时由调用方决定怎么收场。
-        """
-        read = read or self._input_text
-        if not self._copy_text_to_clipboard(text):
-            return False
-        if not self._paste_clipboard(expect_image=False):
-            return False
-        got = read()
-        if staged_text_matches(text, got):
-            return True
-        log.warning(f"粘贴后回读不符（{mismatch_window(text, got)}）")
-        return False
-
-    def _send_text_impl(self, contact: str, text: str) -> bool:
-        """发送文本消息。"""
-        # 内容检查放在最前：这类正文根本不该发出去，也不该为它去碰窗口。
+    def _send_text_impl(self, contact: str, text: str, names: tuple[str, ...] = ()) -> bool:
         if _looks_like_pil_repr(text):
-            self._last_error = "正文里出现 PIL 对象的 repr（<PIL.…），已拒绝发送"
-            log.warning(f"跳过 PIL 引用消息: {text[:60]}")
+            self._last_error = "正文里出现 PIL 对象的 repr（<PIL.Image …>），已拒绝发送"
             return False
+        if not contact or not (text or names) or "\x00" in text:
+            self._last_error = "目标或正文为空，或者正文含空字符"
+            return False
+        return self._send_draft(
+            contact,
+            lambda: self._stage_text(contact, text, names),
+            lambda summary: _text_summary_matches(summary, text, names),
+            "提及" if names else "文字",
+        )
 
+    def _send_draft(
+        self,
+        contact: str,
+        stage: Callable[[], str | None],
+        matches: Callable[[str], bool],
+        label: str,
+    ) -> bool:
         with self._lock:
-            if not self._ensure_window():
-                return False
-
-            if not self._prepare_target(contact):
+            if not self._ensure_window() or not self._prepare_target(contact):
                 return False
             self._release_foreground()
-
-            self._attach_input()
+            if not self._attach_input():
+                self._last_error = "无法附着微信输入队列"
+                return False
             try:
-                summary_before = self._session_summary(contact) or ""
-                if not self._clear_input():
-                    log.error(f"[UIA失败] {contact}: {self._last_error or '输入框未能清空'}")
-                    return False
-                self._release_foreground()
-                if not self._enter_text(text):
-                    self._clear_input()
-                    self._last_error = "文字未能完整进到输入框，本次发送已取消"
-                    log.error(f"[UIA失败] {contact}: {self._last_error}")
-                    return False
-                self._release_foreground()
-                if self._open_chat_title() != contact:
-                    self._clear_input()
-                    self._last_error = "输入期间会话已改变，本次发送已取消"
-                    log.error(f"[UIA失败] {contact}: {self._last_error}")
-                    return False
-
-                self._press_send()
-                self._release_foreground()
-                time.sleep(0.6)
-
-                if not self._confirm_sent(contact, text, summary_before):
-                    if self._may_retry_by_button() and self._retry_by_send_button(
-                        contact, text, summary_before
-                    ):
-                        log.info(f"[UIA成功] {contact}: {text[:50]}")
-                        return True
-                    self._last_error = self._send_failure_hint()
-                    log.error(f"[UIA失败] {contact}: {self._last_error}")
-                    return False
-                log.info(f"[UIA成功] {contact}: {text[:50]}")
-                return True
-            except Exception as e:
-                log.error(f"[UIA失败] {contact}: {e}")
+                staged = stage()
+                if not staged:
+                    self._last_error = self._last_error or f"会话或{label}草稿校验失败，已取消发送"
+                elif self._dispatch(contact, staged, matches):
+                    log.info("[UIA成功] %s -> %s", label, contact)
+                    return True
+                left = self._draft(contact)
+                if left is None:
+                    self._last_contact = ""
+                elif left and left == staged:
+                    reason = self._last_error
+                    if not self._clear_input(contact, staged):
+                        self._last_error = f"{reason}；{self._last_error}"
+                elif left:
+                    self._last_error += "；保留未核实的草稿，请检查输入框"
+                log.error("[UIA失败] %s: %s", contact, self._last_error)
                 return False
             finally:
                 self._detach_input()
-
-    # ================================================================
-    # 发送带 @ 的文字
-    # ================================================================
-
-    def send_mention_text(self, contact: str, mentions: list[str], text: str) -> bool:
-        """在群里发一条带 @ 的文字。
-
-        微信里的 @ 不是正文，而是一个「提及」对象：必须从成员选择弹层里选出
-        来，直接把 `@昵称` 打进输入框只会变成普通文字。所以这条路径是：输入
-        `@` → 确认弹层出现 → 输入昵称 → 点中唯一匹配项 → 校验输入框里确实
-        带上了这个提及 → 输入正文 → 回车发送。
-
-        任何一步对不上就清空输入框返回 False（fail-closed）：宁可这一条不发，
-        也不能把 `@昵称` 当正文发出去，更不能 @ 错人。
-        """
-        names = [str(n or "").strip() for n in (mentions or []) if str(n or "").strip()]
-        if not names:
-            self._last_error = "没有可以 @ 的成员名"
-            return False
-        if not self._foreground_gate(contact):
-            self._last_error = "发送通道未启用或被前台占用"
-            return False
-        with self._send_lock:
-            self._fg_before = self._foreground_window()
-            try:
-                return self._send_mention_impl(contact, names, text)
-            except Exception as e:
-                self._last_error = f"发送异常，窗口可能已失效: {e}"
-                log.error(f"[UIA失败] {contact}: {self._last_error}")
-                with self._lock:
-                    self._invalidate_window()
-                return False
-            finally:
-                self._restore_foreground(self._fg_before)
-                self._fg_before = 0
-
-    def _send_mention_impl(self, contact: str, names: list[str], text: str) -> bool:
-        with self._lock:
-            if not self._ensure_window():
-                return False
-            if not self._prepare_target(contact):
-                return False
-            self._release_foreground()
-            self._attach_input()
-            try:
-                summary_before = self._session_summary(contact) or ""
-                if not self._clear_input():
-                    self._last_error = self._last_error or "输入框未能清空"
-                    log.error(f"[UIA失败] {contact}: {self._last_error}")
-                    return False
-                self._release_foreground()
-                for name in names:
-                    if not self._pick_mention(name):
-                        self._clear_input()
-                        return False
-                    self._release_foreground()
-                if text and not self._type_suffix(text):
-                    self._clear_input()
-                    self._last_error = self._last_error or "正文未能完整进到输入框"
-                    log.error(f"[UIA失败] {contact}: {self._last_error}")
-                    return False
-                self._release_foreground()
-                if self._open_chat_title() != contact:
-                    self._clear_input()
-                    self._last_error = "输入期间会话已改变，本次发送已取消"
-                    log.error(f"[UIA失败] {contact}: {self._last_error}")
-                    return False
-                self._press_send()
-                self._release_foreground()
-                time.sleep(0.6)
-                if not self._confirm_sent(contact, text or names[0], summary_before):
-                    self._last_error = self._send_failure_hint()
-                    log.error(f"[UIA失败] {contact}: {self._last_error}")
-                    return False
-                log.info(f"[UIA成功] {contact}: @{'、'.join(names)} {text[:40]}")
-                return True
-            except Exception as e:
-                log.error(f"[UIA失败] {contact}: {e}")
-                return False
-            finally:
-                self._detach_input()
-
-    def _type_suffix(self, text: str) -> bool:
-        """在已有的 @ 提及之后追加正文，并校验输入框以它结尾。
-
-        `_type_text` 要求输入框内容与正文完全相等；带上提及之后输入框里还有
-        `@昵称` 那段，不可能相等。所以这里只要求结尾是本段正文，提及保持原样。
-        """
-        for _ in range(3):
-            for ch in text:
-                self._post_char(ch)
-                time.sleep(random.uniform(0.02, 0.04))
-            time.sleep(0.3)
-            if self._input_text().endswith(text):
-                return True
-            log.warning("正文回读不符合（输入框尾部与正文不一致），清空重打")
-            self._clear_input()
-        return False
 
     def _pick_mention(self, name: str) -> bool:
         """把某个成员变成输入框里的「提及」对象。
@@ -1774,6 +1686,7 @@ class UiaSender(BaseSender):
         弹层是独立顶层窗口且没有标题，`enum_wechat_windows` 看不到它；这里按
         PID 枚举窗口、比对输入 `@` 前后的差集来定位。
         """
+        prefix = self._input_text()
         pid = self._self_pid()
         before = set(enum_process_windows(pid, self.isolated_desktop))
         self._post_char("@")
@@ -1802,7 +1715,7 @@ class UiaSender(BaseSender):
                     break
             if item is not None:
                 break
-        if item is None:
+        if item is None or (item.Name or "").strip() != name:
             self._last_error = f"成员选择弹层里没能选中「{name}」，本次发送已取消"
             log.error(f"[UIA失败] {self._last_error}")
             return False
@@ -1820,7 +1733,7 @@ class UiaSender(BaseSender):
                 break
             for _ in range(8):
                 time.sleep(0.15)
-                if self._mention_selected(name):
+                if self._mention_selected(name, prefix):
                     return True
             log.warning(f"第 {attempt + 1} 次点选「{name}」后输入框里还没有提及对象")
 
@@ -1828,16 +1741,8 @@ class UiaSender(BaseSender):
         log.error(f"[UIA失败] {self._last_error}")
         return False
 
-    def _mention_selected(self, name: str) -> bool:
-        """输入框里是否已经放进了提及对象。
-
-        真机上提及是内嵌对象，输入框的值里表现为 U+FFFC（对象占位符）；
-        少数路径取到的是「昵称 + U+2005」，两种都认。
-        """
-        text = self._input_text()
-        if "\ufffc" in text:
-            return True
-        return any(f"{name}{sep}" in text for sep in ("\u2005", "\u200b"))
+    def _mention_selected(self, name: str, prefix: str = "") -> bool:
+        return _has_new_mention(self._input_text(), name, prefix)
 
     def _mention_unique(self, hwnds):
         """弹层里恰好只剩一项时返回该项及其窗口，否则返回 (None, 0)。"""
@@ -1877,154 +1782,61 @@ class UiaSender(BaseSender):
             return 0
 
     # ================================================================
-    # 发送图片
+    # 图片与文件
     # ================================================================
 
     def send_image(self, contact: str, image_path: str) -> bool:
-        """发送图片。
-
-        顶层防护：通道未启用时直接拒绝；微信重启/COM 失效时安全失败并自动重绑；
-        发送结束后把前台还给发送前的前台窗口。
-        """
-        self._last_error = ""
-        if not self._foreground_gate(contact):
-            self._last_error = "发送通道未启用或被前台占用"
-            return False
-        with self._send_lock:
-            self._fg_before = self._foreground_window()
-            try:
-                return self._send_image_impl(contact, image_path)
-            except Exception as e:
-                self._last_error = f"发送异常，窗口可能已失效: {e}"
-                log.error(f"[UIA失败] 图片 -> {contact}: {self._last_error}")
-                with self._lock:
-                    self._invalidate_window()
-                return False
-            finally:
-                self._restore_foreground(self._fg_before)
-                self._fg_before = 0
-
-    def _send_image_impl(self, contact: str, image_path: str) -> bool:
-        """发送图片（剪贴板 + 后台 Ctrl+V + Enter）。"""
-        with self._lock:
-            if not os.path.isfile(image_path):
-                log.error(f"图片不存在: {image_path}")
-                return False
-            if not self._ensure_window():
-                return False
-            if not self._prepare_target(contact):
-                return False
-            self._release_foreground()
-            if not self._copy_image_to_clipboard(image_path):
-                return False
-
-            self._attach_input()
-            try:
-                if not self._clear_input():
-                    log.error(f"[UIA失败] 图片 -> {contact}: 输入框有清不掉的残留，本次发送已取消")
-                    return False
-                self._release_foreground()
-                if not self._paste_clipboard(expect_image=True):
-                    self._clear_input()
-                    log.error(
-                        f"[UIA失败] 图片 -> {contact}: 剪贴板图片没能贴进输入框，本次发送已取消"
-                    )
-                    return False
-                self._release_foreground()
-
-                self._press_send()
-                self._release_foreground()
-                time.sleep(0.8)
-
-                summary = self._session_summary(contact) or ""
-                if not _is_image_summary(summary):
-                    if self._input_text():
-                        self._clear_input()
-                    log.error(f"[UIA失败] 图片 -> {contact}: 摘要未显示图片（{summary[:24]!r}）")
-                    return False
-                log.info(f"[UIA成功] 图片 -> {contact}: {os.path.basename(image_path)}")
-                return True
-            except Exception as e:
-                log.error(f"[UIA失败] 图片 -> {contact}: {e}")
-                return False
-            finally:
-                self._detach_input()
+        return self._run_send(contact, self._send_media, image_path, True)
 
     def send_file(self, contact: str, file_path: str) -> bool:
-        """发送文件（mp3 等任意文件）。
+        """桌面微信把音频等附件作为文件卡片发送，而非语音气泡。"""
+        return self._run_send(contact, self._send_media, file_path, False)
 
-        由于微信 PC 客户端不支持发送"语音消息气泡"（只能按住麦克风按钮录制），
-        mp3 只能以"文件卡片"形式发送：双击文件即可播放。适用于把客户端合成的 TTS 语音
-        发到微信场景。
+    def _clipboard_sequence(self) -> int:
+        return self._user32_inst().GetClipboardSequenceNumber()
 
-        实现方式：用 PowerShell 把文件路径放到剪贴板的 CF_HDROP 格式（即
-        "拖入文件"语义），再到聊天窗口 Ctrl+V，微信会识别为文件并显示文件名，
-        按 Enter 发送。
-
-        顶层防护：通道未启用时直接拒绝；发送结束后把前台还给发送前的前台窗口。
-        """
-        self._last_error = ""
-        if not self._foreground_gate(contact):
-            self._last_error = "发送通道未启用或被前台占用"
+    def _send_media(self, contact: str, path: str, image: bool) -> bool:
+        label = "图片" if image else "文件"
+        if not contact or not os.path.isfile(path):
+            self._last_error = f"目标为空或{label}不存在"
+            log.error("[UIA失败] %s -> %s: %s", label, contact, self._last_error)
             return False
-        with self._send_lock:
-            self._fg_before = self._foreground_window()
-            try:
-                return self._send_file_impl(contact, file_path)
-            except Exception as e:
-                self._last_error = f"发送异常，窗口可能已失效: {e}"
-                log.error(f"[UIA失败] 文件 -> {contact}: {self._last_error}")
-                with self._lock:
-                    self._invalidate_window()
-                return False
-            finally:
-                self._restore_foreground(self._fg_before)
-                self._fg_before = 0
+        name = os.path.basename(path)
+        copy = self._copy_image_to_clipboard if image else self._copy_file_to_clipboard
 
-    def _send_file_impl(self, contact: str, file_path: str) -> bool:
-        """发送文件（CF_HDROP 剪贴板 + 后台 Ctrl+V + Enter）。"""
-        with self._lock:
-            if not os.path.isfile(file_path):
-                log.error(f"文件不存在: {file_path}")
-                return False
-            if not self._ensure_window():
-                return False
-            if not self._prepare_target(contact):
-                return False
+        def stage() -> str | None:
+            initial = self._draft(contact)
+            if initial is None or not self._clear_input(contact, initial):
+                return None
             self._release_foreground()
-            name = os.path.basename(file_path)
-            if not self._copy_file_to_clipboard(file_path):
-                return False
+            before = self._clipboard_sequence()
+            if not copy(path):
+                self._last_error = f"{label}写入剪贴板失败，已取消发送"
+                return None
+            # 图片与文件回读都是对象占位符，无法据此区分被其他程序替换的附件。
+            copied = self._clipboard_sequence()
+            if (
+                not copied
+                or copied == before
+                or self._draft(contact) != ""
+                or self._clipboard_sequence() != copied
+            ):
+                self._last_error = f"无法确认{label}草稿或剪贴板状态，已取消发送"
+                return None
+            if not self._paste_clipboard(expect_image=image):
+                return None
+            if self._clipboard_sequence() != copied:
+                self._last_error = f"粘贴期间剪贴板已变化，已取消发送{label}"
+                return None
+            staged = self._draft(contact)
+            return staged if staged == self.IMAGE_MARK else None
 
-            self._attach_input()
-            try:
-                if not self._clear_input():
-                    log.error(f"[UIA失败] 文件 -> {contact}: 输入框有清不掉的残留，本次发送已取消")
-                    return False
-                self._release_foreground()
-                if not self._paste_clipboard(expect_image=False):
-                    self._clear_input()
-                    log.error(f"[UIA失败] 文件 -> {contact}: 文件没能贴进输入框，本次发送已取消")
-                    return False
-                self._release_foreground()
-
-                self._press_send()
-                self._release_foreground()
-                time.sleep(0.8)
-
-                summary = self._session_summary(contact) or ""
-                if name not in summary and "文件" not in summary:
-                    if self._input_text():
-                        self._clear_input()
-                    log.error(f"[UIA失败] 文件 -> {contact}: 摘要未显示该文件（{summary[:24]!r}）")
-                    return False
-                log.info(f"[UIA成功] 文件 -> {contact}: {name}")
-                return True
-            except Exception as e:
-                log.error(f"[UIA失败] 文件 -> {contact}: {e}")
-                return False
-            finally:
-                self._detach_input()
+        return self._send_draft(
+            contact,
+            stage,
+            _is_image_summary if image else lambda s: _is_file_summary(s, name),
+            label,
+        )
 
     def _run_powershell(self, script: str) -> bool:
         """跑一段 PowerShell（用来写系统剪贴板），成功返回 True。
@@ -2035,7 +1847,14 @@ class UiaSender(BaseSender):
         """
         try:
             proc = subprocess.run(
-                ["powershell", "-NoProfile", "-STA", "-NonInteractive", "-Command", script],
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-STA",
+                    "-NonInteractive",
+                    "-Command",
+                    "$ErrorActionPreference='Stop';" + script,
+                ],
                 capture_output=True,
                 timeout=20,
                 creationflags=self.CREATE_NO_WINDOW,
@@ -2052,16 +1871,24 @@ class UiaSender(BaseSender):
     def _copy_text_to_clipboard(self, text: str) -> bool:
         """把文本放进系统剪贴板的 CF_UNICODETEXT。
 
-        含 emoji 的正文只能靠粘贴送出，代价是占用系统剪贴板——与发图片、发文件
-        相同。句柄一旦交给系统就不能再释放，失败路径上才由本函数自己释放。
+        与发图片、文件一样，粘贴会占用系统剪贴板。句柄交给系统后不能再释放，
+        失败路径上才由本函数自己释放。
         """
         GMEM_MOVEABLE = 0x0002
         CF_UNICODETEXT = 13
         user32 = self._user32_inst()
         kernel32 = ctypes.windll.kernel32
-        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        # HGLOBAL 与指针等宽；未声明参数类型时 ctypes 会把整数句柄按 32 位传入。
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
         kernel32.GlobalLock.restype = ctypes.c_void_p
-        user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.restype = wintypes.HGLOBAL
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.SetClipboardData.restype = wintypes.HANDLE
 
         data = text.encode("utf-16-le") + b"\x00\x00"
         handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))

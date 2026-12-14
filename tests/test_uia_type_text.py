@@ -1,9 +1,4 @@
-"""验证：正文按内容挑投递通路——BMP 走 WM_CHAR，emoji 走剪贴板粘贴。
-
-背景：WM_CHAR 的 wParam 只装得下一个 16 位码元，emoji 这类 U+FFFF 以上的字符
-投过去会被微信输入框丢掉（实测连代理项拆开投递也一样），真机表现是「文字发送
-失败」。这里用假 user32 与假剪贴板覆盖拆分规则、通路选择、粘贴回读与句柄释放。
-"""
+"""用隔离控件和剪贴板验证整段写入、富文本追加、回读校验与句柄释放。"""
 
 import ctypes
 import logging
@@ -11,7 +6,9 @@ import os
 import sys
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import pytest
 from ctypes_fakes import FakeDll
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -23,11 +20,11 @@ from flandora.uia_sender import (  # noqa: E402
     WM_CHAR,
     UiaSender,
     has_non_bmp,
-    needs_paste,
     utf16_units,
 )
 
 CF_UNICODETEXT = 13
+CLIPBOARD_HANDLE = 0x1_0000_0008 if ctypes.sizeof(ctypes.c_void_p) == 8 else 8
 
 
 class _User32:
@@ -63,12 +60,10 @@ class _FakeKernel32:
     def __init__(self):
         self.blocks = {}
         self.freed = []
-        self._next = 0
 
     def GlobalAlloc(self, flags, size):
-        self._next += 1
-        self.blocks[self._next] = ctypes.create_string_buffer(size)
-        return self._next
+        self.blocks[CLIPBOARD_HANDLE] = ctypes.create_string_buffer(size)
+        return CLIPBOARD_HANDLE
 
     def GlobalLock(self, handle):
         return ctypes.addressof(self.blocks[handle])
@@ -119,16 +114,16 @@ def _sender(user32=None):
 
 
 def _install_clipboard(monkeypatch, user32, kernel32):
+    # 回调接收指针宽度的句柄，调用端由发送器声明参数类型。直接调用 Python
+    # 方法不会经过 ctypes 的整数转换，因而检不出 64 位句柄溢出。
+    dll = FakeDll(kernel32)
+    for name in ("GlobalLock", "GlobalUnlock", "GlobalFree"):
+        callback = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(getattr(kernel32, name))
+        setattr(dll, name, ctypes.cast(callback, ctypes.CFUNCTYPE(ctypes.c_int)))
     monkeypatch.setattr(
         uia_sender.ctypes,
         "windll",
-        SimpleNamespace(user32=FakeDll(user32), kernel32=FakeDll(kernel32)),
-    )
-
-
-def _clipboard_text(user32, kernel32):
-    return (
-        kernel32.blocks[user32.data[CF_UNICODETEXT]].raw.split(b"\x00\x00")[0].decode("utf-16-le")
+        SimpleNamespace(user32=FakeDll(user32), kernel32=dll),
     )
 
 
@@ -170,51 +165,109 @@ def test_post_char_without_a_window_posts_nothing():
 # ---------------------------------------------------------------- 通路选择
 
 
-def test_type_text_handles_bmp_text(monkeypatch):
+@pytest.fixture
+def draft(monkeypatch):
     monkeypatch.setattr(uia_sender.time, "sleep", lambda *_: None)
     state = {"text": ""}
-    sender = _sender(_TypingUser32(state))
-    sender._input_text = lambda: state["text"]
-    sender._clear_input = lambda: state.update(text="") or True
-    assert sender._type_text("这么晚还不睡，是要偷偷修仙嘛") is True
-    assert state["text"] == "这么晚还不睡，是要偷偷修仙嘛"
+    user32 = _TypingUser32(state)
+    sender = _sender(user32)
+
+    class Box:
+        Name = "测试群"
+
+        def SetFocus(self):
+            return True
+
+        def GetValuePattern(self):
+            return self
+
+        def replace_text(self, text):
+            state["text"] = text
+
+        @property
+        def Value(self):
+            return state["text"].replace("[旺柴]", "\ufffc")
+
+    def pick(name):
+        state["text"] += "\ufffc\u2005"
+        return True
+
+    def paste(expect_image):
+        assert not expect_image
+        state["text"] += sender._copy_text_to_clipboard.call_args.args[0]
+        return True
+
+    box = Box()
+    box.SetValue = Mock(side_effect=box.replace_text)
+    sender._input_box = lambda: box
+    sender._release_foreground = lambda: None
+    sender._pick_mention = pick
+    sender._copy_text_to_clipboard = Mock(return_value=True)
+    sender._paste_clipboard = Mock(side_effect=paste)
+    return sender, box, user32.posted
 
 
-def test_enter_text_types_when_everything_is_bmp(monkeypatch):
-    typed = []
-    sender = _sender()
-    sender._type_text = lambda text: typed.append(text) or True
-    sender._paste_text = lambda *a, **k: pytest_fail("BMP 文本不该走粘贴")
-    assert sender._enter_text("晚安🥺"[:2]) is True  # 「晚安」两个 BMP 字符
-    assert typed == ["晚安"]
+@pytest.mark.parametrize("text", ["晚安", "长文" * 500, "第一行\n第二行[旺柴]", "晚安🥺"])
+def test_empty_draft_uses_one_set_value_without_pasting(draft, text):
+    sender, box, posted = draft
+    assert sender._stage_text("测试群", text, ()) == text.replace("[旺柴]", "\ufffc")
+    box.SetValue.assert_called_once_with(text)
+    assert not posted
+    sender._copy_text_to_clipboard.assert_not_called()
+    sender._paste_clipboard.assert_not_called()
 
 
-def test_enter_text_pastes_when_the_text_has_an_emoji():
-    pasted = []
-    sender = _sender()
-    sender._type_text = lambda text: pytest_fail("含 emoji 的正文不该逐字符投递")
-    sender._paste_text = lambda text, *a, **k: pasted.append(text) or True
-    assert sender._enter_text("晚安🥺") is True
-    assert pasted == ["晚安🥺"]
+@pytest.mark.parametrize("result", ["partial", "complete", "unreadable", "other_chat"])
+def test_set_value_error_never_appends_to_an_uncertain_or_nonempty_draft(draft, result):
+    sender, box, posted = draft
+
+    def write_then_fail(text):
+        if result == "unreadable":
+            box.GetValuePattern = Mock(side_effect=RuntimeError("读不到输入框"))
+        elif result == "other_chat":
+            box.Name = "其他群"
+        else:
+            box.replace_text(text if result == "complete" else text[:1])
+        raise RuntimeError("写入后调用异常")
+
+    box.SetValue.side_effect = write_then_fail
+    expected = "晚安🥺" if result == "complete" else None
+    assert sender._stage_text("测试群", "晚安🥺", ()) == expected
+    box.SetValue.assert_called_once_with("晚安🥺")
+    assert not posted
+    sender._copy_text_to_clipboard.assert_not_called()
+    sender._paste_clipboard.assert_not_called()
 
 
-def test_needs_paste_covers_emoji_and_newlines():
-    assert needs_paste("普通一行") is False
-    assert needs_paste("带 emoji 🥺") is True
-    assert needs_paste("第一行\n第二行") is True
-
-
-def test_enter_text_clears_the_input_when_pasting_fails():
-    cleared = []
-    sender = _sender()
-    sender._paste_text = lambda *a, **k: False
-    sender._clear_input = lambda: cleared.append(True) or True
-    assert sender._enter_text("晚安🥺") is False
-    assert cleared == [True]
-
-
-def pytest_fail(message):
-    raise AssertionError(message)
+@pytest.mark.parametrize(
+    ("names", "text", "paste"),
+    [
+        ((), "晚安[旺柴]", False),
+        ((), "文" * 300, True),
+        (("小明",), "字" * 59 + "[旺柴]", False),  # 共 63 字，回读时表情码缩成单个对象
+        (("小明",), "字" * 64, True),
+        (("小明",), "晚安🥺", True),
+        (("小明",), "甲\n乙[旺柴]", True),
+        (("小明",), "甲\r乙", True),
+    ],
+)
+def test_rejected_write_or_mention_appends_only_the_body(draft, names, text, paste):
+    sender, box, posted = draft
+    box.SetValue.side_effect = RuntimeError("拒写")
+    expected = "\ufffc\u2005" * len(names) + text.replace("[旺柴]", "\ufffc")
+    assert sender._stage_text("测试群", text, names) == expected
+    if names:
+        box.SetValue.assert_not_called()
+    else:
+        box.SetValue.assert_called_once_with(text)
+    if paste:
+        assert not posted
+        sender._copy_text_to_clipboard.assert_called_once_with(text)
+        sender._paste_clipboard.assert_called_once_with(expect_image=False)
+    else:
+        assert [msg[2] for msg in posted] == list(map(ord, text))
+        sender._copy_text_to_clipboard.assert_not_called()
+        sender._paste_clipboard.assert_not_called()
 
 
 def test_mismatch_window_points_at_the_first_difference():
@@ -235,7 +288,7 @@ def test_isolated_desktop_never_touches_the_foreground(caplog):
     sender = _sender()
     sender.isolated_desktop = "FlandoraSandbox"
     sender._fg_before = 424242
-    sender._raise_window = lambda hwnd: pytest_fail("隔离桌面模式不该再动前台")
+    sender._raise_window = lambda hwnd: pytest.fail("隔离桌面模式不该再动前台")
     sender._foreground_window = lambda: 999
     with caplog.at_level(logging.WARNING, logger="flandora"):
         sender._release_foreground()
@@ -276,29 +329,24 @@ def test_foreground_restore_says_when_the_target_is_gone(caplog):
 # ---------------------------------------------------------------- 粘贴
 
 
-def test_paste_text_copies_and_verifies():
-    copied = []
-    sender = _sender()
-    sender._copy_text_to_clipboard = lambda text: copied.append(text) or True
-    sender._paste_clipboard = lambda expect_image: True
-    sender._input_text = lambda: "晚安🥺"
-    assert sender._paste_text("晚安🥺") is True
-    assert copied == ["晚安🥺"]
-
-
-def test_paste_text_rejects_a_mismatch():
-    sender = _sender()
-    sender._copy_text_to_clipboard = lambda text: True
-    sender._paste_clipboard = lambda expect_image: True
-    sender._input_text = lambda: "晚安"
-    assert sender._paste_text("晚安🥺") is False
-
-
-def test_paste_text_gives_up_when_the_clipboard_copy_fails():
-    sender = _sender()
-    sender._copy_text_to_clipboard = lambda text: False
-    sender._paste_clipboard = lambda expect_image: pytest_fail("没写进剪贴板就不该粘贴")
-    assert sender._paste_text("晚安🥺") is False
+@pytest.mark.parametrize("failure", ["copy", "paste", "missing_body", "missing_prefix"])
+def test_mention_rejects_failed_paste_or_incomplete_readback(draft, failure):
+    sender, box, posted = draft
+    if failure == "copy":
+        sender._copy_text_to_clipboard.return_value = False
+    elif failure == "paste":
+        sender._paste_clipboard.side_effect = lambda expect_image: False
+    elif failure == "missing_body":
+        sender._paste_clipboard.side_effect = lambda expect_image: True
+    else:
+        sender._paste_clipboard.side_effect = lambda expect_image: (
+            box.replace_text("晚安🥺") or True
+        )
+    assert sender._stage_text("测试群", "晚安🥺", ("小明",)) is None
+    box.SetValue.assert_not_called()
+    sender._copy_text_to_clipboard.assert_called_once_with("晚安🥺")
+    assert sender._paste_clipboard.call_count == (0 if failure == "copy" else 1)
+    assert not posted
 
 
 # ---------------------------------------------------------------- 剪贴板
@@ -346,26 +394,25 @@ def test_copy_text_to_clipboard_writes_utf16(monkeypatch):
     user32 = _FakeClipboardUser32()
     kernel32 = _FakeKernel32()
     _install_clipboard(monkeypatch, user32, kernel32)
-    assert _sender(user32)._copy_text_to_clipboard("晚安🥺") is True
-    assert _clipboard_text(user32, kernel32) == "晚安🥺"
+    text = "晚安🥺A"
+    assert _sender(user32)._copy_text_to_clipboard(text) is True
+    assert kernel32.blocks[user32.data[CF_UNICODETEXT]].raw == (text + "\0").encode("utf-16-le")
     assert kernel32.freed == [], "交给系统的句柄不能再释放"
     assert user32.closed == 1
 
 
-def test_copy_text_to_clipboard_frees_memory_when_rejected(monkeypatch):
-    user32 = _FakeClipboardUser32(accept=False)
+@pytest.mark.parametrize(
+    ("failure", "closed"),
+    [({"open_ok": False}, 0), ({"accept": False}, 1)],
+    ids=["busy", "rejected"],
+)
+def test_failed_clipboard_write_releases_handle(monkeypatch, failure, closed):
+    user32 = _FakeClipboardUser32(**failure)
     kernel32 = _FakeKernel32()
     _install_clipboard(monkeypatch, user32, kernel32)
     assert _sender(user32)._copy_text_to_clipboard("晚安🥺") is False
-    assert kernel32.freed == [1]
-
-
-def test_copy_text_to_clipboard_reports_a_busy_clipboard(monkeypatch):
-    user32 = _FakeClipboardUser32(open_ok=False)
-    kernel32 = _FakeKernel32()
-    _install_clipboard(monkeypatch, user32, kernel32)
-    assert _sender(user32)._copy_text_to_clipboard("晚安🥺") is False
-    assert kernel32.freed == [1]
+    assert kernel32.freed == [CLIPBOARD_HANDLE]
+    assert user32.closed == closed
 
 
 # ---------------------------------------------------------------- 搜索框
@@ -406,12 +453,11 @@ def test_pillow_discussion_is_not_rejected(monkeypatch):
     assert sender._last_error == ""  # 没发出去是窗口不可用，与正文内容无关
 
 
-def test_send_image_clears_a_stale_error_and_records_a_new_one(monkeypatch):
-    """图片发送失败要在 _last_error 里留原因，成功路径不留上一次的旧原因。"""
+def test_send_failure_replaces_stale_error(monkeypatch):
     sender = _sender()
     sender._last_error = "上一次的旧原因"
     monkeypatch.setattr(sender, "_foreground_gate", lambda contact: False)
-    assert sender.send_image("张三", "不存在.png") is False
+    assert sender.send_file("张三", "不存在.txt") is False
     assert "前台占用" in sender._last_error, sender._last_error
 
     sender._foreground_gate = lambda contact: True
@@ -421,21 +467,13 @@ def test_send_image_clears_a_stale_error_and_records_a_new_one(monkeypatch):
     monkeypatch.setattr(sender, "_foreground_window", lambda: 0)
     monkeypatch.setattr(sender, "_restore_foreground", lambda hwnd: None)
 
-    def boom(contact, path):
+    def boom(contact, path, image):
         raise RuntimeError("窗口没了")
 
-    monkeypatch.setattr(sender, "_send_image_impl", boom)
+    monkeypatch.setattr(sender, "_send_media", boom)
     monkeypatch.setattr(sender, "_invalidate_window", lambda: None)
     assert sender.send_image("张三", "不存在.png") is False
     assert "窗口没了" in sender._last_error, sender._last_error
-
-
-def test_send_file_clears_a_stale_error(monkeypatch):
-    sender = _sender()
-    sender._last_error = "上一次的旧原因"
-    monkeypatch.setattr(sender, "_foreground_gate", lambda contact: False)
-    assert sender.send_file("张三", "不存在.txt") is False
-    assert "前台占用" in sender._last_error, sender._last_error
 
 
 def test_image_path_with_a_quote_survives_powershell(monkeypatch):

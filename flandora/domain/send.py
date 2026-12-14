@@ -34,8 +34,7 @@ class SendOutcome:
     """一条动作的执行结果。
 
     ``text`` 在 SENT 时是写进出站记录的文案（``[图片]``、``@李四 在吗``…），
-    在 REFUSED 时是给客户端的人话原因，在 FAILED 时是空串（失败原因走发送器的
-    ``last_error`` 与日志）。``label`` 是段类型的人话名字，
+    在 REFUSED 或 FAILED 时是这条动作的原因。``label`` 是段类型的人话名字，
     日志与「X发送失败」都用它——文案是按段类型拼的，不能由调用方另猜。
     """
 
@@ -88,10 +87,16 @@ _MEDIA_LABEL = {
 }
 
 
-def _outcome(ok: bool, label: str, record: str) -> SendOutcome:
+def _outcome(sender: Sender, ok: bool, label: str, record: str) -> SendOutcome:
     if ok:
         return SendOutcome(SendStatus.SENT, label, record)
-    return SendOutcome(SendStatus.FAILED, label, "")
+    # 必须在发送线程内、下一段开始前取值，后续动作会重置发送器的错误。
+    try:
+        reason = sender.last_error() or ""
+    except Exception as exc:
+        log.debug("读取发送失败原因失败：%s", exc)
+        reason = ""
+    return SendOutcome(SendStatus.FAILED, label, reason)
 
 
 def execute(
@@ -103,8 +108,7 @@ def execute(
     """按顺序执行动作，逐条返回结果。
 
     ``contact`` 是要搜索的微信会话显示名：发送器的每个方法都要它，所以它属于
-    本次执行的上下文，而不是某条动作的字段。发送失败不抛异常，一律变成 FAILED
-    结果——只有「这条没发出去」这个事实值得上报，异常会把整个 API 请求打掉。
+    本次执行的上下文，而不是某条动作的字段。FAILED 也包括点击后未获确认的动作。
     """
     outcomes: list[SendOutcome] = []
     for action in actions:
@@ -112,9 +116,8 @@ def execute(
         name = "?"
         if isinstance(action, SendText):
             name = action.label
-            outcomes.append(
-                _outcome(bool(sender.send_text(contact, action.text)), action.label, action.text)
-            )
+            ok = sender.send_text(contact, action.text)
+            outcomes.append(_outcome(sender, ok, name, action.text))
         elif isinstance(action, SendMention):
             name = _MENTION_LABEL
             names, problem = resolve_mention(action.targets)
@@ -123,7 +126,7 @@ def execute(
                 continue
             ok = bool(sender.send_mention_text(contact, names, action.text))
             record = f"@{' @'.join(names)} {action.text}".strip()
-            outcomes.append(_outcome(ok, _MENTION_LABEL, record))
+            outcomes.append(_outcome(sender, ok, _MENTION_LABEL, record))
         else:
             target = _MEDIA_LABEL.get(action.kind)
             if target is None:
@@ -137,7 +140,7 @@ def execute(
                 ok = bool(sender.send_image(contact, action.path))
             else:
                 ok = bool(sender.send_file(contact, action.path))
-            outcomes.append(_outcome(ok, label, record))
+            outcomes.append(_outcome(sender, ok, label, record))
         # 每条动作用了多少时间：客户端觉得「发得慢」时，这里能直接看出是打字、贴图还是搜索会话慢
         log.debug("%s 用时 %.0f ms（%s）", name, (time.monotonic() - started) * 1000, contact)
     return outcomes

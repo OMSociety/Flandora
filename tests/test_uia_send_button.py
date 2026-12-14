@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -245,6 +246,7 @@ def test_replaced_draft_blocks_click_even_in_same_chat(chat):
     assert not chat.send("image")
     assert not chat.attempts
     assert chat.box.Value == "用户草稿"
+    assert "草稿检查：未发送" in chat.last_error()
 
 
 def test_unexpected_text_after_mention_is_not_a_valid_prefix(chat):
@@ -270,6 +272,25 @@ def test_send_requires_a_unique_usable_button(chat, problem):
     chat.summary = "[图片]"
     assert not chat.send("image")
     assert not chat.attempts
+    assert "按钮定位：未发送" in chat.last_error()
+
+
+def test_click_exception_keeps_uncertainty_on_the_sending_thread(chat, caplog):
+    def interrupted():
+        raise RuntimeError("测试异常详情")
+
+    chat.on_button = interrupted
+    assert not chat.send("text")
+    assert len(chat.attempts) == 1
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        assert not worker.submit(chat.send_text, "另一会话", "正文").result()
+        assert worker.submit(chat.last_error).result() == "会话定位：未发送"
+    issue = "按钮点击：结果不确定，请核对会话，勿重复发送"
+    assert issue in chat.last_error()
+    assert [r.send_issue for r in caplog.records if hasattr(r, "send_issue")] == [
+        issue,
+        "会话定位：未发送",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -292,6 +313,7 @@ def test_unrelated_summary_never_confirms_or_resends(chat, kind, summary):
     assert not chat.send(kind)
     assert len(chat.attempts) == 1
     assert "无法确认" in chat.last_error()
+    assert "发送确认：结果不确定" in chat.last_error()
 
 
 @pytest.mark.parametrize(

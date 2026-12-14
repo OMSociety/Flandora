@@ -109,5 +109,5 @@ async def api_send(payload: dict):
         events.record_outbound(contact, "manual", text)
         log.info(f"[面板] 测试发送成功 -> {contact}")
         return {"ok": True}
-    log.warning(f"[面板] 测试发送失败 -> {contact}")
-    return {"ok": False, "error": sender.last_error() or "发送失败，详见运行日志"}
+    reason = outcomes[0].text if outcomes else ""
+    return {"ok": False, "error": reason or "发送失败或未获确认，详见运行日志"}

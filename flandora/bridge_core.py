@@ -72,6 +72,22 @@ MEDIA_WAIT_SECONDS = 30
 MEDIA_POLL_SECONDS = 1.5
 
 
+def _media_fallback(message: InboundMessage) -> str:
+    """只按收件源的类型判断，用户手打的「[图片]」不是取件失败。"""
+    if message.media or message.attachments:
+        return ""
+    kind = message.raw.get("msgType")
+    if kind == "image":
+        reason = message.raw.get("imageIssue")
+        if reason not in ("缺少媒体标识", "图片配置未就绪", "读取异常"):
+            reason = "无可用的本地副本"
+        return f"图片：{reason}"
+    if kind == "emoji":
+        return "表情：未能还原" if message.raw.get("emojiMd5") else "表情：缺少媒体标识"
+    label = {"voice": "语音", "file": "文件", "video": "视频"}.get(kind)
+    return f"{label}：未取得本地文件" if label else ""
+
+
 def _quote_ref(quote) -> QuoteRef | None:
     """引用信息 → 领域对象；没有服务端号就没有可还原的引用。"""
     if not isinstance(quote, dict):
@@ -547,6 +563,8 @@ class Flandora:
             segments = self._inbound_segments(message, "" if bare else message.text)
             segments.extend(images)
             segments.extend(message.attachments)
+            if issue := _media_fallback(message):
+                log.warning("[媒体降级] %s，按文字处理", issue, extra={"media_issue": issue})
 
             event = render_message_event(
                 Message(
@@ -674,9 +692,6 @@ class Flandora:
                     message = replace(message, attachments=_attachment_segments(attachment))
                     break
             if time.monotonic() >= deadline or not LIFECYCLE.should_continue():
-                log.info(
-                    "[%s] 本体 %d 秒内没到，按文字推送", raw.get("msgType"), MEDIA_WAIT_SECONDS
-                )
                 break
             time.sleep(MEDIA_POLL_SECONDS)
         self._push_entry(message)

@@ -459,6 +459,12 @@ test('settings about section hosts release checks and dashboard stays clean', as
   await expect(page.getByRole('link', { name: '反馈问题' })).toBeVisible()
   await page.getByRole('button', { name: '检查更新', exact: true }).click()
   await expect(page.locator('.update-msg')).toHaveText('已经是最新版本')
+  await page.route('**/api/update/check', route => route.fulfill({ json: {
+    ok: true, newer: true, latest: { version: '1.1.0', url: 'https://github.com/OMSociety/Flandora/releases/tag/v1.1.0' },
+  } }))
+  await page.getByRole('button', { name: '检查更新', exact: true }).click()
+  await expect(page.locator('.update-msg')).toHaveText('发现新版本 1.1.0')
+  await expect(page.getByRole('link', { name: '发布页' })).toHaveAttribute('href', /\/tag\/v1\.1\.0$/)
   expect(errors).toEqual([])
 })
 

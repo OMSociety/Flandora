@@ -521,6 +521,29 @@ def test_failed_send_carries_the_sender_reason(monkeypatch, isolated_ids):
     assert "输入框有清不掉的残留" in resp["message"]
 
 
+def test_partial_send_keeps_failure_before_a_success(monkeypatch, isolated_ids):
+    sender = FakeSender()
+    uid = _prepare(monkeypatch, sender)
+
+    def fail_text(contact, text):
+        sender._last_error = "正文输入：未发送"
+        return False
+
+    def succeed_file(contact, path):
+        sender._last_error = ""
+        return True
+
+    sender.send_text = fail_text
+    sender.send_file = succeed_file
+    segments = [
+        {"type": "text", "data": {"text": "第一段"}},
+        {"type": "video", "data": {"file": "base64://YWJj"}},
+    ]
+    resp = _call({"action": "send_private_msg", "params": {"user_id": uid, "message": segments}})
+    assert resp["status"] == "ok"
+    assert resp["data"]["failed_details"] == ["文字发送失败（正文输入：未发送）"]
+
+
 def test_partial_send_lists_what_did_not_go_out(monkeypatch, isolated_ids):
     """一段发出去、一段没发出去时，除计数外还要给出原因清单。"""
     sender = FakeSender()

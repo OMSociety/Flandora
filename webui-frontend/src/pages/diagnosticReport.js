@@ -1,5 +1,15 @@
 import { runtimeFacts } from './runtimeFacts.js'
 
+// 诊断只接受完整匹配的分类，不截取错误详情、文件名或日志正文。
+const sendIssues = new Set([
+  ...['发送通道', '发送准备', '窗口定位', '会话定位', '输入准备', '群提及', '正文输入', '附件输入', '草稿检查', '按钮定位'].map(stage => `${stage}：未发送`),
+  ...['按钮点击', '发送确认'].map(stage => `${stage}：结果不确定，请核对会话，勿重复发送`),
+])
+const mediaIssues = new Set([
+  '图片：缺少媒体标识', '图片：图片配置未就绪', '图片：读取异常', '图片：无可用的本地副本',
+  '表情：缺少媒体标识', '表情：未能还原', '语音：未取得本地文件', '视频：未取得本地文件', '文件：未取得本地文件',
+])
+
 function logTime(seconds) {
   // LogRelay 的 ts 为 Unix 秒。不能从日志正文猜时间，也不能把无效输入原样带出。
   if (!Number.isFinite(seconds) || seconds < 1_000_000_000 || seconds >= 10_000_000_000) return '时间待确认'
@@ -33,6 +43,8 @@ export function diagnosticReport(runtime, meta, logs) {
   const version = available ? runtime.version : null
   const validVersion = typeof version === 'string' && /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(version)
   const sample = available ? '已获取' : meta.receivedAt ? '已过时' : meta.stale ? '获取失败' : '等待获取'
+  const send = logs.findLast(entry => sendIssues.has(entry?.send_issue))
+  const media = logs.findLast(entry => mediaIssues.has(entry?.media_issue))
   return [
     'Flandora 诊断信息',
     `状态采样：${sample}`,
@@ -42,5 +54,7 @@ export function diagnosticReport(runtime, meta, logs) {
     `OneBot：${facts.ob}`,
     `收件：${facts.inbound}`,
     `最近异常：${latestIssue(logs)}`,
-  ].join('\n')
+    send && `最近发送异常：${send.send_issue}（${logTime(send.ts)}）`,
+    media && `最近媒体降级：${media.media_issue}（${logTime(media.ts)}）`,
+  ].filter(Boolean).join('\n')
 }

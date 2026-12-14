@@ -12,7 +12,7 @@ test('diagnostics only accept typed facts, version numbers and numeric log times
   }
   const report = diagnosticReport(runtime, { receivedAt: 1 }, [
     { level: 'WARNING', ts: privateText, get text() { throw new Error('不要读取日志正文') } },
-    { level: privateText, ts: 1700000000 },
+    { level: privateText, ts: 1700000000, send_issue: `正文输入：未发送${privateText}`, media_issue: privateText },
   ])
   expect(report.split('\n')).toEqual([
     'Flandora 诊断信息', '状态采样：已获取', '程序版本：待确认', '桥接：暂停状态待确认',
@@ -26,8 +26,8 @@ test('preview precedes local copy and excludes filtered log text and account det
   const requests = await mockApi(page)
   await page.routeWebSocket('**/ws', () => {})
   await page.route('**/api/logs?*', route => route.fulfill({ json: { logs: [
-    { level: 'WARNING', ts: 1699999999, text: privateText },
-    { level: 'ERROR', ts: 1700000000.5, text: privateText },
+    { level: 'WARNING', ts: 1699999999, text: privateText, media_issue: '图片：图片配置未就绪' },
+    { level: 'ERROR', ts: 1700000000.5, text: privateText, send_issue: '发送确认：结果不确定，请核对会话，勿重复发送' },
     { level: 'INFO', ts: 1700000001, text: privateText },
   ] } }))
   await page.addInitScript(() => {
@@ -48,6 +48,8 @@ test('preview precedes local copy and excludes filtered log text and account det
   const expected = [
     'Flandora 诊断信息', '状态采样：已获取', `程序版本：${statusFixture.version}`, '桥接：运行中',
     '微信窗口：已检测到', 'OneBot：已连接', '收件：已初始化', '最近异常：错误（2023-11-14 22:13:20 UTC）',
+    '最近发送异常：发送确认：结果不确定，请核对会话，勿重复发送（2023-11-14 22:13:20 UTC）',
+    '最近媒体降级：图片：图片配置未就绪（2023-11-14 22:13:19 UTC）',
   ].join('\n')
   await expect(preview).toHaveValue(expected)
   await expect(preview).not.toBeEditable()

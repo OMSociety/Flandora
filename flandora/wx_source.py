@@ -346,10 +346,11 @@ class WxLocalSource:
                 data["attachment"] = attachment
 
         # 图片与表情：能解出文件就把路径带上，下游据此读图；解不出就保留占位符文本。
-        # 图片的正文换成路径（分派与展示都用得到），表情的正文保留占位符+md5，
-        # 由 process_emoji_message 决定要不要用描述替换。
+        # 表情可能在后续等待中恢复，只有最终组装消息时才能判断是否降级。
         if msg["kind"] in ("image", "emoji"):
-            path = self._image_path_for(msg, username)
+            path, issue = self._image_path_for(msg, username)
+            if issue:
+                data["imageIssue"] = issue
             if path:
                 data["imagePath"] = path
                 if msg["kind"] == "image":
@@ -363,8 +364,8 @@ class WxLocalSource:
                     data["emojiMd5"] = m.group(1).lower()
         return data
 
-    def _image_path_for(self, msg, talker: str = "") -> str:
-        """按消息内容里的 md5 还原图片。失败返回空串。
+    def _image_path_for(self, msg, talker: str = "") -> tuple[str, str]:
+        """按消息内容里的 md5 还原图片，返回路径和本条消息的诊断分类。
 
         `talker` 是这条消息所在的会话：资源库里的消息序号是会话内的，缺了它就会
         把别的会话的同号图片当成这条消息的图。
@@ -375,21 +376,22 @@ class WxLocalSource:
         body = msg.get("text") or ""
         m = re.search(r'md5="([0-9a-fA-F]{32})"', body)
         if not m:
-            return ""
+            return "", "缺少媒体标识"
         md5 = m.group(1).lower()
         if msg.get("kind") == "emoji":
             try:
-                return wx_emoticon.image_for(md5)
+                return wx_emoticon.image_for(md5), ""
             except wx_emoticon.EmoticonError as exc:
                 log.debug("表情还原失败：%s", exc)
-                return ""
+                return "", ""
         if not self.store.image_ready():
-            return ""
+            return "", "图片配置未就绪"
         try:
-            return self.store.extract_image(md5, int(msg.get("local_id") or 0), talker=talker) or ""
+            path = self.store.extract_image(md5, int(msg.get("local_id") or 0), talker=talker)
+            return (path, "") if path else ("", "无可用的本地副本")
         except Exception as exc:  # noqa: BLE001 - 单张图失败不该影响整条消息
             log.debug("图片还原失败：%s", exc)
-            return ""
+            return "", "读取异常"
 
     def _adopt_new_image_key(self):
         """取钥向导在桥接启动之后才写盘时，把新密钥接进来（文件没变就跳过）。"""

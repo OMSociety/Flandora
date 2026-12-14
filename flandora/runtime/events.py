@@ -111,14 +111,17 @@ class LogRelay(logging.Handler):
 
     def emit(self, record):
         try:
-            EVENTS.publish(
-                {
-                    "type": "log",
-                    "ts": record.created,
-                    "level": record.levelname,
-                    "text": self.format(record),
-                }
-            )
+            entry = {
+                "type": "log",
+                "ts": record.created,
+                "level": record.levelname,
+                "text": self.format(record),
+            }
+            for key in ("send_issue", "media_issue"):
+                issue = getattr(record, key, None)
+                if isinstance(issue, str):
+                    entry[key] = issue
+            EVENTS.publish(entry)
         except Exception:
             pass
 

@@ -293,9 +293,8 @@ async def _handle_ob_api(data: dict):
                 log.info(f"[OB11] {outcome.label}已发送至 {contact}")
                 _record_out(contact, is_group, outcome.text)
             elif outcome.status is SendStatus.FAILED:
-                reason = _sender_error()
+                reason = outcome.text
                 failures.append(f"{outcome.label}发送失败" + (f"（{reason}）" if reason else ""))
-                log.error("[OB11] %s发送失败或未获确认: %s", outcome.label, contact)
             else:
                 failures.append(outcome.text)
                 log.warning(f"[OB11] 段未发送：{outcome.text}")
@@ -332,7 +331,7 @@ async def _handle_ob_api(data: dict):
             resp_data["data"]["failed_segments"] = len(failures) + len(skipped)
             resp_data["data"]["failed_details"] = failures + skipped
             log.warning(
-                f"[OB11] 部分消息段未发出 [{contact}]：失败 {len(failures)} 段、跳过 {len(skipped)} 段"
+                f"[OB11] 部分消息段未获确认 [{contact}]：失败或结果不明 {len(failures)} 段、跳过 {len(skipped)} 段"
             )
 
     elif action == "get_login_info":
@@ -1295,23 +1294,6 @@ def _history_messages(
             msg["card"] = row["card"]
         messages.append(msg)
     return messages, first_id
-
-
-def _sender_error() -> str:
-    """发送器记下的最后一条失败原因（没有或取不到就返回空串）。
-
-    原因留在发送器里（日志与面板都读它），消息响应把它带上，客户端才知道是
-    「输入框有清不掉的残留」还是「发送通道没起来」，不必去翻运行日志。
-    """
-    getter = getattr(RUNTIME.sender, "last_error", None)
-    if getter is None:
-        return ""
-    try:
-        return str(getter() or "")
-    except Exception as e:  # noqa: BLE001
-        # 取原因本身不该把发送结果搞坏
-        log.debug(f"[OB11] 读取发送失败原因失败: {e}")
-        return ""
 
 
 def _store():

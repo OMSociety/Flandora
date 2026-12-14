@@ -149,6 +149,9 @@ def test_resolve_attachment_dispatch():
 
 
 class _NoStore:
+    def image_ready(self):
+        return False
+
     def display_names(self):
         return []
 
@@ -195,7 +198,28 @@ def test_file_keeps_text_and_adds_file_segment_and_card(pushed):
     assert pushed[0]["card"] == card
 
 
-def test_media_message_waits_for_the_body_then_pushes(monkeypatch, pushed):
+def test_image_fallback_distinguishes_configuration_from_literal_text(pushed, caplog):
+    bridge = Flandora(sender=None)
+    source = wx_source.WxLocalSource(_NoStore())
+    data = source._to_data(
+        {"username": TALKER, "is_group": False},
+        {
+            "sender": TALKER,
+            "kind": "image",
+            "text": '[图片] md5="' + "a" * 32 + '"',
+            "local_id": 7,
+            "create_time": 1,
+        },
+    )
+    bridge._push_entry(bridge._entry_for(data))
+    bridge._push_entry(bridge._entry_for(_data("text", content="[图片]")))
+    assert [r.media_issue for r in caplog.records if hasattr(r, "media_issue")] == [
+        "图片：图片配置未就绪"
+    ]
+    assert [event["message"][0]["data"]["text"] for event in pushed] == ["[图片]", "[图片]"]
+
+
+def test_media_message_waits_for_the_body_then_pushes(monkeypatch, pushed, caplog):
     monkeypatch.setattr(bridge_core, "MEDIA_POLL_SECONDS", 0.01)
     monkeypatch.setattr(bridge_core.RUNTIME, "store", _NoStore(), raising=False)
     monkeypatch.setattr(bridge_core.LIFECYCLE, "should_continue", lambda: True)
@@ -212,9 +236,10 @@ def test_media_message_waits_for_the_body_then_pushes(monkeypatch, pushed):
     bridge.process_media_message(bridge._entry_for(_data("video", content="[视频] 20 秒")))
     assert calls["n"] == 3
     assert _types(pushed[0]) == ["video"]
+    assert not any(hasattr(r, "media_issue") for r in caplog.records)
 
 
-def test_media_message_times_out_to_text(monkeypatch, pushed):
+def test_media_message_times_out_to_text(monkeypatch, pushed, caplog):
     monkeypatch.setattr(bridge_core, "MEDIA_POLL_SECONDS", 0.01)
     monkeypatch.setattr(bridge_core, "MEDIA_WAIT_SECONDS", 0.05)
     monkeypatch.setattr(bridge_core.RUNTIME, "store", _NoStore(), raising=False)
@@ -224,6 +249,9 @@ def test_media_message_times_out_to_text(monkeypatch, pushed):
     bridge.process_media_message(bridge._entry_for(_data("video", content="[视频] 20 秒")))
     assert _types(pushed[0]) == ["text"]
     assert pushed[0]["message"][0]["data"]["text"] == "[视频] 20 秒"
+    assert [r.media_issue for r in caplog.records if hasattr(r, "media_issue")] == [
+        "视频：未取得本地文件"
+    ]
 
 
 def test_card_text_event_has_card_field(pushed):

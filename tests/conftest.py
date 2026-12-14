@@ -81,6 +81,7 @@ def _reset_runtime():
         RUNTIME.store = None
         RUNTIME.release_ob_server()
         RUNTIME.update_available = None
+        RUNTIME.update_job = {}
 
     clean()
     try:

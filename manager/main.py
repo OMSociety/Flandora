@@ -45,6 +45,12 @@ def open_running_panel() -> None:
 
 
 def main() -> int:
+    # 浏览器和日志查看器可能比管理器活得久，不能让它们把当前解包目录传给后续安装器。
+    # 启动托盘线程前统一处理，避免 os.startfile 打开外部程序时临时切换进程环境。
+    if getattr(sys, "frozen", False):
+        for name in tuple(os.environ):
+            if name.startswith("_PYI_"):
+                del os.environ[name]
     _, already_running = acquire_single_instance()
     if already_running:
         open_running_panel()

@@ -1,14 +1,16 @@
-"""更新组：查新、下载暂存、拉起替换脚本、放弃待安装包。
+"""更新组：查新、带进度下载、安装握手、放弃待安装包与重启结果读取。
 
-面板只负责编排：真正的网络与装卸在 ``flandora.update_check`` 与
-``flandora.updater``。两条动作会改变用户机器（下载安装包、替换程序目录），
-登记为 ``defer``，原因见 ``DEFER_REASONS``。
+面板只编排；网络、摘要校验和事务脚本在 ``update_check`` 与 ``updater``。
+同一进程内更新动作使用 ``RUNTIME.update_lock`` 串行，安装脚本就绪后才退出桥接。
 """
 
-import asyncio
 import logging
 import os
+import secrets
+import shutil
+import subprocess
 import threading
+import time
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
@@ -34,25 +36,85 @@ DEFER_REASONS: dict[str, str] = {
 }
 
 
-@router.get("/api/update/status")
-def api_update_status():
-    """面板要的更新状态：当前版本、安装形态、待安装包、上次查到的版本。"""
+def _idle_job() -> dict:
+    return {"phase": "idle", "version": "", "message": "", "received": 0, "total": None}
+
+
+def _begin_action():
+    """取得进程内动作锁；新进程也拒绝碰仍在运行的交接事务拥有的文件。"""
     from ... import updater
 
+    if not RUNTIME.update_lock.acquire(blocking=False):
+        return JSONResponse({"ok": False, "error": "已有更新任务正在进行，请等待当前操作结束"}, 409)
+    if updater.transaction_active():
+        RUNTIME.update_lock.release()
+        return JSONResponse({"ok": False, "error": "更新脚本正在安装或回滚，请等待它结束"}, 409)
+    return None
+
+
+def _current_job() -> dict:
+    """新进程从安装脚本的结果恢复；本进程进行中的任务优先于旧结果。"""
+    from ... import updater
+
+    job = RUNTIME.update_job.copy()
+    result = updater.read_result()
+    if result:
+        handoff = (
+            job.get("phase") in {"installing", "restarting"} and job.get("token") == result["token"]
+        )
+        if not job or handoff:
+            phase = result["phase"]
+            if phase == "restarting" and job.get("phase") not in {"installing", "restarting"}:
+                if not updater._process_alive(result["pid"]):
+                    phase = "failed"
+            if phase == "success" and result["version"] != __version__:
+                phase = "idle"
+            job = {
+                "phase": phase,
+                "version": result["version"],
+                "message": result["message"]
+                if phase == result["phase"]
+                else "更新脚本已退出，请检查更新日志后再操作。",
+                "received": 0,
+                "total": None,
+            }
+    if not job:
+        return _idle_job()
+    return {**_idle_job(), **job, "token": job.get("token", "")}
+
+
+@router.get("/api/update/status")
+def api_update_status():
+    """当前版本、安装形态、待安装包、可下载版本和当前任务快照。"""
+    from ... import update_check, updater
+
+    available = RUNTIME.update_available
+    latest = None
+    if available:
+        version = available.get("version") or available.get("latest")
+        if update_check.parse_version(version):
+            latest = {
+                "version": version,
+                "latest": version,
+                "current": __version__,
+                "url": available.get("url") or f"{update_check.RELEASES_PAGE}/tag/v{version}",
+            }
     return {
         "ok": True,
         "mode": updater.install_mode(),
         "current": __version__,
         "app_dir": updater.app_dir(),
         "app_dir_writable": updater.can_write_app_dir(),
-        "latest": RUNTIME.update_available,
+        "latest": latest,
+        "newer": bool(latest and update_check.is_newer(latest["version"], __version__)),
         "pending": updater.pending(),
+        "job": _current_job(),
     }
 
 
 @router.post("/api/update/check")
 def api_update_check():
-    """现查一次 GitHub 发布页。查不到时把原因原样给出来，不假装是最新。"""
+    """现查一次 GitHub 正式发布页；失败时返回原因，不假装是最新。"""
     from ... import update_check, updater
 
     try:
@@ -60,78 +122,231 @@ def api_update_check():
     except updater.UpdateError as e:
         return JSONResponse({"ok": False, "error": str(e)}, 502)
     newer = update_check.is_newer(info["version"], __version__)
+    RUNTIME.update_available = (
+        {
+            "latest": info["version"],
+            "version": info["version"],
+            "current": __version__,
+            "url": info["url"],
+        }
+        if newer
+        else None
+    )
     return {"ok": True, "latest": info, "newer": newer, "current": __version__}
+
+
+def _set_progress(received: int, total: int) -> None:
+    job = RUNTIME.update_job
+    job.update(received=received, total=total if total > 0 else None)
+    RUNTIME.update_job = job
 
 
 def _download_and_stage() -> dict:
     from ... import update_check, updater
 
     info = updater.latest_release()
-    if not update_check.is_newer(info["version"], __version__):
+    version = info["version"]
+    if not update_check.is_newer(version, __version__):
         raise updater.UpdateError(f"当前已经是 {__version__}，没有更新的版本")
-    archive = os.path.join(updater.updates_dir(), f"Flandora-v{info['version']}.zip")
-    updater.download(info["asset"], archive, expected_sha256=info.get("sha256"))
-    return updater.stage(archive, info["version"])
+    RUNTIME.update_job = {
+        "phase": "downloading",
+        "version": version,
+        "message": "正在下载安装包",
+        "received": 0,
+        "total": None,
+    }
+    archive = os.path.join(updater.updates_dir(), f"Flandora-v{version}.zip")
+    updater.download(
+        info["asset"], archive, progress=_set_progress, expected_sha256=info.get("sha256")
+    )
+    RUNTIME.update_job = {
+        "phase": "staging",
+        "version": version,
+        "message": "正在校验并解压安装包",
+        "received": 0,
+        "total": None,
+    }
+    return updater.stage(archive, version, info["sha256"])
 
 
 @router.post("/api/update/download")
-async def api_update_download():
-    """下载并解压到 data/updates，登记为待安装；不碰正在运行的程序目录。"""
+def api_update_download():
+    """下载并解压到 data/updates；查询进度不等待锁，更新动作互斥。"""
     from ... import updater
 
+    refused = _begin_action()
+    if refused:
+        return refused
+    RUNTIME.update_job = {
+        "phase": "downloading",
+        "version": "",
+        "message": "正在查询最新版本",
+        "received": 0,
+        "total": None,
+    }
     try:
-        info = await asyncio.to_thread(_download_and_stage)
+        updater.clear_result()
+        info = _download_and_stage()
     except updater.UpdateError as e:
-        return JSONResponse({"ok": False, "error": str(e)}, 502)
-    return {"ok": True, "pending": info}
+        job = RUNTIME.update_job
+        job.update(phase="failed", message=str(e))
+        RUNTIME.update_job = job
+        return JSONResponse({"ok": False, "error": str(e), "job": job}, 502)
+    except Exception:
+        message = "下载或暂存失败，详细原因见运行日志"
+        job = RUNTIME.update_job
+        job.update(phase="failed", message=message)
+        RUNTIME.update_job = job
+        log.exception("[更新] 下载或暂存失败")
+        return JSONResponse({"ok": False, "error": message, "job": job}, 500)
+    else:
+        job = RUNTIME.update_job
+        job.update(phase="ready", message="安装包已下载并暂存")
+        RUNTIME.update_job = job
+        return {"ok": True, "pending": info, "job": job}
+    finally:
+        RUNTIME.update_lock.release()
+
+
+def _wait_ready(process, ready: str, timeout: float = 15.0) -> bool:
+    """脚本写入自身 PID 才算交接成立；脚本提前退出时立即失败。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with open(ready, encoding="utf-8") as fh:
+                pid = fh.read().strip()
+            if pid.isdigit() and int(pid) == process.pid:
+                return True
+        except OSError:
+            pass
+        if process.poll() is not None:
+            return False
+        time.sleep(0.05)
+    return False
+
+
+def _exit_soon() -> None:
+    timer = threading.Timer(0.8, lambda: os._exit(0))
+    timer.daemon = True
+    timer.start()
 
 
 @router.post("/api/update/install")
-async def api_update_install():
-    """写好替换脚本、拉起它，然后退出本进程让脚本接手。"""
-    import subprocess
+def api_update_install():
+    """启动事务脚本，确认它接手后才退出桥接；响应中断不会重放安装。"""
+    from ... import update_check, updater
 
-    from ... import updater
-
-    info = updater.pending()
-    if not info:
-        return JSONResponse({"ok": False, "error": "还没有下载好的安装包"}, 400)
-    if updater.install_mode() != "frozen":
-        return JSONResponse(
-            {
-                "ok": False,
-                "error": "源码模式没有可替换的安装目录：请在仓库里 git pull 后重装依赖",
-            },
-            400,
+    refused = _begin_action()
+    if refused:
+        return refused
+    handed_off = False
+    try:
+        info = updater.pending()
+        if not info:
+            return JSONResponse({"ok": False, "error": "还没有下载好的安装包"}, 400)
+        if updater.install_mode() != "frozen":
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "源码模式没有可替换的安装目录：请在仓库里 git pull 后重装依赖",
+                },
+                400,
+            )
+        if not updater.can_write_app_dir():
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "程序目录不可写（常见于 Program Files）：请以管理员身份运行脚本",
+                },
+                400,
+            )
+        if not update_check.is_newer(info["version"], __version__):
+            return JSONResponse(
+                {"ok": False, "error": f"当前已经是 {__version__}，不需要重装这个版本"}, 400
+            )
+        token = secrets.token_hex(12)
+        ready = updater.ready_path(token)
+        try:
+            os.remove(ready)
+        except FileNotFoundError:
+            pass
+        updater.clear_result()
+        RUNTIME.update_job = {
+            "phase": "installing",
+            "version": info["version"],
+            "message": "正在准备安装并重启",
+            "received": 0,
+            "total": None,
+            "token": token,
+        }
+        script = updater.write_swap_script(info, token=token)
+        command = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            script,
+        ]
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
         )
-    if not updater.can_write_app_dir():
-        return JSONResponse(
-            {
-                "ok": False,
-                "error": "程序目录不可写（常见于 Program Files）：请以管理员身份运行脚本",
-            },
-            400,
+        process = subprocess.Popen(
+            command,
+            creationflags=flags,
+            close_fds=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
-    script = updater.write_swap_script(info)
-    subprocess.Popen(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
-        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
-        close_fds=True,
-    )
-    threading.Timer(1.5, lambda: os._exit(0)).start()
-    log.info("[面板] 已拉起更新脚本，准备退出：%s", script)
-    return {"ok": True, "script": script, "message": "正在退出并替换，完成后会自动重启"}
+        if not _wait_ready(process, ready):
+            if process.poll() is not None:
+                raise updater.UpdateError("更新脚本提前退出，程序尚未替换；请查看更新日志")
+            process.terminate()
+            raise updater.UpdateError("更新脚本未能就绪，程序尚未退出；请查看更新日志后重试")
+        if process.poll() is not None:
+            raise updater.UpdateError("更新脚本提前退出，程序尚未替换；请查看更新日志")
+        RUNTIME.update_job = {
+            **RUNTIME.update_job,
+            "phase": "restarting",
+            "message": "正在退出并安装，完成后会自动重启",
+        }
+        handed_off = True
+        _exit_soon()
+        log.info("[面板] 更新脚本已接手，准备退出：%s", script)
+        return {
+            "ok": True,
+            "script": script,
+            "message": "正在安装并重启，完成后会自动确认新版面板",
+        }
+    except (updater.UpdateError, OSError) as e:
+        job = RUNTIME.update_job
+        job.update(phase="failed", message=str(e))
+        RUNTIME.update_job = job
+        return JSONResponse({"ok": False, "error": str(e), "job": job}, 502)
+    finally:
+        if not handed_off:
+            RUNTIME.update_lock.release()
 
 
 @router.post("/api/update/cancel")
 def api_update_cancel():
-    """放弃待安装的包（暂存目录与登记一起删掉）。"""
-    import shutil
-
+    """放弃待安装的暂存目录与登记；下载或安装进行中时拒绝。"""
     from ... import updater
 
-    info = updater.pending()
-    if info and info.get("staging"):
-        shutil.rmtree(info["staging"], ignore_errors=True)
-    updater.clear_pending()
-    return {"ok": True}
+    refused = _begin_action()
+    if refused:
+        return refused
+    try:
+        info = updater.pending()
+        if info and info.get("staging"):
+            shutil.rmtree(info["staging"], ignore_errors=True)
+            if os.path.isdir(info["staging"]):
+                return JSONResponse({"ok": False, "error": "暂存文件正在使用，暂不能取消"}, 500)
+        updater.clear_pending()
+        updater.clear_result()
+        RUNTIME.update_job = _idle_job()
+        return {"ok": True}
+    finally:
+        RUNTIME.update_lock.release()

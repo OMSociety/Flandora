@@ -102,11 +102,14 @@ def test_is_running_sees_a_listening_port(ports, monkeypatch):
     assert bridge.is_running() is True
 
 
-def test_start_clears_the_stop_event_before_launching(ports, monkeypatch, tmp_path):
-    main_py = tmp_path / "main.py"
-    main_py.write_text("# entry", encoding="utf-8")
-    monkeypatch.setattr(paths, "bridge_main", lambda: main_py)
-    monkeypatch.setattr(paths, "bridge_exe", lambda: tmp_path / "missing.exe")
+@pytest.mark.parametrize("packaged", [False, True])
+def test_start_clears_the_stop_event_before_launching(ports, monkeypatch, tmp_path, packaged):
+    exe = tmp_path / "Flandora-Bridge.exe"
+    entry = exe if packaged else tmp_path / "main.py"
+    entry.touch()
+    monkeypatch.setattr(paths, "bridge_main", lambda: entry)
+    monkeypatch.setattr(paths, "bridge_exe", lambda: exe)
+    monkeypatch.delenv("PYINSTALLER_RESET_ENVIRONMENT", raising=False)
     monkeypatch.setattr(paths, "python_for_scripts", lambda: Path(sys.executable))
     stop = _FakeStopRequest()
     monkeypatch.setattr(bridge_mod, "_stop_request", lambda: stop)
@@ -132,7 +135,10 @@ def test_start_clears_the_stop_event_before_launching(ports, monkeypatch, tmp_pa
     assert ok, message
     assert message == "已启动（PID 12345）"
     assert stop.cleared == 1
-    assert launched["cmd"][-1] == str(main_py)
+    assert launched["cmd"][-1] == str(entry)
+    assert launched["kwargs"]["env"].get("PYINSTALLER_RESET_ENVIRONMENT") == (
+        "1" if packaged else None
+    )
     assert launched["kwargs"]["cwd"] == str(paths.BRIDGE_DIR)
 
 

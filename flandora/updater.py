@@ -12,31 +12,25 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sys
 import time
-import urllib.error
 import urllib.request
 import zipfile
+from html.parser import HTMLParser
 
-from . import __version__, config
+from . import __version__, config, update_check
 
 log = logging.getLogger("flandora")
 
-REPO = "OMSociety/Flandora"
-RELEASES_PAGE = f"https://github.com/{REPO}/releases"
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
-ASSET_RE = re.compile(r'href="(/[^"]*/releases/download/[^"]+\.zip)"')
-SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
-#: 订阅条目的 ``<id>`` 里带 tag（形如 ``…/Repository/123/v1.2.3``）；标题是自由文本，
-#: 发布时写成「Flandora 1.2.3」也合法，版本识别不能只看标题。
-ATOM_TAG_RE = re.compile(r"<id>tag:github\.com,2008:Repository/\d+/([^<\s]+)</id>")
-VERSION_TAG_RE = re.compile(r"^[vV]?\d+\.\d+")
+SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 TIMEOUT = 20.0
 
 # 拉起新版本后观察它是否还活着的时间窗口：小于这个时间就退出视为「更新后起不来」
 STARTUP_GRACE_SECONDS = 20
-# 没提供哈希时的兜底校验：PyInstaller 打出来的主程序不可能只有几百 KB
+# PyInstaller 打出来的主程序不可能只有几百 KB。
 MIN_EXE_BYTES = 1024 * 1024
 # 发布包里的桥接主程序：既有「这份包是不是 Flandora」的标记作用，也是替换后要重启的那个
 MAIN_EXE = "Flandora-Bridge.exe"
@@ -84,77 +78,64 @@ def _fetch(url: str, timeout: float) -> bytes:
         return response.read()
 
 
-def _version_from_tag(tag: str) -> str:
-    return tag.strip().lstrip("vV")
+class _ReleaseAssets(HTMLParser):
+    """GitHub 的下载链接与摘要同属一个 li；不能拿相邻安装器的摘要校验 ZIP。"""
 
+    def __init__(self, path: str):
+        super().__init__()
+        self.path = path
+        self.in_row = False
+        self.links: list[str] = []
+        self.hashes: list[str] = []
+        self.matches: list[list[str]] = []
 
-def _asset_for(tag: str) -> str:
-    """在发布页的资源列表里找 zip。
+    def handle_starttag(self, tag, attrs):
+        if tag == "li":
+            self.in_row = True
+            self.links, self.hashes = [], []
+        elif self.in_row and tag == "a":
+            href = dict(attrs).get("href")
+            if href and "/releases/download/" in href:
+                self.links.append(href)
 
-    GitHub 的 release 页面资源是异步加载的，但 `expanded_assets/<tag>` 这个片段的 HTML
-    里带着真实的下载链接，不需要 JS 也不需要 API 配额。
-    """
-    page = f"{RELEASES_PAGE}/expanded_assets/{tag}"
-    try:
-        body = _fetch(page, TIMEOUT).decode("utf-8", "replace")
-    except Exception as e:  # noqa: BLE001 - 页面结构会变，失败就退到约定命名
-        log.warning(f"[更新] 取不到 {tag} 的资源列表: {e}")
-        raise UpdateError(f"取不到 {tag} 的资源列表：网络或接口异常，详细原因见运行日志") from e
-    match = ASSET_RE.search(body)
-    if not match:
-        # 退路：build.py 的命名约定是 Flandora-v<版本>.zip
-        return f"{RELEASES_PAGE}/download/{tag}/Flandora-{tag}.zip"
-    return "https://github.com" + match.group(1)
+    def handle_data(self, data):
+        value = data.strip()
+        if self.in_row and value.startswith("sha256:"):
+            self.hashes.append(value.removeprefix("sha256:"))
 
+    def handle_endtag(self, tag):
+        if tag == "li" and self.in_row:
+            if self.links == [self.path]:
+                self.matches.append(self.hashes)
+            self.in_row = False
 
-def asset_sha256(asset_url: str, timeout: float = TIMEOUT) -> str | None:
-    """取发布页为安装包附带的 sha256；没有或不合法时返回 None。
-
-    约定是资源旁边放一个同名加 ``.sha256`` 的文本文件（``shasum -a 256`` 的输出格式
-    即可）。没有它不算错误：调用方退到「zip 内 Flandora-Bridge.exe 存在且大小合理」，
-    并把「未校验哈希」写进日志。这里只做完整性提示，不是可信签名。
-    """
-    url = asset_url + ".sha256"
-    try:
-        body = _fetch(url, timeout).decode("utf-8", "replace")
-    except Exception as e:  # noqa: BLE001 - 没有校验文件是常态，不是失败
-        log.info("未取到 %s（%s），本次不做哈希校验", url, type(e).__name__)
-        return None
-    match = SHA256_RE.search(body)
-    if match is None:
-        log.info("%s 里没有 sha256，本次不做哈希校验", url)
-        return None
-    return match.group(1).lower()
+    def digest(self) -> str:
+        if len(self.matches) != 1:
+            raise UpdateError("无法在 GitHub 发布页确定唯一的 Flandora 便携包")
+        hashes = self.matches[0]
+        if len(hashes) != 1 or not SHA256_RE.fullmatch(hashes[0]):
+            raise UpdateError("无法核实 GitHub 便携包的 SHA-256，请稍后重试或从发布页手动安装")
+        return hashes[0].lower()
 
 
 def latest_release(timeout: float = TIMEOUT) -> dict:
-    """返回 {"version", "tag", "url", "asset", "sha256"}；查不到抛 UpdateError。
-
-    ``sha256`` 是可选字段：发布页没提供时为 None，下载阶段会退到兜底校验。
-    """
-    feed = f"https://github.com/{REPO}/releases.atom"
+    """取 GitHub 最新正式版及匹配其标签的便携包和 SHA-256。"""
     try:
-        body = _fetch(feed, timeout)
-    except Exception as e:  # noqa: BLE001 - 网络问题统一归一成能展示的错
+        tag = update_check.latest_tag(timeout)
+        path = f"/{update_check.REPO}/releases/download/{tag}/Flandora-{tag}.zip"
+        assets = _ReleaseAssets(path)
+        page = f"{update_check.RELEASES_PAGE}/expanded_assets/{tag}"
+        assets.feed(_fetch(page, timeout).decode("utf-8"))
+        assets.close()
+    except Exception as e:  # noqa: BLE001 - 网络和响应解析异常统一反馈到面板
         log.warning(f"[更新] 查不到最新版本: {e}")
         raise UpdateError("查不到最新版本：网络或接口异常，详细原因见运行日志") from e
-    text = body.decode("utf-8", "replace")
-    tags = [t for t in ATOM_TAG_RE.findall(text) if VERSION_TAG_RE.match(t)]
-    if not tags:
-        # 老式订阅条目只有标题：标题本身形如 v1.2.3 时按标题兜底
-        titles = re.findall(r"<title>([^<]+)</title>", text)
-        tags = [t.strip() for t in titles[1:] if VERSION_TAG_RE.match(t.strip())]
-    if not tags:
-        raise UpdateError("发布订阅里没有版本条目")
-    tag = tags[0]
-    version = _version_from_tag(tag)
-    asset = _asset_for(tag)
     return {
-        "version": version,
+        "version": tag.removeprefix("v"),
         "tag": tag,
-        "url": f"{RELEASES_PAGE}/tag/{tag}",
-        "asset": asset,
-        "sha256": asset_sha256(asset, timeout),
+        "url": f"{update_check.RELEASES_PAGE}/tag/{tag}",
+        "asset": "https://github.com" + path,
+        "sha256": assets.digest(),
     }
 
 
@@ -168,19 +149,20 @@ def download(
     timeout: float = TIMEOUT * 3,
     expected_sha256: str | None = None,
 ) -> str:
-    """下载到 `dest_path.part` 再改名，避免半截文件被当成完整包。
-
-    `expected_sha256` 有值就边写边算摘要并比对；不一致直接删掉半截文件报错。
-    没有哈希时只记录「未校验」，交给后面的 `extract()` 兜底检查程序文件。
-    """
-    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    """边下载边校验，只有完整且摘要一致的安装包才可替换目标文件。"""
+    if not isinstance(expected_sha256, str) or not SHA256_RE.fullmatch(expected_sha256):
+        raise UpdateError("缺少有效的 SHA-256，无法自动下载安装包")
     part = dest_path + ".part"
     request = urllib.request.Request(asset_url, headers={"User-Agent": f"Flandora/{__version__}"})
     total = 0
     digest = hashlib.sha256()
     try:
+        os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
         with _opener(request, timeout=timeout) as response:
-            length = int(response.headers.get("Content-Length") or 0)
+            header = response.headers.get("Content-Length")
+            length = int(header) if header is not None else 0
+            if length > MAX_DOWNLOAD_BYTES:
+                raise UpdateError("安装包超过 512 MB，拒绝下载")
             with open(part, "wb") as fh:
                 while True:
                     chunk = response.read(256 * 1024)
@@ -193,25 +175,22 @@ def download(
                     fh.write(chunk)
                     if progress:
                         progress(total, length)
+        if not total:
+            raise UpdateError("下载到 0 字节，安装包地址可能已经失效")
+        if header is not None and total != length:
+            raise UpdateError(f"安装包长度不符：期望 {length} 字节，实际 {total} 字节")
+        actual = digest.hexdigest()
+        if actual != expected_sha256.lower():
+            raise UpdateError(f"安装包 SHA-256 不一致：期望 {expected_sha256}，实际 {actual}")
+        os.replace(part, dest_path)
     except UpdateError:
         _remove_quietly(part)
         raise
     except Exception as e:  # noqa: BLE001 - 下载失败的各种网络异常统一归一
         _remove_quietly(part)
         log.warning(f"[更新] 下载失败: {e}")
-        raise UpdateError("下载失败：网络或接口异常，详细原因见运行日志") from e
-    if total == 0:
-        _remove_quietly(part)
-        raise UpdateError("下载到 0 字节，安装包地址可能已经失效")
-    if expected_sha256:
-        actual = digest.hexdigest()
-        if actual != expected_sha256.lower():
-            _remove_quietly(part)
-            raise UpdateError(f"安装包 sha256 不一致：期望 {expected_sha256}，实际 {actual}")
-        log.info("安装包 sha256 校验通过：%s", actual)
-    else:
-        log.info("发布页没有提供 sha256，跳过哈希校验，改为核对 zip 内容与文件大小")
-    os.replace(part, dest_path)
+        raise UpdateError("下载失败：请检查网络和磁盘可用空间，详细原因见运行日志") from e
+    log.info("安装包 SHA-256 校验通过：%s", actual)
     return dest_path
 
 
@@ -250,7 +229,7 @@ def extract(archive_path: str, target_dir: str) -> str:
 
 
 def _check_exe_size(exe_path: str) -> None:
-    """没有哈希可校时，用主程序体积挡掉损坏或占位包。
+    """用主程序体积挡掉损坏或占位包。
 
     PyInstaller 打出来的主程序通常在 10 MB 量级；不到 1 MiB 只可能是占位
     文件、被截断的包或错误资源，装上就会把能用的程序目录换成跑不起来的东西。
@@ -264,12 +243,26 @@ def _check_exe_size(exe_path: str) -> None:
         raise UpdateError(f"安装包里的 {MAIN_EXE} 只有 {size} 字节，明显不完整，拒绝安装")
 
 
-def stage(archive_path: str, version: str) -> dict:
-    """解压到暂存目录并登记为待安装。返回登记信息。"""
-    staging = os.path.join(updates_dir(), f"staging-{version}")
-    if os.path.isdir(staging):
+def stage(archive_path: str, version: str, expected_sha256: str) -> dict:
+    """校验下载包摘要，解压登记为待安装并保存同一摘要供后续安装核对。"""
+    if not isinstance(expected_sha256, str) or not SHA256_RE.fullmatch(expected_sha256):
+        raise UpdateError("缺少有效的 SHA-256，不能登记待安装包")
+    digest = hashlib.sha256()
+    try:
+        with open(archive_path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise UpdateError(f"读不到待安装包：{exc}") from exc
+    actual = digest.hexdigest()
+    if actual.lower() != expected_sha256.lower():
+        raise UpdateError("安装包 SHA-256 与发布页不一致，拒绝登记")
+    staging = os.path.join(updates_dir(), f"staging-{version}-{secrets.token_hex(4)}")
+    try:
+        payload_root = extract(archive_path, staging)
+    except Exception:
         shutil.rmtree(staging, ignore_errors=True)
-    payload_root = extract(archive_path, staging)
+        raise
     info = {
         "version": version,
         "staging": payload_root,
@@ -277,14 +270,18 @@ def stage(archive_path: str, version: str) -> dict:
         "staged_at": int(time.time()),
         "mode": install_mode(),
         "app_dir": app_dir(),
+        "sha256": actual,
     }
-    with open(pending_file(), "w", encoding="utf-8") as fh:
+    target = pending_file()
+    temporary = target + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as fh:
         json.dump(info, fh, ensure_ascii=False, indent=2)
+    os.replace(temporary, target)
     return info
 
 
 def pending() -> dict | None:
-    """读待安装登记；没有或读不出来都返回 None。"""
+    """读带摘要的待安装登记；旧登记、缺失包或失效摘要均不可安装。"""
     path = pending_file()
     if not os.path.isfile(path):
         return None
@@ -295,7 +292,19 @@ def pending() -> dict | None:
         return None
     if not isinstance(info, dict) or not info.get("staging"):
         return None
-    if not os.path.isdir(info["staging"]):
+    version = info.get("version")
+    digest = info.get("sha256")
+    archive = info.get("archive")
+    if (
+        not isinstance(version, str)
+        or not update_check.parse_version(version)
+        or not isinstance(digest, str)
+        or not SHA256_RE.fullmatch(digest)
+        or not isinstance(archive, str)
+        or os.path.basename(archive) != f"Flandora-v{version}.zip"
+        or not os.path.isfile(archive)
+        or not os.path.isdir(info["staging"])
+    ):
         return None
     return info
 
@@ -319,136 +328,144 @@ def can_write_app_dir() -> bool:
         return False
 
 
-def _ps_literal(value: str) -> str:
-    """把路径写成 PowerShell 双引号字面量，转义反引号、引号与美元符。
+def swap_script(
+    info: dict,
+    backup_dir: str | None = None,
+    *,
+    token: str | None = None,
+    port: int | None = None,
+    grace: int | None = None,
+) -> str:
+    """生成具备安装握手、逐文件校验和就绪确认的 PowerShell 更新事务。"""
+    from .update_swap import render_swap
 
-    路径按 PowerShell 单引号字符串拼：目录名里一旦有单引号，直接拼接就是语法错误，更新停在
-    半途。双引号串的转义序列固定（`````、```"``、```$``），任何路径都能安全嵌入。
-    """
-    escaped = value.replace("`", "``").replace('"', '`"').replace("$", "`$")
-    return f'"{escaped}"'
-
-
-def swap_script(info: dict, backup_dir: str | None = None) -> str:
-    """生成「等本进程退出 → 备份程序目录 → 覆盖 → 重启并观察」的 PowerShell 脚本。
-
-    失败时把备份挪回去，保证程序至少还能启动。新版本拉起后观察
-    ``STARTUP_GRACE_SECONDS`` 秒；进程提前退出同样算失败并回滚——「更新成功但起不来」
-    比不更新更糟，用户至少还能回到备份里那份能跑的版本。
-
-    拉起的是管理器（``Flandora.exe``）而不是桥接：管理器是用户入口，桥接由它启动；
-    只拉桥接会让托盘图标消失。老安装里没有管理器时退回桥接。启动交给资源管理器
-    （``explorer.exe``）：更新脚本可能以管理员权限运行，直接启动会让新版本继承
-    提权，微信与桥接从此不在同一权限级别。
-    """
     target = info.get("app_dir") or app_dir()
     staging = info["staging"]
-    version = info.get("version", "")
-    backup = backup_dir or os.path.join(updates_dir(), f"backup-{version or 'old'}")
-    exe = os.path.join(target, MAIN_EXE)
-    launch = os.path.join(target, LAUNCH_EXE)
-    log_path = os.path.join(updates_dir(), f"apply-{version or 'update'}.log")
-    lines = [
-        '$ErrorActionPreference = "Stop"',
-        f"# 本进程 {os.getpid()} 退出后再动程序目录，最多等 60 秒",
-        f"Wait-Process -Id {os.getpid()} -Timeout 60 -ErrorAction SilentlyContinue",
-        "Start-Sleep -Milliseconds 800",
-        f"$target = {_ps_literal(target)}",
-        f"$staging = {_ps_literal(staging)}",
-        f"$backup = {_ps_literal(backup)}",
-        f"$exe = {_ps_literal(exe)}",
-        f"$launch = {_ps_literal(launch)}",
-        f"$log = {_ps_literal(log_path)}",
-        "Start-Transcript -Path $log -Force | Out-Null",
-        "if (-not (Test-Path -LiteralPath $launch)) { $launch = $exe }",
-        f"$grace = {STARTUP_GRACE_SECONDS}",
-        f"# 本次更新到 {version or '未知版本'}",
-        "# 管理器与桥接都从程序目录里跑；进程活着时 exe 被映像锁住，挪不动也删不掉。",
-        "function Stop-OurProcesses {",
-        "  Get-Process -Name 'Flandora', 'Flandora-Bridge' -ErrorAction SilentlyContinue |",
-        "    Where-Object { $_.Path -and $_.Path.StartsWith($target, 'OrdinalIgnoreCase') } |",
-        "    Stop-Process -Force -ErrorAction SilentlyContinue",
-        "}",
-        "function Wait-OurProcessesGone {",
-        "  for ($i = 0; $i -lt 60; $i++) {",
-        "    $left = Get-Process -Name 'Flandora', 'Flandora-Bridge' -ErrorAction SilentlyContinue |",
-        "      Where-Object { $_.Path -and $_.Path.StartsWith($target, 'OrdinalIgnoreCase') }",
-        "    if (-not $left) { return }",
-        "    Start-Sleep -Milliseconds 500",
-        "  }",
-        "}",
-        "Stop-OurProcesses",
-        "Wait-OurProcessesGone",
-        "if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }",
-        "New-Item -ItemType Directory -Path $backup -Force | Out-Null",
-        "try {",
-        "  $moved = $false",
-        "  for ($attempt = 0; $attempt -lt 40; $attempt++) {",
-        "    try {",
-        "      Get-ChildItem -LiteralPath $target -Force | Where-Object { $_.Name -ne 'data' } | ForEach-Object {",
-        "        Move-Item -LiteralPath $_.FullName -Destination (Join-Path $backup $_.Name) -Force",
-        "      }",
-        "      $moved = $true",
-        "      break",
-        "    } catch {",
-        "      Start-Sleep -Milliseconds 500",
-        "    }",
-        "  }",
-        "  if (-not $moved) { throw '程序目录里的文件仍被占用，挪不进备份' }",
-        "  Get-ChildItem -LiteralPath $staging -Force | ForEach-Object {",
-        "    Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force",
-        "  }",
-        "  # 更新脚本可能运行在管理员权限下；直接 Start-Process 会让新版本继承提权，",
-        "  # 微信与桥接从此不在同一权限级别，发送与点击都会被 UIPI 拦下。交给已登录的",
-        "  # 资源管理器启动，新版本就回到普通权限。",
-        "  Start-Process -FilePath explorer.exe -ArgumentList ('\"' + $launch + '\"')",
-        "  $proc = $null",
-        "  for ($i = 0; $i -lt 40 -and $null -eq $proc; $i++) {",
-        "    Start-Sleep -Milliseconds 500",
-        "    $proc = Get-Process -Name 'Flandora', 'Flandora-Bridge' -ErrorAction SilentlyContinue |",
-        "      Where-Object { $_.Path -and $_.Path.StartsWith($target, 'OrdinalIgnoreCase') } |",
-        "      Select-Object -First 1",
-        "  }",
-        '  if ($null -eq $proc) { throw "拉起后 20 秒内没看到管理器进程（$launch）" }',
-        "  $deadline = (Get-Date).AddSeconds($grace)",
-        "  $alive = $true",
-        "  while ((Get-Date) -lt $deadline) {",
-        "    Start-Sleep -Milliseconds 500",
-        "    $live = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue",
-        "    if ($null -eq $live -or $live.HasExited) { $alive = $false; break }",
-        "  }",
-        '  if (-not $alive) { throw "新版本启动后 $grace 秒内退出（进程 $($proc.Id) 已不在）" }',
-        "  Write-Host '更新完成，新版本正在运行'",
-        "} catch {",
-        "  Write-Host ('更新失败：' + $_.Exception.Message)",
-        "  # 回滚：先清掉新版本铺进来的文件（data 目录不动），再把备份覆盖回去。",
-        "  # 备份里一定有原版本的每个文件，不清就会留下新版本多出来的那几个。",
-        "  Stop-OurProcesses",
-        "  Wait-OurProcessesGone",
-        "  Get-ChildItem -LiteralPath $target -Force | Where-Object { $_.Name -ne 'data' } | Remove-Item -Recurse -Force",
-        "  Get-ChildItem -LiteralPath $backup -Force | ForEach-Object {",
-        "    Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force",
-        "  }",
-        "  Write-Host ('已回滚到原版本，备份留在：' + $backup)",
-        "} finally {",
-        "  Stop-Transcript | Out-Null",
-        "}",
-    ]
-    return "\r\n".join(lines) + "\r\n"
+    version = str(info.get("version") or "")
+    archive = info.get("archive")
+    digest = info.get("sha256")
+    if (
+        not update_check.parse_version(version)
+        or not isinstance(archive, str)
+        or not isinstance(digest, str)
+        or not SHA256_RE.fullmatch(digest)
+    ):
+        raise UpdateError("待安装包缺少有效的版本或 SHA-256")
+    token = token or secrets.token_hex(12)
+    backup = backup_dir or os.path.join(updates_dir(), f"backup-{version}-{token}")
+    return render_swap(
+        target=target,
+        staging=staging,
+        archive=archive,
+        sha256=digest,
+        backup=backup,
+        updates=updates_dir(),
+        version=version,
+        pid=os.getpid(),
+        token=token,
+        port=int(config.WEB_PORT) if port is None else port,
+        grace=STARTUP_GRACE_SECONDS if grace is None else grace,
+    )
 
 
-def write_swap_script(info: dict) -> str:
-    """把替换脚本写到 data/updates/ 下并返回路径。
-
-    脚本文本里已经是 CRLF，写盘时关掉换行翻译（``newline=""``），否则会再插一个
-    CR，变成 ``\\r\\r\\n``。
-    """
-    version = info.get("version", "new")
-    path = os.path.join(updates_dir(), f"apply-{version}.ps1")
+def write_swap_script(
+    info: dict,
+    *,
+    token: str | None = None,
+    backup_dir: str | None = None,
+) -> str:
+    """把带 UTF-8 BOM 和单一 CRLF 的命令写进暂存目录。"""
+    version = str(info.get("version") or "")
+    if not update_check.parse_version(version):
+        raise UpdateError("待安装包的版本号无效")
+    token = token or secrets.token_hex(12)
+    path = os.path.join(updates_dir(), f"apply-{version}-{token}.ps1")
     with open(path, "w", encoding="utf-8-sig", newline="") as fh:
-        fh.write(swap_script(info))
+        fh.write(swap_script(info, backup_dir, token=token))
     log.info("更新脚本已写入 %s", path)
     return path
+
+
+def ready_path(token: str) -> str:
+    return os.path.join(updates_dir(), f"ready-{token}")
+
+
+def result_path() -> str:
+    return os.path.join(updates_dir(), "result.json")
+
+
+def clear_result() -> None:
+    _remove_quietly(result_path())
+
+
+def read_result() -> dict | None:
+    """读取安装脚本留下的结果；字段来自暂存数据，只按白名单返回。"""
+    try:
+        with open(result_path(), encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict) or raw.get("phase") not in {
+        "installing",
+        "restarting",
+        "success",
+        "failed",
+        "rolled_back",
+    }:
+        return None
+    version = raw.get("version")
+    token = raw.get("token")
+    pid = raw.get("pid")
+    if (
+        not isinstance(version, str)
+        or not update_check.parse_version(version)
+        or not isinstance(token, str)
+        or not re.fullmatch(r"[a-zA-Z0-9_-]+", token)
+        or not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 0
+    ):
+        return None
+    message = raw.get("message")
+    return {
+        "phase": raw["phase"],
+        "message": message if isinstance(message, str) else "",
+        "version": version,
+        "token": token,
+        "pid": pid,
+    }
+
+
+def _process_alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        api.OpenProcess.restype = wintypes.HANDLE
+        api.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        api.GetExitCodeProcess.restype = wintypes.BOOL
+        api.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = api.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            code = wintypes.DWORD()
+            return bool(api.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259)
+        finally:
+            api.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def transaction_active() -> bool:
+    """脚本已进入交接且仍在运行时，不清理它拥有的文件。"""
+    result = read_result()
+    return bool(result and result["phase"] == "restarting" and _process_alive(result["pid"]))
 
 
 def _remove_quietly(path: str) -> None:

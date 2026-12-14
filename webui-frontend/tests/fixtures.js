@@ -28,7 +28,9 @@ export const updateFixture = {
   app_dir: 'C:/Flandora',
   app_dir_writable: true,
   latest: null,
+  newer: false,
   pending: null,
+  job: { phase: 'idle', version: '', message: '', received: 0, total: null },
 }
 
 export const configFixture = {

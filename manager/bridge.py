@@ -158,8 +158,10 @@ class BridgeProcess:
             if not main.exists():
                 return False, f"找不到桥接主程序：{main}"
             exe = paths.bridge_exe()
+            env = os.environ.copy()
             if exe.exists():
                 cmd = [str(exe)]
+                env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
             else:
                 python = paths.python_for_scripts()
                 if not python.exists():
@@ -170,7 +172,6 @@ class BridgeProcess:
                 _stop_request().clear()
             except Exception as exc:  # noqa: BLE001  —— 清不掉就让桥接自己判定
                 return False, f"重置停止信号失败：{exc}"
-            env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUTF8"] = "1"
             flags = subprocess.CREATE_NO_WINDOW if paths.IS_WINDOWS else 0

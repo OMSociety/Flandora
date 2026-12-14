@@ -32,6 +32,9 @@ class AppRuntime:
         self._store: Store | None = None
         self._ob_server_claimed = False
         self._update_available: dict[str, Any] | None = None
+        # 操作锁跨下载和安装握手持有；进度快照只占用短锁，轮询不等下载结束。
+        self.update_lock = threading.Lock()
+        self._update_job: dict[str, Any] = {}
 
     @property
     def sender(self) -> Sender | None:
@@ -94,6 +97,16 @@ class AppRuntime:
     def update_available(self, value: dict[str, Any] | None) -> None:
         with self._lock:
             self._update_available = value
+
+    @property
+    def update_job(self) -> dict[str, Any]:
+        with self._lock:
+            return self._update_job.copy()
+
+    @update_job.setter
+    def update_job(self, value: dict[str, Any]) -> None:
+        with self._lock:
+            self._update_job = value.copy()
 
     def online_flags(self) -> dict[str, bool]:
         """``online`` 与 ``good`` 的唯一判定：心跳与 ``get_status`` 共用这一份。

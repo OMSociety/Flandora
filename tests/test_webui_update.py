@@ -1,8 +1,9 @@
 """更新端点的离线测试：不触网，也不真的拉起 PowerShell。"""
 
-import asyncio
 import json
 import os
+
+import pytest
 
 from flandora import updater
 from flandora.runtime import RUNTIME
@@ -17,6 +18,24 @@ def _isolate(monkeypatch, tmp_path):
     monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
 
 
+def _pending(tmp_path, version="99.0.0", digest="ab" * 32):
+    staging = tmp_path / "staging"
+    staging.mkdir(exist_ok=True)
+    archive = tmp_path / f"Flandora-v{version}.zip"
+    archive.write_bytes(b"archive")
+    info = {
+        "version": version,
+        "staging": str(staging),
+        "archive": str(archive),
+        "sha256": digest,
+        "app_dir": str(tmp_path / "app"),
+    }
+    os.makedirs(updater.updates_dir(), exist_ok=True)
+    with open(updater.pending_file(), "w", encoding="utf-8") as fh:
+        json.dump(info, fh)
+    return info
+
+
 def test_update_status_reports_source_mode(monkeypatch, tmp_path):
     _isolate(monkeypatch, tmp_path)
     monkeypatch.setattr(RUNTIME, "update_available", {})
@@ -26,6 +45,8 @@ def test_update_status_reports_source_mode(monkeypatch, tmp_path):
     assert data["current"] == updater.__dict__.get("__version__") or data["current"]
     assert data["pending"] is None
     assert data["app_dir"].endswith("Flandora")
+    assert data["job"]["phase"] == "idle"
+    assert data["newer"] is False
 
 
 def test_update_check_reports_newer_version(monkeypatch):
@@ -70,19 +91,26 @@ def test_update_download_stages_archive(monkeypatch, tmp_path):
         seen["dest"] = dest
         seen["sha256"] = expected_sha256
         open(dest, "wb").write(b"zip")
+        progress(2, 4)
+        seen["progress"] = RUNTIME.update_job
         return dest
 
-    def fake_stage(archive, version):
+    def fake_stage(archive, version, expected_sha256):
         seen["staged"] = version
+        seen["stage_digest"] = expected_sha256
         return {"version": version, "staging": str(tmp_path / "staging-9.9.9")}
 
     monkeypatch.setattr(updater, "download", fake_download)
     monkeypatch.setattr(updater, "stage", fake_stage)
-    data = asyncio.run(update_api.api_update_download())
+    data = update_api.api_update_download()
     assert data["ok"] is True and data["pending"]["version"] == "9.9.9"
     assert seen["url"] == "a" and seen["staged"] == "9.9.9"
     assert seen["dest"].endswith("Flandora-v9.9.9.zip")
     assert seen["sha256"] == digest
+    assert seen["stage_digest"] == digest
+    assert seen["progress"]["phase"] == "downloading"
+    assert (seen["progress"]["received"], seen["progress"]["total"]) == (2, 4)
+    assert data["job"]["phase"] == "ready"
 
 
 def test_update_download_reports_no_newer_version(monkeypatch, tmp_path):
@@ -92,25 +120,22 @@ def test_update_download_reports_no_newer_version(monkeypatch, tmp_path):
         "latest_release",
         lambda timeout=None: {"version": "0.0.1", "tag": "v0.0.1", "url": "u", "asset": "a"},
     )
-    response = asyncio.run(update_api.api_update_download())
+    response = update_api.api_update_download()
     assert response.status_code == 502
     assert "没有更新的版本" in _body(response)["error"]
 
 
 def test_update_install_requires_pending(monkeypatch, tmp_path):
     _isolate(monkeypatch, tmp_path)
-    response = asyncio.run(update_api.api_update_install())
+    response = update_api.api_update_install()
     assert response.status_code == 400
     assert "还没有下载" in _body(response)["error"]
 
 
 def test_update_install_refuses_in_source_mode(monkeypatch, tmp_path):
     _isolate(monkeypatch, tmp_path)
-    staging = tmp_path / "staging"
-    staging.mkdir()
-    with open(updater.pending_file(), "w", encoding="utf-8") as fh:
-        json.dump({"version": "9.9.9", "staging": str(staging)}, fh)
-    response = asyncio.run(update_api.api_update_install())
+    _pending(tmp_path)
+    response = update_api.api_update_install()
     assert response.status_code == 400
     assert "git pull" in _body(response)["error"]
     assert updater.pending() is not None
@@ -118,11 +143,172 @@ def test_update_install_refuses_in_source_mode(monkeypatch, tmp_path):
 
 def test_update_cancel_clears_staging(monkeypatch, tmp_path):
     _isolate(monkeypatch, tmp_path)
-    staging = tmp_path / "staging"
-    staging.mkdir()
-    (staging / "Flandora-Bridge.exe").write_bytes(b"MZ")
-    with open(updater.pending_file(), "w", encoding="utf-8") as fh:
-        json.dump({"version": "9.9.9", "staging": str(staging)}, fh)
+    info = _pending(tmp_path)
     assert update_api.api_update_cancel()["ok"] is True
     assert updater.pending() is None
-    assert not os.path.isdir(staging)
+    assert not os.path.isdir(info["staging"])
+
+
+def test_update_mutations_are_mutually_exclusive_and_progress_does_not_wait(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    RUNTIME.update_job = {"phase": "downloading", "received": 1, "total": 2}
+    assert update_api.api_update_status()["job"]["received"] == 1
+    assert RUNTIME.update_lock.acquire(blocking=False)
+    try:
+        assert update_api.api_update_download().status_code == 409
+        assert update_api.api_update_install().status_code == 409
+        assert update_api.api_update_cancel().status_code == 409
+    finally:
+        RUNTIME.update_lock.release()
+
+
+def test_new_process_cannot_clear_files_owned_by_live_rollout(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    info = _pending(tmp_path)
+    os.makedirs(updater.updates_dir(), exist_ok=True)
+    with open(updater.result_path(), "w", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "phase": "restarting",
+                "message": "等待新版面板",
+                "version": "99.0.0",
+                "token": "handoff",
+                "pid": os.getpid(),
+            },
+            fh,
+        )
+    RUNTIME.update_job = {}
+    for action in (
+        update_api.api_update_download,
+        update_api.api_update_install,
+        update_api.api_update_cancel,
+    ):
+        assert action().status_code == 409
+    assert updater.transaction_active()
+    assert updater.pending() == info
+    assert os.path.isfile(updater.result_path())
+    assert RUNTIME.update_lock.acquire(blocking=False)
+    RUNTIME.update_lock.release()
+
+
+def test_download_releases_lock_when_result_cleanup_fails(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+
+    def unavailable():
+        raise OSError("updates 不可写")
+
+    monkeypatch.setattr(updater, "clear_result", unavailable)
+    response = update_api.api_update_download()
+    assert response.status_code == 500
+    assert RUNTIME.update_job["phase"] == "failed"
+    assert RUNTIME.update_lock.acquire(blocking=False)
+    RUNTIME.update_lock.release()
+
+
+def test_ready_file_must_belong_to_the_started_script(tmp_path):
+    ready = tmp_path / "ready-fake"
+    ready.write_text("54321", encoding="utf-8")
+
+    class Process:
+        pid = 12345
+
+        def poll(self):
+            return None
+
+    assert not update_api._wait_ready(Process(), str(ready), timeout=0.05)
+
+
+def test_install_waits_for_script_handoff_then_exits(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    _pending(tmp_path)
+    monkeypatch.setattr(updater, "install_mode", lambda: "frozen")
+    monkeypatch.setattr(updater, "can_write_app_dir", lambda: True)
+    exited = []
+
+    def fake_write(info, *, token=None):
+        ready = updater.ready_path(token)
+        with open(ready, "w", encoding="utf-8") as fh:
+            fh.write("12345")
+        return str(tmp_path / "swap.ps1")
+
+    class Process:
+        pid = 12345
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            raise AssertionError("已交接的脚本不应被终止")
+
+    monkeypatch.setattr(updater, "write_swap_script", fake_write)
+    monkeypatch.setattr(update_api.subprocess, "Popen", lambda *args, **kw: Process())
+    monkeypatch.setattr(update_api, "_exit_soon", lambda: exited.append(True))
+    result = update_api.api_update_install()
+    try:
+        assert result["ok"] is True
+        assert exited == [True]
+        assert RUNTIME.update_job["phase"] == "restarting"
+        assert RUNTIME.update_job["token"]
+        assert RUNTIME.update_job["version"] == "99.0.0"
+    finally:
+        RUNTIME.update_lock.release()
+
+
+def test_install_recovers_from_script_that_exits_before_handoff(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    _pending(tmp_path)
+    monkeypatch.setattr(updater, "install_mode", lambda: "frozen")
+    monkeypatch.setattr(updater, "can_write_app_dir", lambda: True)
+    monkeypatch.setattr(
+        updater, "write_swap_script", lambda info, *, token: str(tmp_path / "swap.ps1")
+    )
+    monkeypatch.setattr(update_api, "_exit_soon", lambda: pytest.fail("未交接不应退出"))
+
+    class Process:
+        def poll(self):
+            return 1
+
+        def terminate(self):
+            raise AssertionError("已退出的脚本不应再终止")
+
+    monkeypatch.setattr(update_api.subprocess, "Popen", lambda *args, **kw: Process())
+    response = update_api.api_update_install()
+    assert response.status_code == 502
+    assert "提前退出" in _body(response)["error"]
+    assert RUNTIME.update_job["phase"] == "failed"
+    assert updater.pending() is not None
+    assert RUNTIME.update_lock.acquire(blocking=False)
+    RUNTIME.update_lock.release()
+
+
+def test_status_restores_script_result_after_restart(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    os.makedirs(updater.updates_dir(), exist_ok=True)
+    result = {
+        "phase": "rolled_back",
+        "message": "启动失败；已回滚并校验原版本",
+        "version": "99.0.0",
+        "token": "abc123",
+        "pid": 888,
+    }
+    with open(updater.result_path(), "w", encoding="utf-8") as fh:
+        json.dump(result, fh)
+    RUNTIME.update_job = {}
+    data = update_api.api_update_status()
+    assert data["job"]["phase"] == "rolled_back"
+    assert "已回滚" in data["job"]["message"]
+    assert data["current"] != "99.0.0"
+
+
+def test_success_result_requires_current_version_to_match(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    os.makedirs(updater.updates_dir(), exist_ok=True)
+    good = {"phase": "success", "version": update_api.__version__, "token": "abc123", "pid": 888}
+    with open(updater.result_path(), "w", encoding="utf-8") as fh:
+        json.dump(good, fh)
+    RUNTIME.update_job = {}
+    assert update_api.api_update_status()["job"]["phase"] == "success"
+    good["version"] = "99.0.0"
+    with open(updater.result_path(), "w", encoding="utf-8") as fh:
+        json.dump(good, fh)
+    assert update_api.api_update_status()["job"]["phase"] == "idle"

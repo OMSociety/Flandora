@@ -7,7 +7,7 @@ import zipfile
 
 import pytest
 
-from flandora import updater
+from flandora import update_check, updater
 
 # 体积校验的下限是 1 MiB，占位文件必须真的够大，否则 extract() 会按「不完整」拒绝
 _FAKE_EXE = b"MZ" + b"\0" * (updater.MIN_EXE_BYTES - 2)
@@ -48,80 +48,53 @@ def test_install_mode_and_app_dir_point_at_repo():
     assert os.path.isfile(os.path.join(updater.app_dir(), "run_bridge.py"))
 
 
-def test_latest_release_reads_tag_and_asset(monkeypatch):
-    atom = (
-        '<feed xmlns="http://www.w3.org/2005/Atom">'
-        "<title>Release notes from Flandora</title>"
-        "<entry><title>v1.3.0</title></entry>"
-        "<entry><title>v1.2.0</title></entry></feed>"
-    ).encode("utf-8")
-    page = b'<a href="/OMSociety/Flandora/releases/download/v1.3.0/Flandora-v1.3.0.zip">x</a>'
-
-    def fake_fetch(url, timeout):
-        return page if "expanded_assets" in url else atom
-
-    monkeypatch.setattr(updater, "_fetch", fake_fetch)
-    info = updater.latest_release()
-    assert info["version"] == "1.3.0"
-    assert info["tag"] == "v1.3.0"
-    assert info["asset"].endswith("/releases/download/v1.3.0/Flandora-v1.3.0.zip")
-    assert info["asset"].startswith("https://github.com/OMSociety/Flandora")
-    # 假发布页没有 .sha256 资源，字段存在但为空
-    assert info["sha256"] is None
-
-
-def test_latest_release_uses_atom_id_when_title_is_freeform(monkeypatch):
-    atom = (
-        '<feed xmlns="http://www.w3.org/2005/Atom">'
-        "<title>Release notes from Flandora</title>"
-        "<entry><id>tag:github.com,2008:Repository/1430190978/v1.2.3</id>"
-        "<title>Flandora 1.2.3</title></entry>"
-        "<entry><id>tag:github.com,2008:Repository/1430190978/v1.2.2</id>"
-        "<title>Flandora 1.2.2</title></entry></feed>"
-    ).encode("utf-8")
-    page = b'<a href="/OMSociety/Flandora/releases/download/v1.2.3/Flandora-v1.2.3.zip">x</a>'
-
-    def fake_fetch(url, timeout):
-        return page if "expanded_assets" in url else atom
-
-    monkeypatch.setattr(updater, "_fetch", fake_fetch)
-    info = updater.latest_release()
-    assert info["tag"] == "v1.2.3"
-    assert info["version"] == "1.2.3"
-
-
-def test_asset_sha256_reads_sibling_file(monkeypatch):
-    digest = "ab" * 32
-    monkeypatch.setattr(
-        updater, "_fetch", lambda url, timeout: f"{digest}  Flandora-v1.3.0.zip\n".encode()
+def _assets(monkeypatch, zip_name, digest):
+    monkeypatch.setattr(update_check, "latest_tag", lambda timeout: "v1.3.0")
+    root = "/OMSociety/Flandora/releases/download/v1.3.0/"
+    rows = [
+        ("other.zip", "sha256:" + "cc" * 32),
+        (zip_name, digest),
+        ("setup.exe", "sha256:" + "dd" * 32),
+    ]
+    page = "".join(
+        f'<li class="Box-row"><a href="{root}{name}">file</a><span>{sha}</span></li>'
+        for name, sha in rows
     )
-    assert updater.asset_sha256("https://example.invalid/Flandora-v1.3.0.zip") == digest
+
+    def fetch(url, timeout):
+        assert url == "https://github.com/OMSociety/Flandora/releases/expanded_assets/v1.3.0"
+        return page.encode()
+
+    monkeypatch.setattr(updater, "_fetch", fetch)
 
 
-def test_asset_sha256_absent_returns_none(monkeypatch):
-    def boom(url, timeout):
-        raise OSError("404")
+def test_latest_release_matches_zip_and_its_own_digest(monkeypatch):
+    _assets(monkeypatch, "Flandora-v1.3.0.zip", "sha256:" + "ab" * 32)
+    info = updater.latest_release()
+    assert info["version"] == "1.3.0" and info["tag"] == "v1.3.0"
+    assert (
+        info["asset"]
+        == "https://github.com/OMSociety/Flandora/releases/download/v1.3.0/Flandora-v1.3.0.zip"
+    )
+    assert info["sha256"] == "ab" * 32
 
-    monkeypatch.setattr(updater, "_fetch", boom)
-    assert updater.asset_sha256("https://example.invalid/Flandora-v1.3.0.zip") is None
-    monkeypatch.setattr(updater, "_fetch", lambda url, timeout: b"no hash here")
-    assert updater.asset_sha256("https://example.invalid/Flandora-v1.3.0.zip") is None
 
-
-def test_latest_release_without_versions_raises(monkeypatch):
-    monkeypatch.setattr(updater, "_fetch", lambda url, timeout: b"<feed><title>x</title></feed>")
+@pytest.mark.parametrize(
+    "name,digest",
+    [
+        ("Flandora-v1.3.1.zip", "sha256:" + "ab" * 32),
+        ("Flandora-v1.3.0.zip", ""),
+        ("Flandora-v1.3.0.zip", "sha256:" + "ff" * 33),
+    ],
+)
+def test_release_rejects_wrong_zip_or_missing_digest(monkeypatch, name, digest):
+    _assets(monkeypatch, name, digest)
     with pytest.raises(updater.UpdateError):
         updater.latest_release()
 
 
-def test_asset_falls_back_to_build_naming(monkeypatch):
-    monkeypatch.setattr(updater, "_fetch", lambda url, timeout: b"<html>nothing</html>")
-    asset = updater._asset_for("v9.9.9")
-    assert asset.endswith("/releases/download/v9.9.9/Flandora-v9.9.9.zip")
-
-
 def test_download_writes_file_and_reports_progress(monkeypatch, tmp_path):
-    body = b"x" * 1000
+    body = b"x" * 300_000
     monkeypatch.setattr(updater, "_opener", lambda request, timeout: FakeResponse(body))
     seen = []
     dest = str(tmp_path / "pkg.zip")
@@ -129,17 +102,18 @@ def test_download_writes_file_and_reports_progress(monkeypatch, tmp_path):
         "https://example.invalid/pkg.zip",
         dest,
         progress=lambda got, total: seen.append((got, total)),
+        expected_sha256=hashlib.sha256(body).hexdigest(),
     )
     assert os.path.isfile(dest)
     assert not os.path.exists(dest + ".part")
     with open(dest, "rb") as fh:
         assert fh.read() == body
-    assert seen and seen[-1] == (1000, 1000)
+    assert 0 < seen[0][0] < len(body) and seen[-1] == (len(body), len(body))
 
 
-def test_download_rejects_empty_body(monkeypatch, tmp_path):
-    monkeypatch.setattr(updater, "_opener", lambda request, timeout: FakeResponse(b""))
-    with pytest.raises(updater.UpdateError, match="0 字节"):
+def test_download_requires_digest_before_connecting(monkeypatch, tmp_path):
+    monkeypatch.setattr(updater, "_opener", lambda *a, **kw: pytest.fail("不应发起网络请求"))
+    with pytest.raises(updater.UpdateError, match="SHA-256"):
         updater.download("https://example.invalid/pkg.zip", str(tmp_path / "pkg.zip"))
 
 
@@ -149,27 +123,23 @@ def test_download_wraps_network_errors(monkeypatch, tmp_path):
 
     monkeypatch.setattr(updater, "_opener", boom)
     with pytest.raises(updater.UpdateError, match="下载失败"):
-        updater.download("https://example.invalid/pkg.zip", str(tmp_path / "pkg.zip"))
+        updater.download(
+            "https://example.invalid/pkg.zip", str(tmp_path / "pkg.zip"), expected_sha256="ab" * 32
+        )
     assert not os.path.exists(str(tmp_path / "pkg.zip.part"))
 
 
-def test_download_accepts_matching_sha256(monkeypatch, tmp_path):
-    body = b"x" * 1000
-    monkeypatch.setattr(updater, "_opener", lambda request, timeout: FakeResponse(body))
-    dest = str(tmp_path / "pkg.zip")
-    updater.download(
-        "https://example.invalid/pkg.zip", dest, expected_sha256=hashlib.sha256(body).hexdigest()
-    )
-    assert os.path.isfile(dest)
-
-
-def test_download_rejects_sha256_mismatch(monkeypatch, tmp_path):
-    monkeypatch.setattr(updater, "_opener", lambda request, timeout: FakeResponse(b"x" * 1000))
-    dest = str(tmp_path / "pkg.zip")
-    with pytest.raises(updater.UpdateError, match="sha256 不一致"):
-        updater.download("https://example.invalid/pkg.zip", dest, expected_sha256="00" * 32)
-    assert not os.path.exists(dest)
-    assert not os.path.exists(dest + ".part")
+@pytest.mark.parametrize(
+    "body,length,error", [(b"", 0, "0 字节"), (b"abc", 4, "长度"), (b"abc", 3, "SHA-256 不一致")]
+)
+def test_bad_download_preserves_existing_package(monkeypatch, tmp_path, body, length, error):
+    monkeypatch.setattr(updater, "_opener", lambda request, timeout: FakeResponse(body, length))
+    dest = tmp_path / "pkg.zip"
+    dest.write_bytes(b"previous")
+    with pytest.raises(updater.UpdateError, match=error):
+        updater.download("https://example.invalid/pkg.zip", str(dest), expected_sha256="00" * 32)
+    assert dest.read_bytes() == b"previous"
+    assert not (tmp_path / "pkg.zip.part").exists()
 
 
 def test_safe_members_rejects_escaping_paths(tmp_path):
@@ -200,12 +170,34 @@ def test_extract_finds_payload_root_and_rejects_junk(tmp_path):
 
 def test_stage_pending_and_clear(monkeypatch, tmp_path):
     monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
-    archive = _make_zip(tmp_path / "pkg.zip", {"Flandora-Bridge.exe": _FAKE_EXE})
-    info = updater.stage(archive, "1.4.0")
+    archive = _make_zip(tmp_path / "Flandora-v1.4.0.zip", {"Flandora-Bridge.exe": _FAKE_EXE})
+    with open(archive, "rb") as fh:
+        digest = hashlib.sha256(fh.read()).hexdigest()
+    info = updater.stage(archive, "1.4.0", digest)
     assert os.path.isdir(info["staging"])
     loaded = updater.pending()
     assert loaded is not None and loaded["version"] == "1.4.0"
+    assert loaded["sha256"] == digest
     updater.clear_pending()
+    assert updater.pending() is None
+
+
+def test_stage_and_pending_require_verified_digest(monkeypatch, tmp_path):
+    monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
+    archive = _make_zip(tmp_path / "pkg.zip", {"Flandora-Bridge.exe": _FAKE_EXE})
+    with pytest.raises(updater.UpdateError, match="缺少有效"):
+        updater.stage(archive, "1.4.0", "")
+    with pytest.raises(updater.UpdateError, match="不一致"):
+        updater.stage(archive, "1.4.0", "00" * 32)
+    legacy = {
+        "version": "1.4.0",
+        "staging": str(tmp_path),
+        "archive": archive,
+        "app_dir": str(tmp_path),
+    }
+    os.makedirs(updater.updates_dir(), exist_ok=True)
+    with open(updater.pending_file(), "w", encoding="utf-8") as fh:
+        json.dump(legacy, fh)
     assert updater.pending() is None
 
 
@@ -225,57 +217,85 @@ def test_pending_survives_broken_json(monkeypatch, tmp_path):
     assert updater.pending() is None
 
 
-def test_swap_script_contains_paths_and_rollback(monkeypatch, tmp_path):
+def test_swap_script_encodes_paths_token_port_and_rollback(monkeypatch, tmp_path):
     monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
     info = {
         "version": "1.4.0",
         "staging": str(tmp_path / "staging"),
+        "archive": str(tmp_path / "Flandora-v1.4.0.zip"),
+        "sha256": "ab" * 32,
         "app_dir": str(tmp_path / "app"),
     }
-    script = updater.swap_script(info)
-    assert ('$target = "%s"' % (tmp_path / "app")) in script
-    assert ('$staging = "%s"' % (tmp_path / "staging")) in script
+    script = updater.swap_script(info, token="abc123", port=5123, grace=41)
+    first, body = script.split("\r\n", 1)
+    encoded = first.split("ConvertFrom-Json '", 1)[1].rsplit("'", 1)[0].replace("''", "'")
+    params = json.loads(encoded)
+    assert params["target"] == str(tmp_path / "app")
+    assert params["staging"] == str(tmp_path / "staging")
+    assert params["sha256"] == "ab" * 32
+    assert (params["token"], params["port"], params["grace"]) == ("abc123", 5123, 41)
     assert "Wait-Process" in script and "Start-Process" in script
     assert "回滚" in script
-    # 更新后拉起管理器（用户入口），桥接由管理器起；没有管理器时退回桥接
-    assert ('$launch = "%s"' % (tmp_path / "app" / "Flandora.exe")) in script
-    assert "if (-not (Test-Path -LiteralPath $launch)) { $launch = $exe }" in script
-    # 更新脚本可能以管理员权限运行：拉起新版本必须经过资源管理器，落到普通权限
-    assert "Start-Process -FilePath explorer.exe -ArgumentList ('\"' + $launch + '\"')" in script
-    assert "Start-Process -FilePath $launch" not in script
-    # 拉起新版本后要观察存活，进程提前退出算失败
-    assert "Get-Process" in script and f"$grace = {updater.STARTUP_GRACE_SECONDS}" in script
-    assert "-LiteralPath" in script
-    # 管理器活着时 exe 被映像锁住：替换前必须停掉它和桥接，否则目录挪不动
-    assert "function Stop-OurProcesses" in script
-    assert "Stop-OurProcesses" in script.split("try {")[0]
-    # 脚本以脱离控制台的方式启动，输出要留痕，否则失败后无从查起
-    assert "Start-Transcript -Path $log -Force" in script
-    assert ('$log = "%s"' % (tmp_path / "updates" / "apply-1.4.0.log")) in script
-    path = updater.write_swap_script(info)
-    assert os.path.isfile(path) and path.endswith("apply-1.4.0.ps1")
+    assert "Start-Process -FilePath explorer.exe" in body
+    assert "Write-Result 'success'" in body and "Verify-Files $target $old" in body
+    assert "Write-Result 'restarting'" in body and "ready-$($job.token)" in body
+    path = updater.write_swap_script(info, token="abc123")
+    assert os.path.isfile(path) and path.endswith("apply-1.4.0-abc123.ps1")
 
 
-def test_swap_script_escapes_awkward_paths(monkeypatch, tmp_path):
+def test_swap_script_encodes_awkward_paths_without_interpolation(monkeypatch, tmp_path):
     monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
     target = "C:\\a'b\"c$d`e"
-    info = {"version": "1.4.0", "staging": str(tmp_path / "staging"), "app_dir": target}
-    script = updater.swap_script(info)
-    # 双引号串里：反引号→``、引号→`"、美元符→`$
-    expected = '"C:\\a\'b`"c`$d``e"'
-    assert f"$target = {expected}" in script
-    assert "$target = '" not in script
+    info = {
+        "version": "1.4.0",
+        "staging": str(tmp_path / "staging"),
+        "archive": str(tmp_path / "pkg.zip"),
+        "sha256": "ab" * 32,
+        "app_dir": target,
+    }
+    script = updater.swap_script(info, token="abc123")
+    first = script.split("\r\n", 1)[0]
+    encoded = first.split("ConvertFrom-Json '", 1)[1].rsplit("'", 1)[0].replace("''", "'")
+    assert json.loads(encoded)["target"] == target
+    assert "\r\n".join(script.split("\r\n")[1:2]) == "$ErrorActionPreference = 'Stop'"
 
 
 def test_write_swap_script_uses_single_crlf(monkeypatch, tmp_path):
     monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
-    info = {"version": "1.4.0", "staging": str(tmp_path / "s"), "app_dir": str(tmp_path / "a")}
-    with open(updater.write_swap_script(info), "rb") as fh:
+    info = {
+        "version": "1.4.0",
+        "staging": str(tmp_path / "s"),
+        "archive": str(tmp_path / "pkg.zip"),
+        "sha256": "ab" * 32,
+        "app_dir": str(tmp_path / "a"),
+    }
+    with open(updater.write_swap_script(info, token="abc123"), "rb") as fh:
         raw = fh.read()
     # PowerShell 5.1 认 BOM；换行只该有一个 CR（写盘时不能再翻译一次）
     assert raw.startswith(b"\xef\xbb\xbf")
     assert b"\r\r\n" not in raw
     assert raw.count(b"\r\n") >= 5
+
+
+def test_result_reader_accepts_only_known_schema(monkeypatch, tmp_path):
+    monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
+    path = updater.result_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(
+            {"phase": "success", "version": "1.4.0", "token": "abc", "pid": 123, "message": "完成"},
+            fh,
+        )
+    assert updater.read_result() == {
+        "phase": "success",
+        "version": "1.4.0",
+        "token": "abc",
+        "pid": 123,
+        "message": "完成",
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"phase": "success", "version": "1.4.0", "token": "../bad", "pid": 0}, fh)
+    assert updater.read_result() is None
 
 
 def test_can_write_app_dir_is_true_for_repo():
@@ -286,5 +306,7 @@ def test_max_download_size_guard(monkeypatch, tmp_path):
     monkeypatch.setattr(updater, "MAX_DOWNLOAD_BYTES", 10)
     monkeypatch.setattr(updater, "_opener", lambda request, timeout: FakeResponse(b"y" * 4096))
     with pytest.raises(updater.UpdateError, match="512 MB"):
-        updater.download("https://example.invalid/pkg.zip", str(tmp_path / "pkg.zip"))
+        updater.download(
+            "https://example.invalid/pkg.zip", str(tmp_path / "pkg.zip"), expected_sha256="ab" * 32
+        )
     assert not os.path.exists(str(tmp_path / "pkg.zip"))

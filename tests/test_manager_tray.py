@@ -18,6 +18,8 @@ for folder in (str(REPO_ROOT), str(MANAGER_DIR)):
 
 import tray as tray_mod  # noqa: E402
 
+from manager import main as manager_main  # noqa: E402
+
 
 class _FakeIcon:
     def __init__(self, name, icon=None, title=None, menu=None):
@@ -121,6 +123,26 @@ def test_open_panel_opens_the_configured_port(icon, monkeypatch):
     tray = tray_mod.ManagerTray(_FakeProcess(True))
     tray._open_panel()
     assert opened == ["http://127.0.0.1:4950"]
+
+
+def test_second_launch_does_not_pass_extraction_directory_to_browser(monkeypatch):
+    """重复启动时管理器立即退出，浏览器不能继承随之失效的解包环境。"""
+    monkeypatch.setattr(manager_main, "acquire_single_instance", lambda: (None, True))
+    monkeypatch.setattr(manager_main.paths, "read_config_ports", lambda: (7999, 4950))
+    monkeypatch.setattr(manager_main.paths, "IS_WINDOWS", True)
+    monkeypatch.setattr(manager_main.bridge_mod, "port_is_listening", lambda _port: True)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    markers = {"_PYI_ARCHIVE_FILE", "_PYI_APPLICATION_HOME_DIR", "_PYI_PARENT_PROCESS_LEVEL"}
+    for key in markers:
+        monkeypatch.setenv(key, "stale")
+    inherited = []
+    monkeypatch.setattr(
+        manager_main.os,
+        "startfile",
+        lambda _: inherited.append(markers.intersection(manager_main.os.environ)),
+    )
+    manager_main.main()
+    assert inherited == [set()]
 
 
 def test_open_panel_waits_for_the_port(icon, monkeypatch):

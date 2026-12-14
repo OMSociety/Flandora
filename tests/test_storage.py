@@ -194,6 +194,18 @@ def test_clean_updates_removes_staging_and_registry(monkeypatch, workspace):
     assert os.path.isdir(os.path.join(str(workspace), "updates"))
 
 
+def test_clean_updates_refuses_while_update_owns_files(workspace):
+    archive = os.path.join(str(workspace), "updates", "Flandora-v1.2.3.zip")
+    _write(archive, "important")
+    assert RUNTIME.update_lock.acquire(blocking=False)
+    try:
+        out = storage.clean_updates()
+    finally:
+        RUNTIME.update_lock.release()
+    assert "正在进行" in out["error"]
+    assert os.path.isfile(archive)
+
+
 # ---------- 日志 ----------
 
 

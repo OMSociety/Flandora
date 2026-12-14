@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { mockApi } from './fixtures.js'
+import { mockApi, updateFixture } from './fixtures.js'
 
 // 页面登记表与图标白名单都从页面侧的 Vite 模块图读取：Playwright 运行器不编译 .vue，
 // 而登记表静态引入页面组件。读到的仍是面板真正使用的那份模块，字段与源文件一致。
@@ -459,13 +459,68 @@ test('settings about section hosts release checks and dashboard stays clean', as
   await expect(page.getByRole('link', { name: '反馈问题' })).toBeVisible()
   await page.getByRole('button', { name: '检查更新', exact: true }).click()
   await expect(page.locator('.update-msg')).toHaveText('已经是最新版本')
+  await expect(page.getByRole('button', { name: '下载并暂存' })).toHaveCount(0)
   await page.route('**/api/update/check', route => route.fulfill({ json: {
     ok: true, newer: true, latest: { version: '1.1.0', url: 'https://github.com/OMSociety/Flandora/releases/tag/v1.1.0' },
   } }))
   await page.getByRole('button', { name: '检查更新', exact: true }).click()
   await expect(page.locator('.update-msg')).toHaveText('发现新版本 1.1.0')
   await expect(page.getByRole('link', { name: '发布页' })).toHaveAttribute('href', /\/tag\/v1\.1\.0$/)
+  await expect(page.getByText(/源码模式/)).toBeVisible()
   expect(errors).toEqual([])
+})
+
+test('update follows download progress and waits for the restarted bridge to confirm success', async ({ page }) => {
+  await mockApi(page)
+  const version = '1.1.0'
+  const state = { ...updateFixture, mode: 'frozen', newer: true, latest: { version, url: 'https://github.com/OMSociety/Flandora/releases' } }
+  let offline = false
+  await page.route('**/api/update/status', route => offline ? route.abort() : route.fulfill({ json: state }))
+  let releaseDownload
+  const stalled = new Promise(resolve => { releaseDownload = resolve })
+  await page.route('**/api/update/download', async route => {
+    state.job = { phase: 'downloading', version, received: 1048576, total: 4194304 }
+    await stalled
+    state.job = updateFixture.job
+    state.pending = { version }
+    await route.fulfill({ json: { ok: true, pending: state.pending } })
+  })
+  await page.route('**/api/update/install', route => {
+    offline = true
+    return route.fulfill({ json: { ok: true } })
+  })
+  await page.goto('/#/config?section=about')
+  await page.getByRole('button', { name: '下载并暂存' }).click()
+  await expect(page.getByRole('progressbar')).toHaveAttribute('value', '1048576')
+  releaseDownload()
+  await page.getByRole('button', { name: '安装并重启' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: '安装并重启' }).click()
+  await expect(page.locator('.update-msg')).toContainText('重新连接')
+  await expect(page.locator('.about-section button:enabled')).toHaveCount(0)
+  offline = false
+  Object.assign(state, { current: version, newer: false, pending: null, job: { version, phase: 'success', message: '更新完成' } })
+  await expect(page.locator('.update-msg')).toContainText('更新完成')
+  await expect(page.locator('.update-current')).toContainText(version)
+  await expect(page.getByRole('button', { name: '检查更新' })).toBeEnabled()
+})
+
+test('update session expiry stops polling and login restores the rollback result', async ({ page }) => {
+  await mockApi(page, { auth: { password: 'testpassword' } })
+  let reads = 0
+  await page.route('**/api/update/status', route => {
+    reads++
+    if (reads === 2) return route.fulfill({ status: 401, json: { ok: false, auth_required: true } })
+    const job = reads === 1 ? { phase: 'installing' } : { phase: 'rolled_back', message: '启动失败，已恢复原版本' }
+    return route.fulfill({ json: { ...updateFixture, mode: 'frozen', job } })
+  })
+  await page.goto('/#/config?section=about')
+  for (let i = 0; i < 2; i++) {
+    await page.getByLabel('面板密码', { exact: true }).fill('testpassword')
+    await page.getByRole('button', { name: '进入面板' }).click()
+    if (i === 0) await expect(page.locator('.about-section')).toBeVisible()
+  }
+  await expect(page.locator('.update-msg.bad')).toContainText('已恢复原版本')
+  await expect(page.getByRole('button', { name: '安装并重启' })).toHaveCount(0)
 })
 
 test('short settings labels keep the full content width on mobile', async ({ page }) => {

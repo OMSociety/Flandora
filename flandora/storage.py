@@ -246,7 +246,27 @@ def clean_wx_cache() -> dict:
 
 
 def clean_updates() -> dict:
-    """删已下载待安装的包（含登记文件）。清理后要重新下载。"""
+    """更新任务完成后清暂存；下载、安装或回滚进行中时不动任务文件。"""
+    if not RUNTIME.update_lock.acquire(blocking=False):
+        return {
+            "removed_files": 0,
+            "freed_bytes": 0,
+            "error": "更新任务正在进行，暂不能清理更新文件",
+        }
+    try:
+        if updater.transaction_active():
+            return {
+                "removed_files": 0,
+                "freed_bytes": 0,
+                "error": "更新脚本仍在安装或回滚，暂不能清理更新文件",
+            }
+        return _clean_updates_locked()
+    finally:
+        RUNTIME.update_lock.release()
+
+
+def _clean_updates_locked() -> dict:
+    """调用方已取得更新锁，删已下载待安装的包（含登记文件）。"""
     path = updater.updates_dir()
     removed = freed = 0
     try:

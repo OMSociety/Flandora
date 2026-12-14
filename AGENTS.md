@@ -72,7 +72,7 @@ lint 与格式化统一用 ruff，配置在仓库根的 `pyproject.toml`（line-
 ```text
 run_bridge.py -> flandora.main
    收件：wx_source -> wx_store -> wx_crypto/zstandard -> bridge_core -> ob_protocol -> ob_network -> OneBot 客户端
-   更新：webui/api/update.py -> updater（下载/暂存/生成替换脚本）+ 退出后执行的 PowerShell 脚本
+   更新：webui/api/update.py -> update_check/updater（查新、摘要、下载/暂存）-> update_swap（生成事务脚本）-> 退出后执行的 PowerShell 脚本
    发件：面板 /api/send 或 OneBot 调用 -> senders.create_sender() -> uia_sender -> wx_desktop（隔离桌面）
    面板：flandora/webui/api/__init__.py 的 ROUTER_MODULES 汇总各组路由器（每个模块导出 `ROUTES`，有 defer 档的再导出 `DEFER_REASONS`），webui/app.py 是组合根
    管理器：manager/（paths 收路径与端口、bridge 管桥接进程、tray 出托盘图标与菜单、main 取单实例锁；桥接侧由 flandora/stop_request.py 接停止信号）
@@ -249,6 +249,7 @@ run_bridge.py -> flandora.main
 | `webui-frontend/src/pages/Wizard.vue` | 状态轮询不能清除用户在「使用须知与授权」中尚未提交的勾选 | 跑 Playwright 用例 `wizard keeps the disclaimer tick across status polling` |
 | `flandora/webui/dist` 与 `build.py` | 前端产物比源码旧时会把旧界面打进安装包 | 打包前跑 `python build.py --check`；确认它打印的产物时间不早于源码 |
 | `flandora/updater.py` | 替换脚本在程序退出后才动手，写错路径或新版本起不来会让程序目录处于半更新状态 | 改完跑 `tests/test_updater.py`；发版前按 `docs/smoke-test.md` 第 10 节走一遍回滚路径 |
+| `flandora/update_swap.py` | 更新脚本在旧桥接退出后替换清单中的发行文件；恢复不完整时拉起任何版本都可能形成混合安装 | 改完跑 `tests/test_update_swap.py`（真实 WinPS 文件与锁）及 `tests/test_webui_update.py`（握手与状态）；事务失败不删除备份，留给用户恢复 |
 
 ## 出错怎么办
 

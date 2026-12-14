@@ -59,6 +59,8 @@ def api_storage_clean(payload: dict):
     except Exception as e:  # noqa: BLE001
         log.error(f"[面板] 清理 {target} 失败: {e}")
         return JSONResponse({"ok": False, "error": f"清理 {target} 失败，详细原因见运行日志"}, 500)
+    if result.get("error"):
+        return JSONResponse({"ok": False, "target": target, **result}, 409)
     log.info(f"[面板] 存储清理 {target}: {result}")
     return {"ok": True, "target": target, **result}
 

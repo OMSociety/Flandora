@@ -88,7 +88,7 @@ Name: "{group}\卸载 {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ManagerExe}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#ManagerExe}"; Description: "立即运行 {#AppName}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\{#ManagerExe}"; Description: "立即运行 {#AppName}"; Flags: postinstall nowait skipifsilent; BeforeInstall: PrepareManagerLaunch
 
 [UninstallDelete]
 Type: dirifempty; Name: "{app}\data"
@@ -98,6 +98,16 @@ Type: dirifempty; Name: "{app}\tools"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+function SetLaunchEnvironment(Name, Value: String): Integer;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+procedure PrepareManagerLaunch;
+begin
+  { 从浏览器启动的安装器可能继承旧管理器的临时目录。必须在新程序加载 Python 之前要求它独立解包。 }
+  if SetLaunchEnvironment('PYINSTALLER_RESET_ENVIRONMENT', '1') = 0 then
+    RaiseException('无法准备启动环境。请关闭安装程序后，从开始菜单启动 {#AppName}。');
+end;
+
 function InitializeUninstall(): Boolean;
 var
   DataDir: String;

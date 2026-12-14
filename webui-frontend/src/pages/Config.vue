@@ -111,7 +111,7 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', syncSectionFromHa
         <AccessSection v-show="activeSection === 'access'" :cfg="cfg" :baseline="baseline" :listen-dirty="listenDirty" :active="activeSection === 'access'" @dirty="accessDirty = $event" @commit="commit" @reload="load" />
         <StorageSection v-show="activeSection === 'storage'" :cfg="cfg" :log-dirty="logDirty" :active="activeSection === 'storage'" @commit="commit" />
         <AdvancedSection v-show="activeSection === 'advanced'" :cfg="baseline" :active="activeSection === 'advanced'" @dirty="advancedDirty = $event" @reload="load" />
-        <AboutSection v-show="activeSection === 'about'" />
+        <AboutSection v-show="activeSection === 'about'" :active="activeSection === 'about'" />
       </div>
     </div>
   </div>

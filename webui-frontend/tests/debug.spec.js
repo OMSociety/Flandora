@@ -118,7 +118,7 @@ test('message builder maps a face row to the expression id', async ({ page }) =>
 
   // face 段的规范字段是 id，不是 file：填 14 就该产出 [CQ:face,id=14]
   await expect(page.getByLabel('CQ 码预览')).toHaveValue('你好[CQ:face,id=14]')
-  await expect(page.locator('.builder-row input').nth(1)).toHaveAttribute('placeholder', 'QQ 表情编号（如 14）')
+  await expect(page.locator('.builder-row input').nth(1)).toHaveAttribute('placeholder', 'QQ 表情编号，如 14')
 })
 
 test('events panel reports a failed load instead of showing an empty state', async ({ page }) => {
@@ -130,7 +130,7 @@ test('events panel reports a failed load instead of showing an empty state', asy
 
   await expect(page.getByText('存档打不开')).toBeVisible()
   await expect(page.getByRole('button', { name: '重试' })).toBeVisible()
-  await expect(page.getByText('还没有推送过消息')).toHaveCount(0)
+  await expect(page.getByText('暂无推送事件')).toHaveCount(0)
 })
 
 test('debug panel tabs move with the arrow keys', async ({ page }) => {

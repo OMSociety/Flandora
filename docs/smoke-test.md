@@ -137,7 +137,7 @@
 
 | 步骤 | 通过判据 |
 |---|---|
-| 面板「系统设置 → 安全与服务 → 开机启动」勾选 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下出现 `Flandora`，值指向安装目录里的 `Flandora.exe`；面板随后显示这一条命令行 |
+| 在「系统设置 → 安全与服务 → 开机启动」勾选自启，展开「启动命令」 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下出现 `Flandora`，值指向安装目录中的 `Flandora.exe`，与面板显示的命令一致 |
 | 注销后重新登录 | 托盘图标自己出现，桥接跟着起来；面板能打开 |
 | 取消勾选 | 该值从注册表消失；再次登录不会自动启动 |
 | 用安装包并把安装向导里的「开机自动启动」勾上 | 注册表里是同一条 `Flandora` 值；面板里看到的勾选状态与它一致；卸载后该值消失 |

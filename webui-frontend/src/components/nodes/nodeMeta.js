@@ -4,26 +4,26 @@
 export const NODE_TYPES = [
   {
     value: 'ws_server', tab: 'WS 服务端', dialog: 'WebSocket 服务', icon: 'Plug', kind: 'server',
-    hint: '本地监听 WebSocket 端口，客户端建立持久连接。',
+    hint: '客户端通过 WebSocket 长连接接入桥接。',
   },
   {
     value: 'http_server', tab: 'HTTP 服务端', dialog: 'HTTP 服务', icon: 'Server', kind: 'server',
-    hint: '本地监听 HTTP 端口，客户端每次 POST 一个动作。',
+    hint: '客户端通过 HTTP POST 调用动作，每次请求一个动作。',
   },
   {
     value: 'ws_client', tab: '反向 WS', dialog: '反向 WebSocket', icon: 'Cable', kind: 'client',
-    hint: '主动连到机器人框架的 WebSocket 地址。',
+    hint: '桥接主动连接机器人框架的 WebSocket 服务。',
   },
   {
     value: 'http_client', tab: 'HTTP 上报', dialog: 'HTTP 上报', icon: 'Upload', kind: 'client',
-    hint: '把事件 POST 到机器人框架的 HTTP 端点。',
+    hint: '桥接通过 HTTP POST 向机器人框架上报事件。',
   },
 ]
 
 export const ROLES = [
-  { value: 'universal', label: '两者都做' },
-  { value: 'api', label: '只收动作' },
-  { value: 'event', label: '只推事件' },
+  { value: 'universal', label: '接收动作并推送事件' },
+  { value: 'api', label: '仅接收动作' },
+  { value: 'event', label: '仅推送事件' },
 ]
 
 // 运行态取值来自后端 NetworkManager.status()：disabled/stopped 灰、listening/connected/ready 绿、
@@ -91,21 +91,21 @@ export function uniqueName(type, nodes) {
 
 // 提交前先按后端规则自查一遍，避免整页保存换回一个 400。
 export function nodeProblem(node) {
-  if (!String(node.name || '').trim()) return '名字不能为空'
+  if (!String(node.name || '').trim()) return '名称不能为空'
   const port = Number(node.port)
   if (isServerNode(node)) {
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口取 1–65535'
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口须为 1–65535 的整数'
     const path = String(node.path || '')
-    if (path && !path.startsWith('/')) return '路径要以 / 开头'
+    if (path && !path.startsWith('/')) return '路径须以 / 开头'
     if (node.type === 'http_server' && !String(node.access_token || '').trim()) {
-      return 'HTTP 服务入口必须设令牌：动作接口就在本机 HTTP 端口上，浏览器里的任何页面都能跨站请求它'
+      return 'HTTP 服务端必须设置访问令牌，防止网页未经授权调用动作。'
     }
     return ''
   }
   const url = String(node.url || '').trim()
   if (!url) return '目标地址不能为空'
-  if (node.type === 'ws_client' && !/^wss?:\/\//.test(url)) return '反向 WS 的地址要以 ws:// 或 wss:// 开头'
-  if (node.type === 'http_client' && !/^https?:\/\//.test(url)) return 'HTTP 上报的地址要以 http:// 或 https:// 开头'
+  if (node.type === 'ws_client' && !/^wss?:\/\//.test(url)) return '反向 WS 地址须以 ws:// 或 wss:// 开头'
+  if (node.type === 'http_client' && !/^https?:\/\//.test(url)) return 'HTTP 上报地址须以 http:// 或 https:// 开头'
   return ''
 }
 

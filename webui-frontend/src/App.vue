@@ -197,8 +197,8 @@ onBeforeUnmount(() => {
     <ToastContainer />
     <ConfirmDialog
       :open="leavePromptOpen"
-      title="还有没保存的改动"
-      message="这个页面还有没保存的改动，现在离开会丢掉它们。"
+      title="离开当前页面？"
+      message="离开将丢弃未保存的改动。"
       confirm-text="放弃改动并离开"
       cancel-text="留在本页"
       danger

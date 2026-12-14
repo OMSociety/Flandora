@@ -232,7 +232,7 @@ def clean_wx_cache() -> dict:
     store = RUNTIME.store
     out = {"removed_files": removed, "freed_bytes": freed, "redecrypt_error": "", "note": ""}
     if store is None:
-        out["note"] = "桥接当前没有运行中的收件源，下次启动时会重新解密"
+        out["note"] = "收件源未运行，下次启动时将重建缓存。"
         return out
     try:
         store.refresh(force=True)
@@ -321,7 +321,7 @@ def rotate_log() -> dict:
             "removed_files": 0,
             "freed_bytes": 0,
             "redecrypt_error": "",
-            "note": "日志没有落到文件里（handler 未装配）",
+            "note": "未启用文件日志，无法轮转。",
         }
     try:
         handler.doRollover()
@@ -330,7 +330,7 @@ def rotate_log() -> dict:
         return {"removed_files": 0, "freed_bytes": 0, "redecrypt_error": f"{type(e).__name__}: {e}"}
     pruned = clean_old_logs()
     log.info("日志已轮转，清理历史份 %s 个", pruned["removed_files"])
-    return {**pruned, "redecrypt_error": "", "note": "已换成新的一份，历史份按保留份数留存"}
+    return {**pruned, "redecrypt_error": "", "note": "日志已轮转"}
 
 
 # ---------- 消息存档 ----------

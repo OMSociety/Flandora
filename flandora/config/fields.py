@@ -556,7 +556,7 @@ FIELDS: tuple[Field, ...] = (
         attr="WX_IMAGE_KEY_FILE",
         kinds=_RESTART,
         desc="微信图片密钥文件，留空 = 配置文件同目录下的 wx_image_key.json。缺它时图片消息"
-        "退回占位符（文字消息不受影响）。可在「接入向导」的「图片支持」中查看状态。",
+        "退回占位符，不影响文字收件。可在「接入向导」的「图片配置」中查看状态。",
     ),
     Field(
         key="wxkey_manual_rva",

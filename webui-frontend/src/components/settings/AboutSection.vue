@@ -65,7 +65,7 @@ onMounted(loadUpdate)
     <div class="section-head">
       <div>
         <h3 id="about-heading" class="card-title">关于 Flandora</h3>
-        <p class="card-description">把微信消息桥接到 OneBot v11 生态的本地适配器。</p>
+        <p class="card-description">微信与 OneBot v11 的本地桥接服务</p>
       </div>
       <AppIcon name="Info" :size="19" />
     </div>
@@ -89,7 +89,7 @@ onMounted(loadUpdate)
         <button class="btn btn-sm" :disabled="!!updateBusy" @click="installDialog = true">{{ updateBusy === 'install' ? '安装中…' : '安装并重启' }}</button>
         <button class="btn btn-outline btn-sm" :disabled="!!updateBusy" @click="cancelUpdate">取消</button>
       </template>
-      <span v-else class="hint">{{ updateInfo.mode === 'frozen' ? '程序目录不可写，请以管理员身份运行 data/updates 里的脚本' : '源码模式：在仓库里 git pull 后重装依赖' }}</span>
+      <span v-else class="hint">{{ updateInfo.mode === 'frozen' ? '程序目录不可写，请以管理员身份运行 data/updates 下的更新脚本。' : '源码模式下，请手动更新源码并重新安装依赖。' }}</span>
     </div>
 
     <div class="about-links">
@@ -103,7 +103,7 @@ onMounted(loadUpdate)
     <ConfirmDialog
       :open="installDialog"
       title="安装并重启"
-      message="安装会退出当前程序并替换程序文件，期间消息收发中断，替换完成后自动重新启动。确定现在安装吗？"
+      message="安装期间消息收发将中断。安装完成后，Flandora 将自动重启。"
       confirm-text="安装并重启"
       :danger="true"
       @cancel="installDialog = false"
@@ -113,8 +113,6 @@ onMounted(loadUpdate)
 </template>
 
 <style scoped>
-.settings-section { min-height:0; box-shadow:none; padding:20px; }
-.section-head > .app-icon { color:var(--faint); }
 .section-head .card-description { margin-bottom:0; }
 .about-sub-title { font-size:13.5px; font-weight:600; color:var(--text-strong); }
 .update-head { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-top:18px; }
@@ -135,7 +133,6 @@ onMounted(loadUpdate)
 .link-list a { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--primary-deep); text-decoration:none; }
 .link-list a:hover { text-decoration:underline; }
 @media(max-width:767px) {
-  .settings-section { padding:17px; }
   .update-head { align-items:flex-start; }
   .update-line { gap:8px 10px; }
   .update-line .btn { margin-left:0; }

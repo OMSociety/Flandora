@@ -124,9 +124,13 @@ test('access section turns autostart on with one click', async ({ page }) => {
   page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()) })
   await page.goto('/#/config')
   await expect(page.getByRole('heading', { name: '开机启动' })).toBeVisible()
-  await expect(page.locator('.autostart-command')).toContainText('Flandora.exe')
+  const command = page.locator('.autostart-command code')
+  await expect(command).toBeHidden()
+  await page.getByText('启动命令', { exact: true }).click()
+  await expect(command).toBeVisible()
+  await expect(command).toContainText('Flandora.exe')
 
-  const toggle = page.getByRole('checkbox', { name: '登录后自动启动 Flandora' })
+  const toggle = page.getByRole('checkbox', { name: '登录 Windows 后自动启动 Flandora' })
   await expect(toggle).not.toBeChecked()
   await toggle.check()
   await expect(page.locator('.toast-item.success')).toContainText('已设置开机自启')
@@ -183,14 +187,14 @@ test('node page adds, toggles and removes OneBot endpoints', async ({ page }) =>
   // 新建走弹窗，端口先按后端规则自查
   await page.getByRole('tab', { name: /HTTP 服务端/ }).click()
   await expect(page.locator('.node-empty')).toBeVisible()
-  await page.getByRole('button', { name: '新建HTTP 服务端' }).click()
+  await page.getByRole('button', { name: '新建 HTTP 服务端' }).click()
   const dialog = page.getByRole('dialog', { name: '编辑 HTTP 服务' })
   await expect(dialog).toBeVisible()
   await dialog.getByLabel('名称').fill('astrbot')
   await dialog.getByLabel('端口').fill('0')
-  await expect(dialog.getByRole('button', { name: '保存修改' })).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: '更新草稿' })).toBeDisabled()
   await dialog.getByLabel('端口').fill('5701')
-  await dialog.getByRole('button', { name: '保存修改' }).click()
+  await dialog.getByRole('button', { name: '更新草稿' }).click()
   await expect(page.locator('.node-row strong')).toHaveText('astrbot')
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await expect.poll(() => requests.filter((request) => request.path === '/api/config' && request.method === 'PUT').length).toBe(2)
@@ -201,7 +205,7 @@ test('node page adds, toggles and removes OneBot endpoints', async ({ page }) =>
   // 删除走确认弹窗；删空之后 WS 标签页回到「通用设置兜底」的那一行
   await page.getByRole('tab', { name: /WS 服务端/ }).click()
   await page.getByRole('button', { name: '删除 default' }).click()
-  await page.getByRole('dialog', { name: '删除这个入口' }).getByRole('button', { name: '删除', exact: true }).click()
+  await page.getByRole('dialog', { name: '删除入口' }).getByRole('button', { name: '删除', exact: true }).click()
   await expect(page.getByText('通用设置生成的入口')).toBeVisible()
   await expect(page.getByRole('button', { name: '保存', exact: true })).toBeEnabled()
   expect(errors).toEqual([])
@@ -215,7 +219,7 @@ test('leaving the node editor with unsaved changes asks first', async ({ page })
   await expect(page.locator('.dirty-flag')).toBeVisible()
 
   await page.getByRole('button', { name: '消息记录', exact: false }).click()
-  const prompt = page.getByRole('dialog', { name: '还有没保存的改动' })
+  const prompt = page.getByRole('dialog', { name: '离开当前页面？' })
   await expect(prompt).toBeVisible()
   await prompt.getByRole('button', { name: '留在本页' }).click()
   await expect(prompt).toHaveCount(0)
@@ -235,7 +239,7 @@ test('leaving the node editor with unsaved changes asks first', async ({ page })
 test('closing the node dialog with edits asks before dropping them', async ({ page }) => {
   const errors = await openPage(page, 'nodes')
   await page.getByRole('tab', { name: /HTTP 服务端/ }).click()
-  await page.getByRole('button', { name: '新建HTTP 服务端' }).click()
+  await page.getByRole('button', { name: '新建 HTTP 服务端' }).click()
   const dialog = page.getByRole('dialog', { name: '编辑 HTTP 服务' })
   await expect(dialog).toBeVisible()
   await dialog.getByLabel('名称').fill('半成品')
@@ -262,10 +266,10 @@ test('prune keeps the day count inside the range the server accepts', async ({ p
   page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()) })
   await page.goto('/#/config?section=storage')
   await expect(page.getByText('条记录', { exact: false })).toBeVisible()
-  const days = page.getByLabel('只保留最近多少天')
+  const days = page.getByLabel('保留天数')
   await days.fill('0')
   await page.getByRole('button', { name: '清理旧记录' }).click()
-  await expect(page.locator('.toast-item.error')).toContainText('保留天数要在 1 到 3650 之间')
+  await expect(page.locator('.toast-item.error')).toContainText('保留天数应为 1–3650')
   await expect(page.getByRole('dialog', { name: '按天数清理消息存档' })).toHaveCount(0)
 
   await days.fill('30')
@@ -283,9 +287,9 @@ test('messages filter, clear confirmation and log controls work', async ({ page 
   await page.getByRole('searchbox', { name: '搜索消息' }).fill('读书会')
   await expect(page.locator('.message-item')).toHaveCount(2)
   await page.getByRole('button', { name: '清空当前列表', exact: true }).click()
-  await expect(page.getByRole('button', { name: '再点一次：只清页面，存档不动' })).toBeVisible()
-  await page.getByRole('button', { name: '再点一次：只清页面，存档不动' }).click()
-  await expect(page.getByText('还没有消息', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '确认清空列表，保留存档' })).toBeVisible()
+  await page.getByRole('button', { name: '确认清空列表，保留存档' }).click()
+  await expect(page.getByText('暂无消息', { exact: true })).toBeVisible()
 
   await page.goto('/#/logs')
   await page.getByRole('searchbox', { name: '搜索日志' }).fill('WebSocket')
@@ -420,9 +424,9 @@ test('missing WeChat install is called out instead of offering a dead start butt
   await page.addInitScript(() => localStorage.setItem('flandora-theme', 'light'))
   await page.goto('/#/desktop')
   await expect(page.locator('.page-heading h1')).toBeVisible()
-  await expect(page.getByText('这台电脑上没找到微信', { exact: false })).toBeVisible()
+  await expect(page.getByText('未找到微信程序', { exact: false })).toBeVisible()
   await expect(page.getByRole('button', { name: '启动微信', exact: true })).toBeDisabled()
-  await expect(page.getByText('没有可启动的微信', { exact: true })).toBeVisible()
+  await expect(page.getByText('微信无法启动', { exact: true })).toBeVisible()
 })
 
 test('password gate blocks the console until login succeeds', async ({ page }) => {
@@ -458,11 +462,23 @@ test('settings about section hosts release checks and dashboard stays clean', as
   expect(errors).toEqual([])
 })
 
+test('short settings labels keep the full content width on mobile', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await mockApi(page)
+  await page.goto('/#/config?section=access')
+  const panel = page.getByRole('region', { name: '面板访问' })
+  await expect(panel).toBeVisible()
+  expect(await panel.evaluate(el => el.clientWidth + 2 >= el.closest('.settings-layout').clientWidth)).toBe(true)
+})
+
 test('access section guards the bind address and the restart prompt', async ({ page }) => {
   const requests = await mockApi(page)
   await page.goto('/#/config')
   await page.getByRole('button', { name: '安全与服务 面板访问、监听与备份' }).click()
   // 没设面板密码时，不允许把面板开到所有网卡上
+  const access = page.getByRole('region', { name: '面板访问' })
+  await expect(access.getByRole('checkbox', { name: '启用密码登录' })).not.toBeChecked()
+  await expect(access.locator('.hint, .foot-hint, .card-description')).toHaveCount(0)
   await expect(page.getByRole('radio', { name: /所有网卡/ })).toBeDisabled()
   await page.getByLabel('Web 面板端口').fill('4950')
   await page.getByRole('button', { name: '保存监听', exact: true }).click()
@@ -477,9 +493,9 @@ test('access section guards the bind address and the restart prompt', async ({ p
 test('access section installs a certificate and moves backups around', async ({ page }) => {
   const requests = await mockApi(page)
   await page.goto('/#/config?section=access')
-  await expect(page.getByText('还没有证书')).toBeVisible()
+  await expect(page.getByText('证书未配置')).toBeVisible()
   // 盘上没有证书、输入框也空着时，HTTPS 开关点不动
-  await expect(page.getByRole('checkbox', { name: '用 HTTPS 提供面板' })).toBeDisabled()
+  await expect(page.getByRole('checkbox', { name: '启用 HTTPS' })).toBeDisabled()
 
   await page.getByLabel('证书 PEM').fill('-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----')
   await page.getByLabel('私钥 PEM').fill('-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----')
@@ -499,7 +515,7 @@ test('access section installs a certificate and moves backups around', async ({ 
     mimeType: 'application/json',
     buffer: Buffer.from(JSON.stringify({ version: '1.0.0', config: { web_port: 9000 } })),
   })
-  const restoreDialog = page.getByRole('dialog', { name: '用这份备份覆盖配置' })
+  const restoreDialog = page.getByRole('dialog', { name: '恢复配置' })
   await expect(restoreDialog).toBeVisible()
   await restoreDialog.getByRole('button', { name: '恢复', exact: true }).click()
   await expect.poll(() => requests.filter((r) => r.path === '/api/config/restore').length).toBe(1)
@@ -507,6 +523,22 @@ test('access section installs a certificate and moves backups around', async ({ 
     config: { web_port: 9000 }, include_sensitive: 0,
   })
   await expect(page.getByText('已恢复 1 项配置', { exact: false })).toBeVisible()
+})
+
+test('manual rotation is independent of log policy and reports failures', async ({ page }) => {
+  const requests = await mockApi(page)
+  await page.goto('/#/config?section=storage')
+  const policy = page.getByRole('region', { name: '日志策略' })
+  const rotate = policy.getByRole('button', { name: '立即轮转' })
+  await expect(rotate).toBeVisible()
+  await expect(policy.locator('.clean-row')).toHaveCount(0)
+  await rotate.click()
+  await expect(page.locator('.toast-item').filter({ hasText: '日志已轮转' })).toBeVisible()
+  expect(requests.filter(r => r.path === '/api/storage/clean').map(r => r.body)).toEqual([{ target: 'rotate_log' }])
+  expect(requests.filter(r => r.path === '/api/config' && r.method === 'PUT')).toEqual([])
+  await page.route('**/api/storage/clean', route => route.fulfill({ json: { ok: true, redecrypt_error: '文件占用' } }))
+  await rotate.click()
+  await expect(page.locator('.toast-item.error')).toContainText('日志轮转失败：文件占用')
 })
 
 test('storage section reports usage and runs the cleanup actions', async ({ page }) => {
@@ -526,7 +558,7 @@ test('storage section reports usage and runs the cleanup actions', async ({ page
 
   // 清理解密缓存会先问一句，因为它会让收件卡一下
   await page.getByRole('button', { name: '清理解密缓存' }).click()
-  const cacheDialog = page.getByRole('dialog', { name: '清理解密的微信数据库' })
+  const cacheDialog = page.getByRole('dialog', { name: '清理微信数据缓存' })
   await expect(cacheDialog).toBeVisible()
   await cacheDialog.getByRole('button', { name: '清理', exact: true }).click()
   await expect.poll(() => requests.filter((r) => r.path === '/api/storage/clean').length).toBe(2)
@@ -535,7 +567,7 @@ test('storage section reports usage and runs the cleanup actions', async ({ page
   // 日志策略改完立刻生效，不必重启；越界的值只提示，不发请求
   await page.getByLabel('单份上限（MB）').fill('0')
   await page.getByRole('button', { name: '保存日志策略' }).click()
-  await expect(page.getByText('日志单份上限取 1–1024 MB')).toBeVisible()
+  await expect(page.getByText('单份上限应为 1–1024 MB')).toBeVisible()
   expect(requests.filter((r) => r.path === '/api/config' && r.method === 'PUT')).toEqual([])
 
   await page.getByLabel('单份上限（MB）').fill('4')
@@ -547,18 +579,18 @@ test('storage section reports usage and runs the cleanup actions', async ({ page
 
   // 消息存档：按天数清理先确认，压缩数据库直接跑
   await expect(page.locator('.settings-layout')).toHaveJSProperty('inert', false)
-  await page.getByLabel('只保留最近多少天').fill('7')
-  await expect(page.getByLabel('只保留最近多少天')).toHaveValue('7')
+  await page.getByLabel('保留天数').fill('7')
+  await expect(page.getByLabel('保留天数')).toHaveValue('7')
   await page.getByRole('button', { name: '清理旧记录' }).click()
   const pruneDialog = page.getByRole('dialog', { name: '按天数清理消息存档' })
   await expect(pruneDialog).toContainText('7 天前')
   await pruneDialog.getByRole('button', { name: '清理', exact: true }).click()
   await expect.poll(() => requests.filter((r) => r.path === '/api/storage/messages').length).toBe(1)
   expect(requests.find((r) => r.path === '/api/storage/messages').body).toEqual({ action: 'prune', days: 7 })
-  await expect(page.getByText('已删掉 4 条 7 天前的记录', { exact: false })).toBeVisible()
+  await expect(page.getByText('已删除 7 天前的记录 4 条', { exact: false })).toBeVisible()
 
   await page.getByRole('button', { name: '压缩数据库' }).click()
   await expect.poll(() => requests.filter((r) => r.path === '/api/storage/messages').length).toBe(2)
-  await expect(page.getByText('数据库已重写，释放 2.6 MB', { exact: false })).toBeVisible()
+  await expect(page.getByText('数据库已压缩，释放 2.6 MB', { exact: false })).toBeVisible()
   expect(requests.filter((r) => r.path === '/api/storage/messages')[1].body).toEqual({ action: 'vacuum' })
 })

@@ -37,7 +37,7 @@ async function loadDesktop(reset = false) {
 watch([() => !!runtime.value, () => runtime.value?.self?.wxid, () => runtime.value?.running], () => loadDesktop(true), { immediate: true })
 const healthHint = computed(() => {
   const s = runtime.value
-  if (!s) return statusMeta.stale ? '暂时读不到服务状态，请检查托盘中的管理器。' : '正在读取服务状态…'
+  if (!s) return statusMeta.stale ? '请确认托盘中的管理器正在运行。' : '正在读取服务状态…'
   if (!s.running) return '启动服务后，再核对收件源和客户端连接。'
   if (s.paused) return '暂停只改变在线状态，消息仍会接收和推送。'
   if (desktop.value?.privilege?.blocked) return '微信窗口操作受限，请查看「微信画面」中的提示。'
@@ -47,7 +47,7 @@ const healthHint = computed(() => {
   if (s.window === null) return '未检测到发送窗口，请核对「微信画面」。'
   if (login.value !== '已登录' || !s.inbound.ready || !s.ob.connected || !s.window || s.paused !== false) return '部分状态待确认，请核对下方信息。'
   if (desktop.value.wxid && s.self?.wxid && desktop.value.wxid !== s.self.wxid) return '微信与桥接账号不一致，请核对「接入向导」。'
-  return '已检测到发送窗口，实际投递请以收发记录为准。'
+  return '已检测到发送窗口，发送结果以收发记录为准。'
 })
 
 async function openWinModal() { winModal.value = true; await loadWindows() }
@@ -120,7 +120,7 @@ onBeforeUnmount(() => {
   <div class="dashboard">
     <div v-if="statusMeta.stale" class="stale-banner">
       <AppIcon name="CircleAlert" :size="15" />
-      <span>{{ statusMeta.updatedAt ? `最近更新于 ${statusMeta.updatedAt}，当前状态已过期。` : '暂时读不到桥接状态。' }}</span>
+      <span>{{ statusMeta.updatedAt ? `状态已过期，上次更新于 ${statusMeta.updatedAt}。` : '暂时无法读取桥接状态。' }}</span>
       <button class="btn btn-outline btn-sm" @click="refreshStatus(true)">重试</button>
     </div>
     <section class="card service-panel" aria-labelledby="service-heading">
@@ -141,7 +141,7 @@ onBeforeUnmount(() => {
 
     <section class="status-grid" aria-label="链路状态">
       <article class="card status-tile"><div class="tile-top"><span>微信登录</span><AppIcon name="Monitor" :size="17" /></div><strong :class="{green: login === '已登录'}">{{ login }}</strong><a class="text-action" href="#/desktop">微信画面<AppIcon name="ChevronRight" :size="13" /></a></article>
-      <article class="card status-tile"><div class="tile-top"><span>本地收件源</span><AppIcon name="MessageCircle" :size="17" /></div><strong :class="{green: runtime?.inbound.ready}">{{ facts.inbound }}</strong><a class="text-action" href="#/wizard">接入与图片支持<AppIcon name="ChevronRight" :size="13" /></a></article>
+      <article class="card status-tile"><div class="tile-top"><span>本地收件源</span><AppIcon name="MessageCircle" :size="17" /></div><strong :class="{green: runtime?.inbound.ready}">{{ facts.inbound }}</strong><a class="text-action" href="#/wizard">接入向导<AppIcon name="ChevronRight" :size="13" /></a></article>
       <article class="card status-tile"><div class="tile-top"><span>OneBot 连接</span><AppIcon name="Zap" :size="17" /></div><strong :class="{green: runtime?.ob.connected}">{{ facts.ob }}</strong><a class="text-action" href="#/nodes">节点配置<AppIcon name="ChevronRight" :size="13" /></a></article>
       <article class="card status-tile"><div class="tile-top"><span>发送窗口</span><AppIcon name="Send" :size="17" /></div><strong :class="{green: runtime?.window}">{{ facts.window }}</strong><button class="text-action" :disabled="!runtime" aria-label="识别与绑定微信窗口" @click="openWinModal">识别与绑定<AppIcon name="ChevronRight" :size="13" /></button></article>
     </section>
@@ -150,27 +150,27 @@ onBeforeUnmount(() => {
     <div v-else class="dashboard-grid">
       <div class="main-column">
         <section class="card activity-card">
-          <div class="section-head"><h3 class="card-title">今日消息</h3><span class="section-note">{{ count(stats.today.recv) }} 次接收</span></div>
+          <div class="section-head"><h3 class="card-title">今日消息</h3></div>
           <div class="metric-grid"><div><strong>{{ count(stats.today.recv) }}</strong><span><i class="metric-dot received"></i>接收消息</span></div><div><strong>{{ count(stats.today.pushed) }}</strong><span><i class="metric-dot pushed"></i>已存档事件</span></div><div><strong>{{ count(runtime?.counters.sent) }}</strong><span><i class="metric-dot sent"></i>发送（本次运行）</span></div></div>
           <div v-if="runtime?.counters.dropped > 0" class="drop-note"><AppIcon name="CircleAlert" :size="14" />{{ fmt(runtime.counters.dropped) }} 条消息被丢弃</div>
         </section>
-        <section class="card chart-card"><div class="section-head"><h3 class="card-title">24 小时消息量</h3><span class="section-note">按小时统计 · 发送为本次运行</span></div><HourlyBarChart :data="stats.hourly" /><div v-if="!stats.hourly?.length" class="chart-empty">还没有消息统计：启动桥接、收到几条消息后，这里按小时画柱状图</div></section>
+        <section class="card chart-card"><div class="section-head"><h3 class="card-title">24 小时消息量</h3><span class="section-note">发送量仅统计本次运行</span></div><HourlyBarChart :data="stats.hourly" /><div v-if="!stats.hourly?.length" class="chart-empty">暂无消息统计</div></section>
       </div>
       <aside class="side-column">
-        <section class="card contacts-card"><div class="section-head"><h3 class="card-title">活跃联系人</h3><AppIcon name="MoreHorizontal" :size="17" /></div><div v-if="stats.top_contacts?.length" class="contacts"><div v-for="(c, i) in stats.top_contacts" :key="i" class="contact-row"><span class="rank">{{ String(i + 1).padStart(2, '0') }}</span><span class="cname">{{ c.contact }}</span><span class="ccount">{{ fmt(c.count) }}</span></div></div><div v-else class="empty"><AppIcon name="MessagesSquare" :size="24" /><span>开始对话后，活跃联系人会显示在这里。</span></div></section>
+        <section class="card contacts-card"><div class="section-head"><h3 class="card-title">活跃联系人</h3><AppIcon name="MoreHorizontal" :size="17" /></div><div v-if="stats.top_contacts?.length" class="contacts"><div v-for="(c, i) in stats.top_contacts" :key="i" class="contact-row"><span class="rank">{{ String(i + 1).padStart(2, '0') }}</span><span class="cname">{{ c.contact }}</span><span class="ccount">{{ fmt(c.count) }}</span></div></div><div v-else class="empty"><AppIcon name="MessagesSquare" :size="24" /><span>暂无活跃联系人</span></div></section>
       </aside>
     </div>
 
     <Modal :open="winModal" title="识别微信窗口" @close="winModal = false">
-      <div class="auto-window"><div><strong>自动选择窗口</strong><p>由发送器自动识别微信窗口</p></div><button class="btn btn-sm" :class="isAutoActive ? '' : 'btn-outline'" :disabled="!runtime || winAction !== null || winLoading || winError || isAutoActive" @click="selectWin(0)">{{ isAutoActive ? '当前生效' : '设为自动' }}</button></div>
+      <div class="auto-window"><strong>自动选择窗口</strong><button class="btn btn-sm" :class="isAutoActive ? '' : 'btn-outline'" :disabled="!runtime || winAction !== null || winLoading || winError || isAutoActive" @click="selectWin(0)">{{ isAutoActive ? '当前生效' : '设为自动' }}</button></div>
       <div v-if="winLoading" class="empty">正在识别窗口…</div><div v-else-if="winError || !runtime" class="empty">暂时无法识别微信窗口<button class="btn btn-outline btn-sm" @click="loadWindows">重试</button></div><div v-else-if="!windows.length" class="empty">未找到微信窗口</div>
       <div v-else class="win-list"><div v-for="w in windows" :key="w.hwnd" class="win-row"><div class="win-info"><strong>{{ w.title || '微信' }}<span v-if="w.current" class="badge badge-green">当前绑定</span></strong><p>{{ w.process || 'Weixin.exe' }} · PID {{ w.pid ?? '—' }}</p><span class="mono">句柄 {{ hexHwnd(w.hwnd) }} · {{ w.iconic ? '最小化' : '正常' }} · 启动 {{ formatClock(w.start_time) }}</span></div><div class="win-actions"><button class="btn btn-ghost btn-sm" @click="flashWin(w.hwnd)"><AppIcon name="Zap" :size="13" />闪烁</button><button class="btn btn-sm" :disabled="winAction === w.hwnd" @click="selectWin(w.hwnd)">绑定</button></div></div></div>
-      <p class="hint modal-hint">多开微信时请绑定机器人账号所在的窗口。微信重启后窗口句柄会变化，需要重新绑定。</p>
+      <p class="hint modal-hint">同时运行多个微信时，请绑定机器人账号所在的窗口。微信重启后需重新绑定。</p>
     </Modal>
     <ConfirmDialog
       :open="restartDialog"
       title="重启桥接服务"
-      message="重启会中断当前连接，OneBot 客户端需要重新连入。确定现在重启吗？"
+      message="重启会中断当前连接，OneBot 客户端需重新连接。"
       confirm-text="重启"
       :danger="true"
       @cancel="restartDialog = false"
@@ -179,7 +179,7 @@ onBeforeUnmount(() => {
     <ConfirmDialog
       :open="stopDialog"
       title="停止桥接服务"
-      message="停止后微信新消息不会推送给 OneBot 客户端，已连接的客户端会断开；重新启动时从本地库续读，停止期间的消息不会丢。确定现在停止吗？"
+      message="停止后将断开 OneBot 客户端连接并停止推送。重新启动后，停止期间的消息可能不会补发。"
       confirm-text="停止服务"
       :danger="true"
       @cancel="stopDialog = false"
@@ -245,7 +245,6 @@ onBeforeUnmount(() => {
 .contacts-card .empty { min-height:130px; font-size:11px; padding-inline:10px; }
 .auto-window { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:14px; background:var(--inset); border-radius:9px; }
 .auto-window strong { font-size:12px; }
-.auto-window p { color:var(--muted); font-size:11px; margin-top:3px; }
 .win-list { margin-top:12px; }
 .win-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 0; border-bottom:1px solid var(--border); }
 .win-info { min-width:0; }

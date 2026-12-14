@@ -60,7 +60,7 @@ function submit() {
         <div class="group-line">
           <div>
             <strong>启用</strong>
-            <p class="hint">关闭后保存即可保留配置，但不启动这个入口。</p>
+            <p class="hint">停用后保留入口配置。</p>
           </div>
           <ToggleSwitch v-model="form.enabled" :label="`启用 ${form.name}`" />
         </div>
@@ -70,11 +70,11 @@ function submit() {
         <h4 class="group-title">连接</h4>
         <div class="field">
           <label for="node-name">名称</label>
-          <input id="node-name" v-model="form.name" class="input" placeholder="给这个入口起个名字" />
+          <input id="node-name" v-model="form.name" class="input" />
         </div>
         <div v-if="isServerNode(form)" class="grid-3">
           <div class="field">
-            <label for="node-host">主机</label>
+            <label for="node-host">监听地址</label>
             <input id="node-host" v-model="form.host" class="input" placeholder="127.0.0.1" />
           </div>
           <div class="field">
@@ -89,20 +89,19 @@ function submit() {
         <div v-else class="field">
           <label for="node-url">目标地址</label>
           <input id="node-url" v-model="form.url" class="input" :placeholder="form.type === 'ws_client' ? 'ws://127.0.0.1:6199/ws' : 'http://127.0.0.1:8080/onebot'" />
-          <p class="hint">填机器人框架那一侧的监听地址。</p>
         </div>
       </div>
 
       <div class="form-group">
         <h4 class="group-title">鉴权</h4>
         <div class="field">
-          <label for="node-token">授权 Token</label>
+          <label for="node-token">访问令牌</label>
           <div class="token-row">
-            <PasswordInput id="node-token" v-model="form.access_token" :placeholder="form.type === 'http_server' ? '必填' : '留空则不校验'" />
-            <button type="button" class="icon-btn token-btn" title="随机生成一个令牌" aria-label="重新生成令牌" @click="regenerate"><AppIcon name="RefreshCw" :size="15" /></button>
+            <PasswordInput id="node-token" v-model="form.access_token" :placeholder="form.type === 'http_server' ? '必填' : isServerNode(form) ? '留空不校验' : '留空不发送令牌'" />
+            <button type="button" class="icon-btn token-btn" title="重新生成令牌" aria-label="重新生成令牌" @click="regenerate"><AppIcon name="RefreshCw" :size="15" /></button>
             <button type="button" class="icon-btn token-btn" title="复制当前令牌" aria-label="复制令牌" @click="copyToken"><AppIcon name="Copy" :size="15" /></button>
           </div>
-          <p class="hint">服务端比对 Authorization: Bearer；反向连接会带上这个令牌。</p>
+          <p class="hint">{{ isServerNode(form) ? '服务端校验 Authorization: Bearer 令牌。' : '请求将通过 Authorization: Bearer 发送令牌。' }}</p>
         </div>
       </div>
 
@@ -112,9 +111,9 @@ function submit() {
           <div class="field">
             <label for="node-format">消息格式</label>
             <select id="node-format" v-model="form.message_format" class="input">
-              <option value="">跟随全局</option>
-              <option value="array">消息段数组（array）</option>
-              <option value="string">CQ 码字符串（string）</option>
+              <option value="">使用通用设置</option>
+              <option value="array">消息段数组 · array</option>
+              <option value="string">CQ 码字符串 · string</option>
             </select>
           </div>
           <div class="field">
@@ -132,20 +131,20 @@ function submit() {
             <input id="node-timeout" v-model.number="form.timeout_ms" class="input" type="number" min="100" max="120000" />
           </div>
         </div>
-        <p class="hint">「保存修改」只更新草稿。回到节点配置页再点「保存」，桥接才会应用改动。</p>
+        <p class="hint">草稿在节点配置页保存后生效。</p>
       </div>
 
       <div class="dialog-foot">
         <span v-if="problem" class="dialog-problem">{{ problem }}</span>
         <button class="btn btn-outline" @click="requestClose">取消</button>
-        <button class="btn" :disabled="!!problem" @click="submit">保存修改</button>
+        <button class="btn" :disabled="!!problem" @click="submit">更新草稿</button>
       </div>
     </div>
   </Modal>
     <ConfirmDialog
       :open="discardDialog"
       title="放弃未保存的改动"
-      message="表单里有还没保存的内容，关掉就没了。确定要关吗？"
+      message="关闭后将丢失本次编辑的内容。"
       confirm-text="放弃改动"
       :danger="true"
       @cancel="discardDialog = false"

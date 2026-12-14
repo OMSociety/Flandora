@@ -189,11 +189,11 @@ export async function mockApi(page, options = {}) {
         images: { removed_files: 20, freed_bytes: 490710 },
         wx_cache: {
           removed_files: 15, freed_bytes: 1433600,
-          note: '桥接当前没有运行中的收件源，下次启动时会重新解密',
+          note: '收件源未运行，下次启动时将重建缓存。',
         },
         old_logs: { removed_files: 1, freed_bytes: 10240 },
         updates: { removed_files: 0, freed_bytes: 0 },
-        rotate_log: { removed_files: 0, freed_bytes: 0, note: '已换成新的一份，历史份按保留份数留存' },
+        rotate_log: { removed_files: 0, freed_bytes: 0, note: '日志已轮转' },
       }
       return json({ ok: true, target, ...(results[target] || {}) })
     }

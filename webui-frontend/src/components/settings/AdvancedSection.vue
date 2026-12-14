@@ -85,10 +85,7 @@ async function apply() {
 <template>
   <section class="card settings-section" aria-labelledby="advanced-heading">
     <div class="section-head">
-      <div>
-        <h3 id="advanced-heading" class="card-title">高级</h3>
-        <p class="card-description">这里只列配置项；左边改值，右边是每个键的说明与默认值。</p>
-      </div>
+      <h3 id="advanced-heading" class="card-title">高级配置</h3>
       <span class="badge" :class="parsed ? 'badge-green' : 'badge-red'">{{ parsed ? '格式有效' : '格式错误' }}</span>
     </div>
     <div class="advanced-grid">
@@ -108,20 +105,18 @@ async function apply() {
         </ul>
       </aside>
     </div>
-    <p v-if="!parsed" class="schema-error" role="alert">请填写有效的 JSON 对象，最外层用花括号。</p>
+    <p v-if="!parsed" class="schema-error" role="alert">请输入有效的 JSON 对象。</p>
     <p v-if="staleBase" class="json-stale" role="alert">
       <AppIcon name="CircleAlert" :size="14" />
       <span>其他区域已更新配置。为避免覆盖新值，请先复制要保留的改动，刷新后再编辑。</span>
       <button type="button" class="json-stale-refresh" @click="discardDialog = true">放弃编辑并刷新</button>
     </p>
-    <SectionFoot :saving="saving" :saved="saved && !edited" :disabled="!parsed || !edited || staleBase" label="应用并保存" hint="提交编辑框中的所有配置项，不含其他区域的未保存改动。" @save="apply" />
-    <ConfirmDialog :open="discardDialog" title="放弃 JSON 编辑" message="编辑框里的未保存改动将被最新配置替换。" confirm-text="放弃编辑" danger @confirm="resync" @cancel="discardDialog = false" />
+    <SectionFoot :saving="saving" :saved="saved && !edited" :disabled="!parsed || !edited || staleBase" label="应用并保存" hint="仅保存当前 JSON 中的配置。" @save="apply" />
+    <ConfirmDialog :open="discardDialog" title="放弃 JSON 编辑" message="刷新将丢弃未保存的改动。" confirm-text="放弃编辑" danger @confirm="resync" @cancel="discardDialog = false" />
   </section>
 </template>
 
 <style scoped>
-.settings-section { min-height:0; box-shadow:none; padding:20px; }
-.section-head .card-description { margin-bottom:0; }
 .advanced-grid { display:grid; grid-template-columns:minmax(0,1fr) 300px; gap:14px; align-items:start; margin-top:14px; }
 .json-text { min-height:50vh; font-family:var(--mono); font-size:12px; line-height:1.7; tab-size:2; }
 .schema-panel { position:sticky; top:12px; align-self:start; max-height:calc(100vh - 170px); overflow-y:auto; padding:12px 14px; border:1px solid var(--border); border-radius:10px; background:var(--inset); }
@@ -143,5 +138,5 @@ async function apply() {
   .advanced-grid { grid-template-columns:1fr; }
   .schema-panel { position:static; max-height:none; }
 }
-@media(max-width:767px) { .settings-section { padding:17px; } .json-text { min-height:42vh; } }
+@media(max-width:767px) { .json-text { min-height:42vh; } }
 </style>

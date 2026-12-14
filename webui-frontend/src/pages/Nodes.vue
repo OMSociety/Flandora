@@ -95,12 +95,12 @@ async function save() {
   if (!dirty.value || saving.value || loading.value || loadError.value) return
   const port = Number(general.ob_server_port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    toast('先把 OneBot 端口填上（1–65535），留空保存不了', 'error')
+    toast('请在通用设置中填写监听端口，范围为 1–65535', 'error')
     return
   }
   const heartbeat = Number(general.ob_heartbeat_seconds)
   if (general.ob_heartbeat_seconds === '' || !Number.isInteger(heartbeat) || (heartbeat !== 0 && (heartbeat < 5 || heartbeat > 3600))) {
-    toast('请在通用设置中填写心跳间隔：5–3600 秒，填 0 关闭心跳', 'error')
+    toast('通用设置中的心跳间隔须为 5–3600 秒，设为 0 可关闭心跳', 'error')
     return
   }
   const payload = {
@@ -172,7 +172,7 @@ function onTabKey(e) {
       <AppIcon name="CircleAlert" :size="26" />
       <h3>无法读取节点配置</h3>
       <p>{{ loadError }}</p>
-      <p class="hint">为避免用空值覆盖 config.json，入口编辑已停用。请确认桥接服务正在运行后重试。</p>
+      <p class="hint">暂时无法编辑。请确认桥接服务正在运行后重试。</p>
       <button class="btn btn-outline" @click="load"><AppIcon name="RefreshCw" :size="15" />重新读取</button>
     </div>
 
@@ -183,7 +183,7 @@ function onTabKey(e) {
           <div class="account-row">
             <span class="avatar">{{ initials }}</span>
             <div class="account-name">
-              <strong>{{ self.nickname || '还没有读到昵称' }}</strong>
+              <strong>{{ self.nickname || '未获取昵称' }}</strong>
               <small class="mono">{{ self.wxid || '—' }}</small>
             </div>
           </div>
@@ -196,21 +196,18 @@ function onTabKey(e) {
           <div class="field attach-field">
             <label for="attach-dir">客户端附件目录</label>
             <input id="attach-dir" v-model="general.client_attachments" class="input" placeholder="C:/path/to/wechat/attachments" />
-            <p class="hint">微信收到的文件放在哪，用于把事件里的 file 段解析成真实路径。保存后立刻生效。</p>
+            <p class="hint">填写微信附件目录的绝对路径，保存后立即生效。</p>
           </div>
         </section>
       </aside>
 
       <section class="card nodes-card" aria-labelledby="nodes-heading">
         <header class="nodes-head">
-          <div>
-            <h3 id="nodes-heading" class="card-title">OneBot 协议端点</h3>
-            <p class="hint mono">UIN {{ self.wxid || '—' }} · 共 {{ draft.length }} 个入口</p>
-          </div>
+          <h3 id="nodes-heading" class="card-title">OneBot 协议端点</h3>
           <div class="head-actions">
             <span v-if="dirty" class="dirty-flag" role="status">有未保存的改动</span>
             <button v-if="activeType !== 'general'" class="btn btn-outline" @click="addNode(activeType)">
-              <AppIcon name="Plus" :size="15" />新建{{ activeMeta.tab }}
+              <AppIcon name="Plus" :size="15" />新建 {{ activeMeta.tab }}
             </button>
             <button class="btn save-btn" :disabled="!dirty || saving || loading" @click="save">
               <AppIcon :name="saving || loading ? 'LoaderCircle' : saved && !dirty ? 'Check' : 'CheckCheck'" :size="16" />
@@ -218,7 +215,7 @@ function onTabKey(e) {
             </button>
           </div>
         </header>
-        <p v-if="dirty" class="hint">保存会一起提交附件目录、通用设置和所有类型的入口。</p>
+        <p v-if="dirty" class="hint hint-below">本次保存包括附件目录、通用设置和全部入口。</p>
 
         <div class="node-tabs" role="tablist" aria-label="入口类型" @keydown="onTabKey">
           <button type="button" role="tab" :aria-selected="activeType === 'general' ? 'true' : 'false'" :class="{ active: activeType === 'general' }" @click="activeType = 'general'">通用设置</button>
@@ -235,9 +232,9 @@ function onTabKey(e) {
         <div v-if="activeType === 'general'" class="tab-panel" role="tabpanel">
           <div class="grid-2">
             <div class="field">
-              <label for="ob-host">监听 Host</label>
+              <label for="ob-host">监听地址</label>
               <input id="ob-host" v-model="general.ob_server_host" class="input" placeholder="127.0.0.1" />
-              <p class="hint">本机使用建议保持回环地址。</p>
+              <p class="hint">仅限本机访问时，建议使用 127.0.0.1。</p>
             </div>
             <div class="field">
               <label for="ob-port">监听端口</label>
@@ -245,26 +242,28 @@ function onTabKey(e) {
             </div>
             <div class="field">
               <label for="ob-token">访问令牌</label>
-              <PasswordInput id="ob-token" v-model="general.ob_server_token" placeholder="与客户端配置保持一致，留空则不校验" />
+              <PasswordInput id="ob-token" v-model="general.ob_server_token" placeholder="与客户端一致，留空不校验" />
             </div>
             <div class="field">
               <label for="ob-format">消息格式</label>
               <select id="ob-format" v-model="general.ob_message_format" class="input">
-                <option value="array">消息段数组（array）</option>
-                <option value="string">CQ 码字符串（string）</option>
+                <option value="array">消息段数组 · array</option>
+                <option value="string">CQ 码字符串 · string</option>
               </select>
-              <p class="hint">事件里 message 字段的形态，raw_message 始终是 CQ 码字符串；发送方向两种都收。</p>
+              <p class="hint">仅影响上报的 message，raw_message 始终为 CQ 码字符串。发送支持两种格式。</p>
             </div>
             <div class="field">
-              <label for="ob-heartbeat">心跳间隔（秒）</label>
+              <label for="ob-heartbeat">心跳间隔</label>
               <input id="ob-heartbeat" v-model.number="general.ob_heartbeat_seconds" class="input" type="number" min="0" max="3600" />
-              <p class="hint">0 = 不发心跳。连上先推 lifecycle(connect)，之后按间隔推 heartbeat。</p>
+              <p class="hint">5–3600 秒，设为 0 可关闭心跳。</p>
             </div>
           </div>
-          <div class="endpoint-preview">
-            默认 WebSocket 地址<span class="mono">{{ endpoint }}</span>
+          <div class="field">
+            <div class="endpoint-preview">
+              默认 WebSocket 地址<span class="mono">{{ endpoint }}</span>
+            </div>
+            <p class="hint">仅在没有独立入口时使用默认地址和令牌。停用全部入口不会启用默认监听。</p>
           </div>
-          <p class="hint">没有独立入口时，桥接按这里的地址和令牌监听。停用全部入口不会启用默认监听。</p>
         </div>
 
         <div v-else class="tab-panel" role="tabpanel">
@@ -273,7 +272,6 @@ function onTabKey(e) {
               <strong>通用设置生成的入口</strong>
               <small class="mono">{{ endpoint }}</small>
             </div>
-            <span class="node-state">按通用设置</span>
             <button class="btn btn-outline btn-sm" @click="addNode('ws_server', true)">转为独立入口</button>
           </div>
           <ul v-if="rows.length" class="node-list">
@@ -292,12 +290,9 @@ function onTabKey(e) {
           </ul>
           <div v-else-if="!(activeType === 'ws_server' && !draft.length)" class="node-empty">
             <AppIcon :name="activeMeta.icon" :size="22" />
-            <p>暂无{{ activeMeta.tab }}节点</p>
-            <button class="btn btn-outline" @click="addNode(activeType)"><AppIcon name="Plus" :size="15" />创建第一个</button>
+            <p>暂无 {{ activeMeta.tab }} 入口</p>
+            <button class="btn btn-outline" @click="addNode(activeType)"><AppIcon name="Plus" :size="15" />新建入口</button>
           </div>
-          <p v-if="rows.length || (activeType === 'ws_server' && !draft.length)" class="hint">
-            {{ activeMeta.hint }}同一条可以同时挂多个；改动在保存后才写进 config.json。
-          </p>
         </div>
       </section>
     </div>
@@ -305,8 +300,8 @@ function onTabKey(e) {
     <NodeDialog :open="editing !== null" :node="editingNode" @dirty="dialogDirty = $event" @close="editing = null; editingNode = null" @save="applyEdit" />
     <ConfirmDialog
       :open="pendingRemove !== null"
-      title="删除这个入口"
-      :message="pendingRemove !== null ? `从草稿中删除「${draft[pendingRemove]?.name}」？${draft.length === 1 ? `这是最后一个独立入口。保存后桥接将按通用设置监听 ${endpoint}。如需停止监听，请改用停用开关。` : '点页面上的「保存」后生效。'}` : ''"
+      title="删除入口"
+      :message="pendingRemove !== null ? `删除「${draft[pendingRemove]?.name}」？${draft.length === 1 ? `这是最后一个独立入口。保存后桥接将按通用设置监听 ${endpoint}。如需停止监听，请停用该入口。` : '在节点配置页保存后生效。'}` : ''"
       confirm-text="删除"
       danger
       @cancel="pendingRemove = null"
@@ -343,7 +338,6 @@ function onTabKey(e) {
 .tab-count { display:inline-grid; place-items:center; min-width:18px; height:18px; padding:0 4px; border-radius:9px; background:var(--inset); color:var(--muted); font-size:10px; }
 .node-tabs button.active .tab-count { background:var(--primary-soft); color:var(--primary-deep); }
 .tab-panel { display:flex; flex-direction:column; gap:14px; }
-.tab-panel .grid-2 { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:14px; }
 .node-list { display:flex; flex-direction:column; gap:8px; }
 .node-row { display:grid; grid-template-columns:10px minmax(0, 1.6fr) 84px 84px 44px 34px 34px; gap:10px; align-items:center; padding:11px 12px; border:1px solid var(--border); border-radius:10px; background:var(--card); }
 .node-row.off { opacity:.62; }
@@ -372,16 +366,17 @@ function onTabKey(e) {
 .load-error p { max-width:420px; font-size:12px; color:var(--muted); line-height:1.8; }
 .load-error .btn { margin-top:8px; }
 @media(max-width:1000px) {
-  .nodes-layout { grid-template-columns:1fr; }
+  .nodes-layout { grid-template-columns:minmax(0,1fr); }
   .nodes-side { position:static; }
 }
 @media(max-width:767px) {
   .nodes-page { gap:12px; }
   .nodes-card { padding:16px; }
-  .node-row { grid-template-columns:10px minmax(0, 1fr) 44px 34px; row-gap:8px; }
+  .node-row { grid-template-columns:10px minmax(0,1fr) repeat(3,44px); gap:8px; }
+  .node-main { grid-column:2/-1; }
   .node-conn { display:none; }
-  .node-state { grid-column:2; }
+  .node-state { grid-column:1/3; }
   .head-actions { width:100%; }
-  .head-actions .btn { flex:1; min-height:40px; }
+  .head-actions .btn { flex:1; }
 }
 </style>

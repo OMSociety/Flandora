@@ -48,7 +48,7 @@ onMounted(loadMessages)
 <template>
   <div class="messages-page">
     <div class="page-tools"><span class="live-label"><i :class="wsState.state"></i>{{ liveLabel }}</span></div>
-    <section class="card filter-panel" aria-label="消息筛选"><div class="search-field"><AppIcon name="Search" :size="17" /><input v-model="search" type="search" aria-label="搜索消息" placeholder="搜索联系人、发送者或消息内容" /><span v-if="search && messages.length" class="result-count">{{ filtered.length }} 条结果</span></div><div class="filter-bottom"><div class="seg" role="group" aria-label="按消息方向筛选"><button :class="{ active: dir === '' }" @click="dir = ''">全部</button><button :class="{ active: dir === 'in' }" @click="dir = 'in'">接收</button><button :class="{ active: dir === 'out' }" @click="dir = 'out'">发送</button></div><select v-model="kind" class="select kind-filter" aria-label="按会话类型筛选"><option value="">全部类型</option><option value="private">私聊</option><option value="group">群聊</option><option value="manual">手动</option></select><span class="spacer"></span><button v-if="messages.length" class="btn btn-ghost btn-sm clear-btn" :class="{ confirming: confirmingClear }" title="只清空这一页显示的消息，本地存档与推送记录都不动（要删存档请到「系统设置 → 存储 → 消息存档」）" @click="confirmClear"><AppIcon name="Trash2" :size="14" />{{ confirmingClear ? '再点一次：只清页面，存档不动' : '清空当前列表' }}</button></div></section>
+    <section class="card filter-panel" aria-label="消息筛选"><div class="search-field"><AppIcon name="Search" :size="17" /><input v-model="search" type="search" aria-label="搜索消息" placeholder="搜索联系人、发送者或消息内容" /><span v-if="search && messages.length" class="result-count">{{ filtered.length }} 条结果</span></div><div class="filter-bottom"><div class="seg" role="group" aria-label="按消息方向筛选"><button :class="{ active: dir === '' }" @click="dir = ''">全部</button><button :class="{ active: dir === 'in' }" @click="dir = 'in'">接收</button><button :class="{ active: dir === 'out' }" @click="dir = 'out'">发送</button></div><select v-model="kind" class="select kind-filter" aria-label="按会话类型筛选"><option value="">全部类型</option><option value="private">私聊</option><option value="group">群聊</option><option value="manual">手动</option></select><span class="spacer"></span><button v-if="messages.length" class="btn btn-ghost btn-sm clear-btn" :class="{ confirming: confirmingClear }" title="仅清空页面列表，不删除本地存档或推送记录。存档可在「系统设置 → 存储」中清理。" @click="confirmClear"><AppIcon name="Trash2" :size="14" />{{ confirmingClear ? '确认清空列表，保留存档' : '清空当前列表' }}</button></div></section>
     <section class="card feed-panel" aria-label="消息列表">
       <div class="feed-head">
         <h3>消息流</h3>
@@ -60,10 +60,10 @@ onMounted(loadMessages)
       </div>
       <div v-else-if="loading && !messages.length" class="empty" role="status">正在加载最近消息…</div>
       <div v-else-if="!messages.length" class="empty">
-        <AppIcon name="MessagesSquare" :size="30" /><strong>还没有消息</strong><span>桥接收到或发送消息后，会实时出现在这里。</span>
+        <AppIcon name="MessagesSquare" :size="30" /><strong>暂无消息</strong>
       </div>
       <div v-if="messages.length && !filtered.length" class="empty">
-        <AppIcon name="Search" :size="28" /><strong>没有匹配的消息</strong><span>试试调整方向、类型或搜索关键词。</span>
+        <AppIcon name="Search" :size="28" /><strong>没有匹配的消息</strong><span>请调整筛选条件或关键词。</span>
       </div>
       <div v-else-if="filtered.length" class="message-list">
         <article v-for="(m, i) in filtered" :key="`${m.ts}-${i}`" class="message-item">

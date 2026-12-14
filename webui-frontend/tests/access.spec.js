@@ -58,7 +58,7 @@ test('restart, optional images, client connection and verification are independe
   await expect(title).toHaveText('基础接入就绪')
   await expect(page.locator('.facts')).toContainText('未连接')
   await expect(page.locator('.wizard-card [role=status]')).toContainText('节点配置')
-  const image = page.locator('summary').filter({ hasText: '图片支持' })
+  const image = page.locator('summary').filter({ hasText: '图片配置' })
   await expect(image).toContainText('未配置')
   wizard.current = 'verify'
   wizard.image_key = { ...wizard.db_key, works: null }
@@ -260,10 +260,12 @@ test('image support follows the current account and shares the success colour an
   for (const colorScheme of ['light', 'dark']) {
     await page.emulateMedia({ colorScheme })
     await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme)
-    const success = await page.locator('.terms-panel summary span').evaluate(el => getComputedStyle(el).color)
-    await expect(page.locator('.options > details:first-child summary span')).toHaveCSS('color', success)
-    await expect(state).toHaveCSS('color', success)
-    await expect(state).not.toHaveCSS('color', await panel.locator('#image-hint').evaluate(el => getComputedStyle(el).color))
+    // 同一帧读取，避免主题切换期间把上一帧的颜色当成期望值。
+    const [terms, basic, image, hint] = await page.evaluate(() =>
+      ['.terms-panel summary span', '.options > details:first-child summary span', '.image-options summary span', '#image-hint']
+        .map(selector => getComputedStyle(document.querySelector(selector)).color))
+    expect([basic, image]).toEqual([terms, terms])
+    expect(image).not.toBe(hint)
   }
   wizard.imagekey_running = true
   await advance()
@@ -317,7 +319,7 @@ test('reconfiguration needs consent and an account change dismisses the prompt',
   const start = page.getByRole('button', { name: '重新取钥' })
   await start.click()
   await page.getByRole('button', { name: '取消', exact: true }).click()
-  await page.locator('summary').filter({ hasText: '图片支持' }).click()
+  await page.locator('summary').filter({ hasText: '图片配置' }).click()
   await page.getByRole('button', { name: '重新扫描' }).click()
   const confirm = page.getByRole('button', { name: '确认重新配置' })
   await expect(confirm).toBeVisible()
@@ -343,7 +345,7 @@ test('service lifecycle and cancelled actions on a narrow dark screen', async ({
   runtime.inbound.ready = false
   await advance(5100)
   await expect(title).toHaveText('等待本地收件源')
-  await page.getByText('诊断信息与维护').press('Enter')
+  await page.getByText('诊断信息与维护', { exact: true }).press('Enter')
   for (const name of ['重置进度', '结束微信']) {
     await page.getByRole('button', { name, exact: true }).click()
     await page.getByRole('button', { name: '取消', exact: true }).click()

@@ -99,12 +99,12 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', syncSectionFromHa
     <div v-if="!loaded && !loadError" class="card empty"><AppIcon name="LoaderCircle" :size="25" />正在读取配置…</div>
     <div v-if="loadError" class="card load-error" role="alert">
       <AppIcon name="CircleAlert" :size="26" /><h3>无法读取配置</h3><p>{{ loadError }}</p>
-      <p class="hint">{{ loaded ? '下方保留了之前的内容，暂时不能编辑。请重新读取最新配置。' : '为避免用空值覆盖 config.json，配置编辑已停用。请确认桥接服务正在运行后重试。' }}</p>
+      <p class="hint">{{ loaded ? '当前配置只读，请重新读取后编辑。' : '请确认桥接服务正在运行后重试。' }}</p>
       <button class="btn btn-outline" @click="load"><AppIcon name="RefreshCw" :size="15" />重新读取</button>
     </div>
     <p v-if="loaded && loading" role="status" class="hint">正在核对已保存的配置…</p>
     <p v-if="pending.length" role="status" class="banner">未保存：{{ pending.join('、') }}。请在对应区域分别保存。</p>
-    <p v-if="writing" role="status" class="hint">正在保存，请稍候…</p>
+    <p v-if="writing" role="status" class="hint">正在保存…</p>
     <div v-if="loaded" class="settings-layout" :inert="writing || loading || !!loadError" :aria-busy="writing || loading">
       <SettingsNav :items="SECTIONS" :active="activeSection" @select="selectSection" />
       <div class="settings-content">
@@ -123,7 +123,7 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', syncSectionFromHa
 @media(max-width:1000px) { .settings-layout { grid-template-columns:185px minmax(0,1fr); } }
 @media(max-width:767px) {
   .settings-page { gap:12px; }
-  .settings-layout { display:flex; flex-direction:column; gap:12px; }
+  .settings-layout { display:flex; flex-direction:column; align-items:stretch; gap:12px; }
 }
 .load-error { display:flex; flex-direction:column; align-items:center; gap:9px; padding:48px 24px; text-align:center; box-shadow:none; }
 .load-error > .app-icon { color:var(--danger); }

@@ -25,7 +25,7 @@ const unavailable = computed(() => busy.value || clicking.value || frameStale.va
 const shotHint = computed(() => {
   if (clicking.value) return '正在核对窗口并处理点击，请勿重复操作。'
   if (refreshing.value) return '正在加载画面。'
-  if (imgUrl.value && viewOnly.value) return '无法核对窗口或操作权限，当前画面仅供查看。请刷新画面。'
+  if (imgUrl.value && viewOnly.value) return '无法核对窗口或操作权限，画面仅供查看。请刷新后重试。'
   if (imgUrl.value && frameStale.value) return '画面已过期，请刷新后再点击。'
   if (!imgUrl.value) return '刷新时屏幕可能短暂切到隔离桌面。'
   if (state.value === 'unknown') return '登录状态未知，已核对微信窗口。请确认画面后手动点击。'
@@ -33,21 +33,21 @@ const shotHint = computed(() => {
 })
 const stateLabel = computed(() => {
   // 「读不到状态」与「微信没在跑」是两回事：前者不能显示成后者
-  if (statusError.value) return '读不到微信状态'
+  if (statusError.value) return '状态待确认'
   return loginLabel(desktopStatus.value)
 })
 const emptyTitle = computed(() => {
-  if (statusError.value) return '读不到微信状态'
+  if (statusError.value) return '无法读取微信状态'
   if (!desktopStatus.value) return '正在读取微信状态'
   if (!enabled.value) return '隔离桌面未开启'
-  if (!running.value && desktopStatus.value.exe_found === false) return '没有可启动的微信'
+  if (!running.value && desktopStatus.value.exe_found === false) return '微信无法启动'
   return running.value ? '正在等待微信画面' : '微信尚未启动'
 })
 const emptyHint = computed(() => {
-  if (statusError.value) return '面板连不上桥接进程：先确认托盘里的管理器还在运行，再点「重试」。'
+  if (statusError.value) return '请检查托盘中的管理器是否正在运行，然后重试。'
   if (!desktopStatus.value || !enabled.value) return ''
-  if (!running.value && desktopStatus.value.exe_found === false) return '装好微信桌面版后刷新本页。'
-  return running.value ? '可点击「刷新画面」重新获取。' : '点击「启动微信」开始查看隔离桌面。'
+  if (!running.value && desktopStatus.value.exe_found === false) return '请检查安装路径。'
+  return running.value ? '请刷新画面。' : '启动微信后可查看画面。'
 })
 let statusTimer = 0
 let clickTimer = 0
@@ -84,7 +84,7 @@ async function loadStatus(force = false) {
     return
   }
   desktopStatus.value = null
-  statusError.value = res.data?.error || '面板连不上后端'
+  statusError.value = res.data?.error || '无法连接桥接服务'
 }
 async function onClickShot(event) {
   if (unavailable.value) return
@@ -124,7 +124,7 @@ async function endWeChat(isDefault) {
       return
     }
     const res = await post(isDefault ? '/api/desktop/quit-default-wechat' : '/api/desktop/stop', {}, true)
-    if (res.ok && res.data?.ok) toast(isDefault ? '已结束桌面上的微信，可以重新启动了' : '已结束隔离桌面上的微信', 'success')
+    if (res.ok && res.data?.ok) toast(isDefault ? '已结束桌面上的微信' : '已结束隔离桌面上的微信', 'success')
     else toast(res.data?.error || '结束失败', 'error')
   } finally {
     busy.value = false
@@ -147,9 +147,9 @@ onUnmounted(() => {
 <template>
   <div class="desktop-page">
     <div class="page-tools"><span class="badge" :class="stateLabel === '已登录' ? 'badge-green' : 'badge-gray'">{{ stateLabel }}</span></div>
-    <div v-if="desktopStatus && !enabled" class="banner"><AppIcon name="Info" :size="17" /><span>隔离桌面模式未开启。请在「系统设置」中将 <code>isolated_desktop</code> 设为 true 并重启。开启后，自动化操作不会抢占你正在使用的桌面。</span></div>
-    <div v-if="enabled && !running && desktopStatus.exe_found === false" class="banner banner-danger"><AppIcon name="CircleAlert" :size="17" /><span>这台电脑上没找到微信。装好微信桌面版后刷新本页即可；装在非默认目录的话，在「系统设置」里把 <code>wechat_exe</code> 填成 <code>Weixin.exe</code> 的完整路径。</span></div>
-    <div v-if="privilegeBlocked" class="banner banner-danger"><AppIcon name="CircleAlert" :size="17" /><span>微信的权限级别高于 Flandora，Windows 会拦下发送消息与点击转发（画面查看与扫码登录不受影响）。修复：退出 Flandora 后右键「以管理员身份运行」；或重启电脑后让自动启动的 Flandora 以普通权限重新拉起微信。</span></div>
+    <div v-if="desktopStatus && !enabled" class="banner"><AppIcon name="Info" :size="17" /><span>要开启隔离桌面，请在「系统设置 → 高级」中将 <code>isolated_desktop</code> 设为 true，保存后重启桥接。</span></div>
+    <div v-if="enabled && !running && desktopStatus.exe_found === false" class="banner banner-danger"><AppIcon name="CircleAlert" :size="17" /><span>未找到微信程序。请安装微信桌面版后刷新本页。若已安装，请在「系统设置 → 高级」中将 <code>wechat_exe</code> 设为 <code>Weixin.exe</code> 的完整路径，保存后重启桥接。</span></div>
+    <div v-if="privilegeBlocked" class="banner banner-danger"><AppIcon name="CircleAlert" :size="17" /><span>微信权限高于 Flandora，无法发送消息或转发点击，仍可查看画面和扫码登录。请重启电脑，让 Flandora 以普通权限启动微信，或退出 Flandora 后以管理员身份重新运行。</span></div>
     <section class="card viewer-card">
       <div class="viewer-toolbar">
         <div class="viewer-title">
@@ -165,7 +165,7 @@ onUnmounted(() => {
       <div v-if="lastError || desktopStatus?.error" class="viewer-error"><AppIcon name="CircleAlert" :size="16" />{{ lastError || desktopStatus.error }}</div>
       <div v-if="defaultWeChatBlocking" class="viewer-quit">
         <button class="btn btn-outline-danger btn-sm" :disabled="busy || clicking" @click="quitDialog = true"><AppIcon name="Square" :size="12" />结束桌面上的微信</button>
-        <span>确认后将结束你在自己桌面上开着的微信。</span>
+        <span>此操作会关闭默认桌面上的微信，未发送的内容可能丢失。</span>
       </div>
       <div class="shot-wrap">
         <img v-if="imgUrl" :src="imgUrl" class="shot" alt="隔离桌面上的微信窗口"
@@ -185,7 +185,7 @@ onUnmounted(() => {
     <ConfirmDialog
       :open="stopDialog"
       title="结束隔离桌面上的微信"
-      message="结束微信会断开当前登录与发送通道，未发送的内容可能丢失。确定结束吗？"
+      message="结束微信会中断登录和消息收发，未发送的内容可能丢失。"
       confirm-text="结束微信"
       :danger="true"
       @cancel="stopDialog = false"
@@ -194,7 +194,7 @@ onUnmounted(() => {
     <ConfirmDialog
       :open="quitDialog"
       title="结束桌面上的微信"
-      message="结束的是你自己桌面上开着的微信：未发送的内容与登录状态会一起丢失，重新启动后要重新登录。确定结束吗？"
+      message="将关闭默认桌面上的微信，未发送的内容会丢失。再次启动微信时需重新登录。"
       confirm-text="结束微信"
       :danger="true"
       @cancel="quitDialog = false"

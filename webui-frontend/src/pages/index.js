@@ -63,7 +63,7 @@ export const PAGES = [
     group: '连接与诊断',
     label: '接入向导',
     icon: 'KeyRound',
-    description: '检查微信接入与图片支持',
+    description: '检查微信接入与图片配置',
     component: Wizard,
     menu: true,
   },

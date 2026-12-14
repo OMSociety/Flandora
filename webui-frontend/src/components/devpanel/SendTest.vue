@@ -14,11 +14,11 @@ const pending = ref(null)
 const sendError = ref('')
 const facts = computed(() => runtimeFacts(currentStatus.value))
 const blocked = computed(() => {
-  if (!currentStatus.value) return '暂时无法确认桥接状态，请等状态更新后再发送。'
+  if (!currentStatus.value) return '暂时无法确认桥接状态，请等待状态更新。'
   return currentStatus.value.running ? '' : '桥接未运行，请先在仪表盘启动。'
 })
 const confirmation = computed(() => pending.value
-  ? `将通过微信真实发送给「${pending.value.contact}」。请核对会话和正文：\n${pending.value.text}`
+  ? `确认后将通过微信发送给「${pending.value.contact}」。请核对消息内容：\n${pending.value.text}`
   : '')
 const characterCount = computed(() => [...text.value].length)
 const canSend = computed(() => contact.value.trim() && text.value.trim() && !sending.value && !blocked.value)
@@ -46,8 +46,8 @@ async function send() {
       toast('测试消息已发送', 'success')
       text.value = ''
     } else {
-      const reason = res.data?.error || (res.status ? `未收到有效响应（HTTP ${res.status}）` : '连接中断')
-      sendError.value = `未确认发送成功：${reason}。请先查看微信会话，避免重复发送。`
+      const reason = res.data?.error || (res.status ? `未收到有效响应，HTTP ${res.status}` : '连接中断')
+      sendError.value = `无法确认发送结果：${reason}。请先查看微信会话，避免重复发送。`
     }
   } finally {
     sending.value = false
@@ -70,14 +70,13 @@ onMounted(loadContacts)
             <input id="test-contact" v-model="contact" :disabled="sending" list="contact-list" placeholder="例如：文件传输助手" />
           </div>
           <datalist id="contact-list">
-            <option v-for="c in contacts" :key="c.id" :value="c.name" :label="`${c.name}（${kindLabel(c.kind)}）`"></option>
+            <option v-for="c in contacts" :key="c.id" :value="c.name" :label="`${c.name} · ${kindLabel(c.kind)}`"></option>
           </datalist>
-          <p class="hint">输入已有联系人，或配置中映射的真实群名。</p>
         </div>
         <div class="field message-field">
           <div class="message-label"><label for="test-message">消息内容</label><span>{{ characterCount }} 字</span></div>
-          <textarea id="test-message" v-model="text" :disabled="sending" class="textarea" rows="6" placeholder="输入要发送的内容" @keydown.ctrl.enter.prevent="reviewSend"></textarea>
-          <p class="hint" role="status">{{ blocked || '确认后会向真实微信会话发送消息，请核对收件人。' }}</p>
+          <textarea id="test-message" v-model="text" :disabled="sending" class="textarea" rows="6" @keydown.ctrl.enter.prevent="reviewSend"></textarea>
+          <p class="hint" role="status">{{ blocked || '测试消息会实际发送，请核对收件人。' }}</p>
         </div>
         <div v-if="sendError" class="banner banner-danger" role="alert">{{ sendError }}</div>
         <div class="send-footer">
@@ -85,7 +84,25 @@ onMounted(loadContacts)
           <button class="btn" :disabled="!canSend" @click="reviewSend"><AppIcon :name="sending ? 'LoaderCircle' : 'Send'" :size="15" />{{ sending ? '正在发送…' : '发送测试消息' }}</button>
         </div>
       </section>
-      <aside class="test-aside"><section class="card path-card"><h3 class="card-title">消息将经过</h3><div class="path-step"><span><AppIcon name="Send" :size="16" /></span><div><strong>Flandora</strong><p>接收测试消息</p></div></div><div class="path-line"></div><div class="path-step"><span><AppIcon name="Monitor" :size="16" /></span><div><strong>微信客户端</strong><p>UI 自动化投递</p></div></div><div class="path-line"></div><div class="path-step"><span><AppIcon name="MessageCircle" :size="16" /></span><div><strong>目标会话</strong><p>联系人或群聊</p></div></div></section><div class="banner"><AppIcon name="CircleAlert" :size="17" /><span>非隔离桌面模式下，发送会激活微信窗口并短暂抢占前台。发送期间请避免操作键盘。</span></div><section class="card tips-card"><h3>发送失败？</h3><ul><li>在仪表盘确认桥接服务已启动</li><li>检查微信窗口是否已正确绑定</li><li>群聊需填写「群名映射」中的真实群名</li></ul></section></aside>
+      <aside class="test-aside">
+        <section class="card path-card">
+          <h3 class="card-title">发送路径</h3>
+          <div class="path-step"><span><AppIcon name="Send" :size="16" /></span><strong>Flandora</strong></div>
+          <div class="path-line"></div>
+          <div class="path-step"><span><AppIcon name="Monitor" :size="16" /></span><strong>微信客户端</strong></div>
+          <div class="path-line"></div>
+          <div class="path-step"><span><AppIcon name="MessageCircle" :size="16" /></span><strong>联系人或群聊</strong></div>
+        </section>
+        <div class="banner"><AppIcon name="CircleAlert" :size="17" /><span>未使用隔离桌面时，微信窗口会短暂切到前台。发送期间请勿操作键盘。</span></div>
+        <section class="card tips-card">
+          <h3>发送失败排查</h3>
+          <ul>
+            <li>在仪表盘确认桥接服务已启动</li>
+            <li>检查微信窗口是否已正确绑定</li>
+            <li>核对联系人或群名是否与微信一致</li>
+          </ul>
+        </section>
+      </aside>
     </div>
     <ConfirmDialog
       :open="!!pending" title="发送到微信？" :message="confirmation" confirm-text="确认发送" danger
@@ -103,8 +120,7 @@ onMounted(loadContacts)
 .contact-input { display:flex; align-items:center; gap:9px; border:1px solid var(--border-strong); border-radius:8px; padding:0 11px; color:var(--muted); }
 .contact-input:focus-within { border-color:var(--primary-deep); box-shadow:0 0 0 3px var(--primary-soft); }
 .contact-input input { flex:1; min-width:0; min-height:40px; border:0; outline:0; background:transparent; color:var(--text-strong); font-size:12px; }
-.field > .hint { margin-top:7px; }
-.message-label { display:flex; justify-content:space-between; margin-bottom:7px; font-size:12px; }
+.message-label { display:flex; justify-content:space-between; font-size:12px; }
 .message-label span { font-size:10px; color:var(--muted); }
 .message-field .textarea { min-height:160px; }
 .send-footer { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-top:20px; padding-top:18px; border-top:1px solid var(--border); }
@@ -114,7 +130,6 @@ onMounted(loadContacts)
 .path-step { display:flex; align-items:center; gap:11px; }
 .path-step > span { display:grid; place-items:center; width:32px; height:32px; border-radius:9px; color:var(--primary-deep); background:var(--primary-soft); }
 .path-step strong { font-size:12px; font-weight:500; }
-.path-step p { margin-top:2px; font-size:10px; color:var(--muted); }
 .path-line { height:20px; margin-left:15px; border-left:1px dashed var(--border-strong); }
 .tips-card h3 { font-size:12px; font-weight:500; margin-bottom:10px; }
 .tips-card ul { padding-left:17px; color:var(--muted); font-size:11px; line-height:2; }

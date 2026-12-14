@@ -37,9 +37,9 @@ export function useSettingsSave() {
       savedTimer = setTimeout(() => { saved.value = false }, 3000)
       toast('配置已保存', 'success')
       const needRestart = Array.isArray(res.data.restart_required) ? res.data.restart_required : []
-      if (needRestart.length) toast('请从托盘选择「重启桥接」使这些配置生效：' + needRestart.join('、'), 'info', 6500)
+      if (needRestart.length) toast('从托盘重启桥接后生效：' + needRestart.join('、'), 'info', 6500)
       const ignored = Array.isArray(res.data.ignored_keys) ? res.data.ignored_keys : []
-      if (ignored.length) toast('这些配置项没被识别、已忽略：' + ignored.join('、'), 'info', 8000)
+      if (ignored.length) toast('已忽略未知配置项：' + ignored.join('、'), 'info', 8000)
       return true
     }
     toast('保存失败：' + (res.data?.error || (res.status ? `HTTP ${res.status}` : '请求失败')), 'error')

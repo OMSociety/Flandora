@@ -17,7 +17,7 @@ export async function request(path, options = {}) {
   } catch (err) {
     // fetch 抛 TypeError 就是连不上（面板进程停了、端口关了），别把这句原文丢给用户
     console.warn('请求失败：', path, err)
-    if (!silent) toast('无法连接桥接服务：面板进程可能已停止，先从托盘里确认它在运行', 'error')
+    if (!silent) toast('无法连接桥接服务，请在托盘菜单中检查运行状态。', 'error')
     return { ok: false, status: 0, data: null }
   }
   let data = null

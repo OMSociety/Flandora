@@ -72,11 +72,11 @@ onMounted(() => { loadInitialLogs(300); scrollToBottom() })
     </div>
     <Modal :open="!!preview" title="诊断信息预览" :width="460" @close="preview = null">
       <div v-if="preview" class="report">
-        <p>报告仅在本机生成，不会上传。请核对下方内容后再复制。</p>
+        <p>报告在本机生成，不会上传。请核对后再复制。</p>
         <textarea ref="reportArea" class="textarea report-text" aria-label="诊断信息" readonly :value="preview.text" rows="9" />
         <p class="hint">不含账号、聊天内容或日志原文。异常取自本页保留的全部日志，不受筛选影响。</p>
         <p v-if="preview.text !== liveReport" class="banner" role="status">状态或日志有变化，请重新生成预览。</p>
-        <p v-else-if="!currentStatus" class="banner" role="status">暂时没有可用的状态数据。请检查面板连接，稍后重新生成。</p>
+        <p v-else-if="!currentStatus" class="banner" role="status">暂时无法读取状态，请检查面板连接后重新生成。</p>
         <p v-if="preview.state === 'failed'" class="banner banner-danger" role="alert">复制失败，请手动复制上方文字。</p>
         <div class="report-actions">
           <span v-if="preview.state === 'copied'" role="status">已复制诊断信息</span>
@@ -86,12 +86,12 @@ onMounted(() => { loadInitialLogs(300); scrollToBottom() })
       </div>
     </Modal>
     <section class="card log-toolbar" aria-label="日志筛选"><div class="log-search"><AppIcon name="Search" :size="16" /><input v-model="search" type="search" aria-label="搜索日志" placeholder="搜索日志内容" /></div><div class="toolbar-bottom"><div class="level-filters"><label v-for="level in levels" :key="level" class="level-filter" :class="[{ disabled: !enabled[level] }, level.toLowerCase()]"><input v-model="enabled[level]" type="checkbox" /><span>{{ levelLabel[level] }}</span></label></div><span class="spacer"></span><label class="chk auto-scroll"><input v-model="autoScroll" type="checkbox" />跟随最新</label><button class="btn btn-ghost btn-sm" @click="scrollToBottom"><AppIcon name="ArrowDownToLine" :size="14" />到底部</button></div></section>
-    <section class="card log-panel"><div class="log-panel-head"><span><AppIcon name="TerminalSquare" :size="15" />实时输出</span><div><span>{{ filtered.length }} / {{ logs.length }} 行</span><button v-if="logs.length" class="clear-log" :class="{ confirming: confirmingClear }" @click="confirmClear"><AppIcon name="Trash2" :size="13" />{{ confirmingClear ? '确认清空' : '清空' }}</button></div></div><div ref="logBox" class="log-box mono" role="log" aria-label="运行日志" @scroll="onScroll"><div v-if="!logs.length" class="empty"><AppIcon name="TerminalSquare" :size="28" />启动桥接后，运行日志会实时出现在这里</div><div v-else-if="!filtered.length" class="empty">没有匹配当前筛选条件的日志，试试放宽级别或清空搜索词</div><div v-for="(log, i) in filtered" :key="`${log.ts}-${i}`" class="log-line" :class="(log.level || 'INFO').toLowerCase()"><span class="log-level">{{ log.level || 'INFO' }}</span><span class="log-text">{{ log.text }}</span></div></div>
+    <section class="card log-panel"><div class="log-panel-head"><span><AppIcon name="TerminalSquare" :size="15" />实时输出</span><div><span>{{ filtered.length }} / {{ logs.length }} 行</span><button v-if="logs.length" class="clear-log" :class="{ confirming: confirmingClear }" @click="confirmClear"><AppIcon name="Trash2" :size="13" />{{ confirmingClear ? '确认清空' : '清空' }}</button></div></div><div ref="logBox" class="log-box mono" role="log" aria-label="运行日志" @scroll="onScroll"><div v-if="!logs.length" class="empty"><AppIcon name="TerminalSquare" :size="28" />暂无日志</div><div v-else-if="!filtered.length" class="empty">没有匹配的日志，请调整日志级别或关键词。</div><div v-for="(log, i) in filtered" :key="`${log.ts}-${i}`" class="log-line" :class="(log.level || 'INFO').toLowerCase()"><span class="log-level">{{ log.level || 'INFO' }}</span><span class="log-text">{{ log.text }}</span></div></div>
       <div class="log-status">
         <span class="status-dot" :class="wsState.state"></span>
-        <template v-if="wsState.state === 'connected'">{{ autoScroll ? '正在跟随最新日志' : '已暂停跟随，浏览历史记录' }}</template>
+        <template v-if="wsState.state === 'connected'">{{ autoScroll ? '正在跟随最新日志' : '已暂停跟随' }}</template>
         <template v-else-if="wsState.state === 'connecting'">正在连接实时日志</template>
-        <template v-else>连接断开，正在重连；重连后继续输出</template>
+        <template v-else>连接断开，正在重连…</template>
         <span class="spacer"></span><span class="log-cap">仅保留最近 {{ LOG_CAP }} 行</span>
       </div>
     </section>

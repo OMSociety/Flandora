@@ -47,13 +47,12 @@ function fmtDay(seconds) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
-// 存档跨度按天说人话：超过两天就不必精确到分钟了
 const archiveSpan = computed(() => {
   const m = stats.value?.messages
   if (!m || !m.rows || !m.oldest || !m.newest) return ''
-  const days = Math.max(0, Math.round((m.newest - m.oldest) / 86400))
-  if (days === 0) return '都集中在同一天'
-  return `跨度 ${days} 天（${fmtDay(m.oldest)} 起）`
+  const first = fmtDay(m.oldest)
+  const last = fmtDay(m.newest)
+  return first === last ? first : `${first} 至 ${last}`
 })
 
 // ---------- 清理 ----------
@@ -65,12 +64,12 @@ const cleaning = ref(false)
 // 更新暂存里可能躺着已经下载好的更新包。图片缓存与历史日志删了没有代价，直接做。
 const CLEAN_CARDS = {
   wx_cache: {
-    title: '清理解密的微信数据库',
-    message: '删掉之后 Flandora 会立刻重新解密一份。聊天内容、图片和表情本身都在微信里，不会少，但重新解密的这几秒会卡一下。确定吗？',
+    title: '清理微信数据缓存',
+    message: '清理不会删除微信聊天记录。重建缓存期间，收件可能延迟。',
   },
   updates: {
     title: '清空更新暂存',
-    message: '下载好但还没安装的更新包会被删掉，之后再检查更新时重新下载。确定吗？',
+    message: '将删除待安装的更新包，安装前需重新下载。',
   },
 }
 
@@ -104,13 +103,11 @@ async function rotateNow() {
   busy.value = 'rotate_log'
   const res = await post('/api/storage/clean', { target: 'rotate_log' })
   busy.value = ''
-  if (!res.ok || !res.data || res.data.ok === false) {
-    cleanMsg.value = '轮转失败：' + (res.data?.error || `HTTP ${res.status}`)
-    toast(cleanMsg.value, 'error')
+  if (!res.ok || !res.data || res.data.ok === false || res.data.redecrypt_error) {
+    toast('日志轮转失败：' + (res.data?.error || res.data?.redecrypt_error || `HTTP ${res.status}`), 'error')
     return
   }
-  cleanMsg.value = `日志已轮转，新的空文件已就位。${res.data.note || ''}`
-  toast('日志已轮转', 'success')
+  toast(res.data.note || '日志已轮转', 'info')
   await loadStorage()
 }
 
@@ -121,8 +118,8 @@ const { saving: logSaving, saved: logSaved, save: saveLogConfig } = useSettingsS
 async function saveLogPolicy() {
   const maxMb = Number(props.cfg.log_max_mb)
   const backups = Number(props.cfg.log_backup_count)
-  if (!(maxMb >= 1 && maxMb <= 1024)) { toast('日志单份上限取 1–1024 MB', 'error'); return }
-  if (!(backups >= 1 && backups <= 20)) { toast('日志保留份数取 1–20', 'error'); return }
+  if (!(maxMb >= 1 && maxMb <= 1024)) { toast('单份上限应为 1–1024 MB', 'error'); return }
+  if (!(backups >= 1 && backups <= 20)) { toast('保留份数应为 1–20', 'error'); return }
   const payload = { log_max_mb: maxMb, log_backup_count: backups }
   if (await saveLogConfig(payload)) {
     emit('commit', payload)
@@ -138,7 +135,7 @@ const confirm = ref('')
 function requestPrune() {
   const days = Number(pruneDays.value)
   if (!Number.isFinite(days) || days < 1 || days > 3650) {
-    toast('保留天数要在 1 到 3650 之间', 'error')
+    toast('保留天数应为 1–3650', 'error')
     return
   }
   confirm.value = 'prune'
@@ -158,11 +155,11 @@ async function archiveAction(action) {
   }
   const data = res.data
   if (action === 'prune') {
-    archiveMsg.value = `已删掉 ${data.removed_rows} 条 ${data.days} 天前的记录，存档还剩 ${data.rows} 条。`
+    archiveMsg.value = `已删除 ${data.days} 天前的记录 ${data.removed_rows} 条，剩余 ${data.rows} 条。`
   } else if (action === 'clear') {
-    archiveMsg.value = `存档已清空，共删掉 ${data.removed_rows} 条。`
+    archiveMsg.value = `存档已清空，共删除 ${data.removed_rows} 条记录。`
   } else {
-    archiveMsg.value = `数据库已重写，释放 ${fmtBytes(data.freed_bytes)}（${fmtBytes(data.bytes_before)} → ${fmtBytes(data.bytes_after)}）。`
+    archiveMsg.value = `数据库已压缩，释放 ${fmtBytes(data.freed_bytes)}。`
   }
   toast('消息存档已处理', 'success')
   await loadStorage()
@@ -173,16 +170,13 @@ async function archiveAction(action) {
   <div class="storage-section">
     <section class="card settings-section" aria-labelledby="storage-overview-heading">
       <div class="section-head">
-        <div>
-          <h3 id="storage-overview-heading" class="card-title">占用一览</h3>
-          <p class="card-description">数据目录里各类文件各占了多少，只统计，不动任何文件。</p>
-        </div>
+        <h3 id="storage-overview-heading" class="card-title">存储占用</h3>
         <button type="button" class="btn btn-outline btn-sm" :disabled="busy === 'refresh'" @click="loadStorage">
           <AppIcon name="RefreshCw" :size="14" />重新统计
         </button>
       </div>
 
-      <p v-if="loadError" class="load-note">读不到占用情况：{{ loadError }}</p>
+      <p v-if="loadError" class="load-note">统计失败：{{ loadError }}</p>
       <div v-else-if="!stats" class="load-note">正在统计…</div>
       <template v-else>
         <div class="stat-grid">
@@ -199,22 +193,22 @@ async function archiveAction(action) {
           <div class="stat">
             <span class="stat-label">消息存档</span>
             <strong class="stat-value">{{ stats.messages.rows }} 条</strong>
-            <span class="stat-meta">{{ fmtBytes(stats.messages.bytes) }} · {{ archiveSpan || '还没有记录' }}</span>
+            <span class="stat-meta">{{ fmtBytes(stats.messages.bytes) }} · {{ archiveSpan || '暂无记录' }}</span>
           </div>
           <div class="stat">
             <span class="stat-label">图片缓存</span>
             <strong class="stat-value">{{ fmtBytes(stats.images.bytes) }}</strong>
-            <span class="stat-meta">{{ stats.images.files }} 个已解码的图片文件</span>
+            <span class="stat-meta">{{ stats.images.files }} 张图片</span>
           </div>
           <div class="stat">
             <span class="stat-label">微信数据缓存</span>
             <strong class="stat-value">{{ fmtBytes(stats.wx_cache.bytes) }}</strong>
-            <span class="stat-meta">{{ stats.wx_cache.files }} 个解密出来的库文件</span>
+            <span class="stat-meta">{{ stats.wx_cache.files }} 个文件</span>
           </div>
           <div class="stat">
             <span class="stat-label">更新暂存</span>
             <strong class="stat-value">{{ fmtBytes(stats.updates.bytes) }}</strong>
-            <span class="stat-meta">{{ stats.updates.files }} 个下载好的更新包</span>
+            <span class="stat-meta">{{ stats.updates.files }} 个文件</span>
           </div>
         </div>
         <p class="path-hint mono">{{ stats.data_dir }}<span v-if="stats.generated_at"> · 统计于 {{ stats.generated_at }}</span></p>
@@ -223,11 +217,10 @@ async function archiveAction(action) {
 
     <section class="card settings-section" aria-labelledby="storage-log-heading">
       <div class="section-head">
-        <div>
-          <h3 id="storage-log-heading" class="card-title">日志策略</h3>
-          <p class="card-description">写到多大就轮转、留几份旧的。</p>
-        </div>
-        <AppIcon name="FileText" :size="19" />
+        <h3 id="storage-log-heading" class="card-title">日志策略</h3>
+        <button type="button" class="btn btn-outline btn-sm" :disabled="busy === 'rotate_log'" @click="rotateNow">
+          <AppIcon name="RotateCcw" :size="14" />立即轮转
+        </button>
       </div>
       <div class="grid-2">
         <div class="field">
@@ -235,29 +228,16 @@ async function archiveAction(action) {
           <input id="log-max-mb" v-model.number="cfg.log_max_mb" class="input" type="number" min="1" max="1024" />
         </div>
         <div class="field">
-          <label for="log-backup-count">保留份数</label>
+          <label for="log-backup-count">历史日志保留份数</label>
           <input id="log-backup-count" v-model.number="cfg.log_backup_count" class="input" type="number" min="1" max="20" />
         </div>
       </div>
-      <p class="hint">写满上限就换成 flandora.log.1，旧的依次后退，超出的自动删掉。总占用最多约 {{ Number(cfg.log_max_mb) * (Number(cfg.log_backup_count) + 1) }} MB。改完立刻生效，不必重启。</p>
-      <div class="clean-row">
-        <div class="clean-text">
-          <strong>马上轮转一次</strong>
-          <span>不等写满，现在就把当前日志封存一份。</span>
-        </div>
-        <button type="button" class="btn btn-outline btn-sm" :disabled="busy === 'rotate_log'" @click="rotateNow">
-          <AppIcon name="RotateCcw" :size="14" />现在轮转一次
-        </button>
-      </div>
-      <SectionFoot :saving="logSaving" :saved="logSaved && !logDirty" :disabled="!logDirty" label="保存日志策略" hint="保存后立刻生效" @save="saveLogPolicy" />
+      <SectionFoot :saving="logSaving" :saved="logSaved && !logDirty" :disabled="!logDirty" label="保存日志策略" :hint="`预计占用上限 ${Number(cfg.log_max_mb) * (Number(cfg.log_backup_count) + 1)} MB`" @save="saveLogPolicy" />
     </section>
 
     <section class="card settings-section" aria-labelledby="storage-clean-heading">
       <div class="section-head">
-        <div>
-          <h3 id="storage-clean-heading" class="card-title">缓存与暂存</h3>
-          <p class="card-description">这些都是可以再生的中间产物，删掉只影响下一次读取的快慢。</p>
-        </div>
+        <h3 id="storage-clean-heading" class="card-title">缓存与暂存</h3>
         <AppIcon name="Eraser" :size="19" />
       </div>
 
@@ -265,7 +245,7 @@ async function archiveAction(action) {
         <div class="clean-row">
           <div class="clean-text">
             <strong>图片缓存</strong>
-            <span>{{ stats.images.files }} 个文件 · {{ fmtBytes(stats.images.bytes) }}，解码后的图片副本</span>
+            <span>{{ stats.images.files }} 个文件 · {{ fmtBytes(stats.images.bytes) }}</span>
           </div>
           <button type="button" class="btn btn-outline btn-sm" :disabled="!stats.images.files || busy === 'images'" @click="askClean('images')">
             <AppIcon name="Trash2" :size="14" />清理图片缓存
@@ -274,7 +254,7 @@ async function archiveAction(action) {
         <div class="clean-row">
           <div class="clean-text">
             <strong>微信数据缓存</strong>
-            <span>{{ stats.wx_cache.files }} 个文件 · {{ fmtBytes(stats.wx_cache.bytes) }}，解密出来的副本，清完会立刻重新解密</span>
+            <span>{{ stats.wx_cache.files }} 个文件 · {{ fmtBytes(stats.wx_cache.bytes) }}</span>
           </div>
           <button type="button" class="btn btn-outline btn-sm" :disabled="!stats.wx_cache.files || busy === 'wx_cache'" @click="askClean('wx_cache')">
             <AppIcon name="Trash2" :size="14" />清理解密缓存
@@ -283,7 +263,7 @@ async function archiveAction(action) {
         <div class="clean-row">
           <div class="clean-text">
             <strong>历史日志</strong>
-            <span>{{ stats.logs.rotated_files }} 份 · {{ fmtBytes(stats.logs.rotated_bytes) }}，超出保留份数的会删掉</span>
+            <span>{{ stats.logs.rotated_files }} 份 · {{ fmtBytes(stats.logs.rotated_bytes) }} · 仅清理超出保留份数的日志</span>
           </div>
           <button type="button" class="btn btn-outline btn-sm" :disabled="!stats.logs.rotated_files || busy === 'old_logs'" @click="askClean('old_logs')">
             <AppIcon name="Trash2" :size="14" />清理历史日志
@@ -292,7 +272,7 @@ async function archiveAction(action) {
         <div class="clean-row">
           <div class="clean-text">
             <strong>更新暂存</strong>
-            <span>{{ stats.updates.files }} 个文件 · {{ fmtBytes(stats.updates.bytes) }}，下载好但没安装的更新包</span>
+            <span>{{ stats.updates.files }} 个文件 · {{ fmtBytes(stats.updates.bytes) }}</span>
           </div>
           <button type="button" class="btn btn-outline btn-sm" :disabled="!stats.updates.files || busy === 'updates'" @click="askClean('updates')">
             <AppIcon name="Trash2" :size="14" />清空更新暂存
@@ -300,27 +280,24 @@ async function archiveAction(action) {
         </div>
         <p v-if="cleanMsg" class="clean-msg">{{ cleanMsg }}</p>
       </template>
-      <p v-else class="load-note">先读一次占用情况才能清理。</p>
+      <p v-else class="load-note">{{ loadError ? '请重新统计存储占用。' : '正在统计…' }}</p>
     </section>
 
     <section class="card settings-section" aria-labelledby="storage-archive-heading">
       <div class="section-head">
-        <div>
-          <h3 id="storage-archive-heading" class="card-title">消息存档</h3>
-          <p class="card-description">发给客户端的消息按原样存在这里，撤回与引用要靠它取回原文。</p>
-        </div>
+        <h3 id="storage-archive-heading" class="card-title">消息存档</h3>
         <AppIcon name="MessagesSquare" :size="19" />
       </div>
-      <p class="hint">这一段不会自动清理：message_id 一旦发给客户端就是长期契约，静默回收会让老客户端的撤回与引用突然指向不存在的消息。腾空间由你在这里明确按下。</p>
       <template v-if="stats">
         <div class="archive-facts">
           <span>{{ stats.messages.rows }} 条记录</span>
           <span>{{ fmtBytes(stats.messages.bytes) }}</span>
           <span v-if="archiveSpan">{{ archiveSpan }}</span>
+          <span>仅手动清理</span>
         </div>
         <div class="archive-actions">
           <div class="field prune-field">
-            <label for="prune-days">只保留最近多少天</label>
+            <label for="prune-days">保留天数</label>
             <input id="prune-days" v-model.number="pruneDays" class="input" type="number" min="1" max="3650" />
           </div>
           <button type="button" class="btn btn-outline btn-sm" :disabled="!stats.messages.rows || busy === 'prune'" @click="requestPrune">
@@ -333,10 +310,10 @@ async function archiveAction(action) {
             <AppIcon name="Trash2" :size="14" />清空存档
           </button>
         </div>
-        <p class="hint">删掉记录不会让文件立刻变小，还要点一次「压缩数据库」才会把空间还给系统。</p>
+        <p class="hint hint-below">清理后，选择「压缩数据库」释放磁盘空间。</p>
         <p v-if="archiveMsg" class="clean-msg">{{ archiveMsg }}</p>
       </template>
-      <p v-else class="load-note">先读一次占用情况才能操作存档。</p>
+      <p v-else class="load-note">{{ loadError ? '请重新统计存储占用。' : '正在统计…' }}</p>
     </section>
 
     <ConfirmDialog
@@ -350,7 +327,7 @@ async function archiveAction(action) {
     <ConfirmDialog
       :open="confirm === 'prune'"
       title="按天数清理消息存档"
-      :message="`会删掉 ${pruneDays} 天前的全部记录，删掉的那些 message_id 之后取不回原文。确定吗？`"
+      :message="`将删除 ${pruneDays} 天前的全部存档记录。删除后，客户端将无法查询这些消息的原文。`"
       confirm-text="清理"
       @cancel="confirm = ''"
       @confirm="archiveAction('prune')"
@@ -358,7 +335,7 @@ async function archiveAction(action) {
     <ConfirmDialog
       :open="confirm === 'clear'"
       title="清空整个消息存档"
-      :message="'所有历史记录都会被删掉，客户端的撤回与引用会取不到原文。确定吗？'"
+      message="将删除全部存档记录。删除后，客户端将无法查询历史消息的原文。"
       confirm-text="清空"
       @cancel="confirm = ''"
       @confirm="archiveAction('clear')"
@@ -368,9 +345,6 @@ async function archiveAction(action) {
 
 <style scoped>
 .storage-section { display:flex; flex-direction:column; gap:16px; }
-.settings-section { min-height:0; box-shadow:none; padding:20px; }
-.section-head > .app-icon { color:var(--faint); }
-.section-head .card-description { margin-bottom:0; }
 .load-note { padding:14px 0 4px; font-size:12px; color:var(--muted); }
 .stat-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
 .stat { display:flex; flex-direction:column; gap:4px; padding:12px 14px; border:1px solid var(--border); border-radius:10px; background:var(--inset); }
@@ -389,7 +363,6 @@ async function archiveAction(action) {
 .prune-field { max-width:190px; }
 @media(max-width:1100px) { .stat-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:767px) {
-  .settings-section { padding:17px; }
   .stat-grid { grid-template-columns:minmax(0,1fr); }
   .clean-row { align-items:stretch; flex-direction:column; }
   .clean-row .btn { margin-left:0; min-height:44px; }

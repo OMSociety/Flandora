@@ -51,17 +51,17 @@ const basicStatus = computed(() => {
   return report.value.matched ? { label: '已配置', tone: 'ready' } : { label: '已保存，待确认', tone: 'pending' }
 })
 const imageStates = {
-  empty: { label: '未配置', hint: '只收文字可以跳过。未配置时，图片可能显示为占位文本。' },
-  pending: { label: '已保存，未验证', tone: 'pending', hint: '已保存图片配置，尚未确认是否可用。无需重复操作。' },
-  verified: { label: '验证通过', tone: 'ready', hint: '当前账号的图片配置已通过验证，无需重新扫描。' },
-  failed: { label: '验证失败', tone: 'failed', hint: '暂时无法确认图片可用性。文字收件不受影响，请查看下方诊断信息。' },
-  conflict: { label: '账号不符', tone: 'failed', hint: '图片配置属于其他账号。请先核对登录账号，原配置已保留。' },
-  running: { label: '扫描中', tone: 'pending', hint: '请等待当前任务结束。如需停止，请在进度提示旁取消扫描。' },
+  empty: { label: '未配置', hint: '仅接收文字可跳过。未配置时，图片可能显示为占位文本。' },
+  pending: { label: '已保存，未验证', tone: 'pending', hint: '暂时无需重复扫描。' },
+  verified: { label: '验证通过', tone: 'ready', hint: '当前账号无需重新扫描。' },
+  failed: { label: '验证失败', tone: 'failed', hint: '文字收件不受影响。请查看「诊断信息与维护」。' },
+  conflict: { label: '账号不符', tone: 'failed', hint: '已保留其他账号的图片配置，请核对登录账号。' },
+  running: { label: '扫描中', tone: 'pending', hint: '可在进度提示旁取消扫描。' },
 }
 const imageStatus = computed(() => imageStates[report.value.imageState])
 const imageHint = computed(() => {
   if (report.value.imageState === 'conflict' || imagekeyRunning.value) return imageStatus.value.hint
-  if (!report.value.matched) return '请先确认微信账号与基础配置一致。只收文字可以跳过此项。'
+  if (!report.value.matched) return '请先确认微信账号与基础配置一致。仅接收文字可跳过。'
   return imageStatus.value.hint
 })
 const diagnostics = { dbkey: '基础配置', imagekey: '图片配置', verify: '数据库校验' }
@@ -81,7 +81,7 @@ watch(canReset, allowed => { if (!allowed) resetDialog.value = false })
 watch(canStop, allowed => { if (!allowed) stopDialog.value = false })
 function requestChange(section, action) {
   if (!canEdit.value) return
-  const saved = section === '图片支持' ? imageKey.value : dbKey.value
+  const saved = section === 'imagekey' ? imageKey.value : dbKey.value
   if (!saved.present && !saved.error) return action()
   replaceDialog.value = { section, action, context: editContext.value }
 }
@@ -177,16 +177,16 @@ async function call(path, body, okMsg) {
 const accept = () => call('/api/wizard/disclaimer', {}, '免责声明已确认')
 const startDbkey = () => call('/api/wizard/dbkey/start', {}, '基础配置任务已启动')
 const cancelDbkey = () => call('/api/wizard/dbkey/cancel')
-const startImagekey = () => call('/api/wizard/imagekey/start', {}, '已开始扫描，请点开一张没看过的图片')
+const startImagekey = () => call('/api/wizard/imagekey/start', {}, '扫描已开始，请在微信中打开一张未查看过的图片')
 const cancelImagekey = () => call('/api/wizard/imagekey/cancel')
 const runVerify = () => call('/api/wizard/verify')
 async function resetWizard() {
   resetDialog.value = false
   if (!canReset.value) return
-  await call('/api/wizard/reset', {}, '已重置进度，使用须知与配置已保留')
+  await call('/api/wizard/reset', {}, '已重置进度，授权与配置已保留')
 }
 async function saveManual() {
-  if (!manual.value.trim()) { toast('请先填入微信数据库口令', 'error'); return }
+  if (!manual.value.trim()) { toast('请输入微信数据库口令', 'error'); return }
   if (await call('/api/wizard/dbkey/manual', { passphrase: manual.value })) manual.value = ''
 }
 async function startWeChat() {
@@ -265,7 +265,7 @@ onBeforeUnmount(() => {
             <div><dt>发送窗口</dt><dd>{{ facts.window }}</dd></div>
           </dl>
           <p v-if="verify.state === 'failed'" class="err">数据库校验未通过。{{ verify.message || '请核对账号和本地收件源状态。' }}</p>
-          <p v-if="dbkey.state === 'failed'" class="err">{{ dbkey.message || '最近一次配置未成功，请查看诊断信息。' }}</p>
+          <p v-if="dbkey.state === 'failed'" class="err">{{ dbkey.message || '上次配置失败，请查看「诊断信息与维护」。' }}</p>
           <div v-if="keytoolRunning" class="notice">
             <span>{{ report.loggedIn ? '基础配置任务仍在运行。' : dbkey.message || '基础配置进行中…' }}</span>
             <button class="btn btn-outline" :disabled="busy" @click="cancelDbkey">取消</button>
@@ -298,38 +298,38 @@ onBeforeUnmount(() => {
         </section>
         <section class="card options">
           <details :key="String(!!dbKey.present)" :open="!dbKey.present && !dbKey.error">
-            <summary>基础配置 <span :class="basicStatus.tone">{{ basicStatus.label }}</span></summary>
+            <summary>{{ diagnostics.dbkey }} <span :class="basicStatus.tone">{{ basicStatus.label }}</span></summary>
             <fieldset :disabled="!canEdit">
               <div class="basic-actions">
-                <button class="btn" :class="{ 'btn-outline': dbKey.present }" @click="requestChange('基础配置', startDbkey)"><AppIcon name="KeyRound" :size="14" />{{ keytoolRunning ? '取钥器运行中…' : dbKey.present ? '重新取钥' : '开始取钥' }}</button>
+                <button class="btn" :class="{ 'btn-outline': dbKey.present }" @click="requestChange('dbkey', startDbkey)"><AppIcon name="KeyRound" :size="14" />{{ keytoolRunning ? '取钥器运行中…' : dbKey.present ? '重新取钥' : '开始取钥' }}</button>
                 <button class="advanced-toggle" :aria-expanded="showAdvanced" aria-controls="wizard-advanced" @click="showAdvanced = !showAdvanced">{{ showAdvanced ? '收起高级选项' : '高级选项' }}<AppIcon name="ChevronRight" :size="13" :class="{ rotated: showAdvanced }" /></button>
               </div>
               <div v-if="showAdvanced" id="wizard-advanced" class="advanced">
                 <h4>高级定位选项</h4>
                 <p>当前设置：<code>{{ manualRva ? '0x' + manualRva.toString(16) : '0（自动）' }}</code></p>
                 <h4>手动填入口令</h4>
-                <p>校验当前账号数据库成功后才会保存。</p>
+                <p>当前账号的数据库校验通过后才会保存。</p>
                 <div class="manual-row">
                   <input v-model="manual" class="input" type="password" aria-label="手动数据库口令" autocomplete="off" />
-                  <button class="btn btn-outline" :disabled="!manual" @click="requestChange('基础配置', saveManual)">校验并保存</button>
+                  <button class="btn btn-outline" :disabled="!manual" @click="requestChange('dbkey', saveManual)">校验并保存</button>
                 </div>
               </div>
             </fieldset>
           </details>
           <details class="image-options">
-            <summary>图片支持（可选） <span :class="imageStatus.tone">{{ imageStatus.label }}</span></summary>
+            <summary>{{ diagnostics.imagekey }} <span :class="imageStatus.tone">{{ imageStatus.label }}</span></summary>
             <p id="image-hint" class="step-description">{{ imageHint }}</p>
-            <p v-if="imagekey.state === 'failed' && !imagekeyRunning" class="err">上次扫描未成功。请以当前配置的验证结果为准。</p>
+            <p v-if="imagekey.state === 'failed' && !imagekeyRunning" class="err">上次扫描失败，请以当前配置的验证结果为准。</p>
             <button class="btn btn-outline" aria-describedby="image-hint"
               :disabled="!canEdit || !report.matched || report.imageState === 'conflict'"
-              @click="requestChange('图片支持', startImagekey)">
+              @click="requestChange('imagekey', startImagekey)">
               <AppIcon name="Eye" :size="14" />{{ imagekeyRunning ? '正在扫描…' : imageKey.present ? '重新扫描' : '开始扫描' }}
             </button>
           </details>
           <details class="diagnostics">
             <summary>诊断信息与维护</summary>
             <h3>最近任务</h3>
-            <p class="step-description">这里只记录任务结果。当前能否收发消息，请看上方接入状态。</p>
+            <p class="step-description">任务结果不代表当前接入状态。</p>
             <dl class="results">
               <div v-for="(label, name) in diagnostics" :key="name">
                 <dt>{{ label }}</dt>
@@ -344,7 +344,7 @@ onBeforeUnmount(() => {
             <h3>维护操作</h3>
             <p v-if="activeTask" class="step-description pending">请等待当前任务结束，或先取消任务。</p>
             <div class="maintenance-row">
-              <p class="step-description">清空步骤记录和日志，保留授权与已保存的配置。</p>
+              <p class="step-description">清空向导记录和日志，保留授权与配置。</p>
               <button class="btn btn-outline" :disabled="!canReset" @click="resetDialog = true">重置进度</button>
             </div>
             <div v-if="desktopStatus?.enabled && desktopStatus.running" class="maintenance-row">
@@ -357,8 +357,8 @@ onBeforeUnmount(() => {
     </template>
     <ConfirmDialog
       :open="!!replaceDialog"
-      :title="`重新配置${replaceDialog?.section || ''}`"
-      message="保存新配置会替换这项已有配置。请先核对当前微信账号，确定继续吗？"
+      :title="`覆盖${diagnostics[replaceDialog?.section] || ''}？`"
+      message="保存后将覆盖原配置，请先核对当前微信账号。"
       confirm-text="确认重新配置"
       :danger="true"
       @cancel="replaceDialog = null"
@@ -367,7 +367,7 @@ onBeforeUnmount(() => {
     <ConfirmDialog
       :open="resetDialog"
       title="重置接入向导进度"
-      message="只清空步骤状态和日志，保留使用须知的确认记录与已保存的配置。确定重置吗？"
+      message="将清空向导步骤和日志，保留授权记录与已保存的配置。"
       confirm-text="重置进度"
       :danger="true"
       @cancel="resetDialog = false"
@@ -376,7 +376,7 @@ onBeforeUnmount(() => {
     <ConfirmDialog
       :open="stopDialog"
       title="结束隔离桌面上的微信"
-      message="这会关闭隔离桌面上的微信，打断登录和消息收发。确定结束吗？"
+      message="结束微信会中断登录和消息收发，未发送的内容可能丢失。"
       confirm-text="结束微信"
       :danger="true"
       @cancel="stopDialog = false"

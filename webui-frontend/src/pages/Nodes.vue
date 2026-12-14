@@ -1,7 +1,8 @@
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { get } from '../api'
-import { refreshStatus, status, toast } from '../store'
+import { currentStatus, refreshStatus, toast } from '../store'
+import { runtimeFacts } from './runtimeFacts'
 import AppIcon from '../components/AppIcon.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import PasswordInput from '../components/PasswordInput.vue'
@@ -22,21 +23,22 @@ const baseline = ref({ general: {}, networks: [] })
 const activeType = ref('general')
 const editing = ref(null)
 const editingNode = ref(null)
+const dialogDirty = ref(false)
 const pendingRemove = ref(null)
 const loaded = ref(false)
+const loading = ref(false)
 const loadError = ref('')
 const { saving, saved, save: putSettings } = useSettingsSave()
 const { markDirty, clearDirty } = useDirtyGuard()
 
-const self = computed(() => status.self || {})
+const self = computed(() => currentStatus.value?.self || {})
+const bridge = computed(() => runtimeFacts(currentStatus.value).bridge)
 const initials = computed(() => (self.value.nickname || self.value.wxid || '微').slice(0, 1))
-const runtime = computed(() => (Array.isArray(status.ob?.nodes) ? status.ob.nodes : []))
+const runtime = computed(() => currentStatus.value?.ob?.nodes)
 const stale = computed(() => JSON.stringify(draft.value) !== JSON.stringify(baseline.value.networks))
-const dirty = computed(() => stale.value || GENERAL_KEYS.some((key) => String(general[key] ?? '') !== String(baseline.value.general[key] ?? '')))
-// 离开守卫只认这个 dirty：草稿与已保存条目的差异，和顶栏「有未保存的改动」同一判据。
-// 保存成功会重新 load()，草稿回到基线，dirty 自然变回 false。
-watch(dirty, (value) => (value ? markDirty() : clearDirty()))
-const connections = computed(() => runtime.value.reduce((sum, node) => sum + (node.connections || 0), 0))
+const dirty = computed(() => loaded.value && (stale.value || GENERAL_KEYS.some((key) => String(general[key] ?? '') !== String(baseline.value.general[key] ?? ''))))
+watch(() => dirty.value || dialogDirty.value, (value) => (value ? markDirty() : clearDirty()))
+const connections = computed(() => currentStatus.value?.ob?.clients ?? '待确认')
 const enabledCount = computed(() => draft.value.filter((node) => node.enabled !== false).length)
 const counts = computed(() => Object.fromEntries(NODE_TYPES.map((type) => [type.value, draft.value.filter((node) => node.type === type.value).length])))
 const activeMeta = computed(() => typeMeta(activeType.value))
@@ -48,7 +50,7 @@ const endpoint = computed(() => {
 })
 // 草稿与已保存的一致时才敢用运行态的行（多一个没保存的入口就会串行）。
 const rows = computed(() => {
-  const live = stale.value ? [] : runtime.value
+  const live = !stale.value && Array.isArray(runtime.value) ? runtime.value : []
   return draft.value
     .map((node, index) => ({ node, index }))
     .filter(({ node }) => node.type === activeType.value)
@@ -57,9 +59,9 @@ const rows = computed(() => {
       const info = match ? stateInfo(match.state, node.enabled) : stateInfo('', node.enabled)
       return {
         node, index, match, target: nodeTarget(node),
-        stateLabel: match ? info.label : (node.enabled === false ? '未启用' : '待保存'),
-        tone: match ? info.tone : (node.enabled === false ? 'off' : 'warn'),
-        connections: match ? match.connections || 0 : 0,
+        stateLabel: stale.value ? '待保存' : match?.state ? info.label : '待确认',
+        tone: stale.value ? 'warn' : info.tone,
+        connections: Number.isSafeInteger(match?.connections) && match.connections >= 0 ? match.connections : null,
         error: match && match.error ? match.error : '',
       }
     })
@@ -70,35 +72,48 @@ function snapshotGeneral() {
 }
 
 async function load() {
+  if (loading.value) return
+  loading.value = true
   loadError.value = ''
-  const res = await get('/api/config')
-  if (!res.ok || !res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
-    loadError.value = res.data?.error || (res.status ? `HTTP ${res.status}` : '无法连接桥接服务')
+  const res = await get('/api/config', true)
+  loading.value = false
+  const data = res.data
+  const nodes = data?.ob_networks ?? []
+  if (!res.ok || data?.ok === false || typeof data?.webui_password_set !== 'boolean'
+      || !Array.isArray(nodes) || nodes.some((node) => !node || typeof node !== 'object' || Array.isArray(node))) {
+    loadError.value = data?.error || (res.ok ? '返回的节点配置格式不正确' : res.status ? `HTTP ${res.status}` : '无法连接桥接服务')
     toast('加载节点配置失败：' + loadError.value, 'error')
     return
   }
-  const data = res.data
   GENERAL_KEYS.forEach((key) => { general[key] = data[key] ?? DEFAULTS[key] })
-  draft.value = Array.isArray(data.ob_networks) ? JSON.parse(JSON.stringify(data.ob_networks)) : []
+  draft.value = nodes
   baseline.value = { general: snapshotGeneral(), networks: JSON.parse(JSON.stringify(draft.value)) }
   loaded.value = true
 }
 
 async function save() {
-  if (!Number(general.ob_server_port)) {
+  if (!dirty.value || saving.value || loading.value || loadError.value) return
+  const port = Number(general.ob_server_port)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
     toast('先把 OneBot 端口填上（1–65535），留空保存不了', 'error')
+    return
+  }
+  const heartbeat = Number(general.ob_heartbeat_seconds)
+  if (general.ob_heartbeat_seconds === '' || !Number.isInteger(heartbeat) || (heartbeat !== 0 && (heartbeat < 5 || heartbeat > 3600))) {
+    toast('请在通用设置中填写心跳间隔：5–3600 秒，填 0 关闭心跳', 'error')
     return
   }
   const payload = {
     ob_server_host: general.ob_server_host,
-    ob_server_port: Number(general.ob_server_port) || 0,
+    ob_server_port: port,
     ob_server_token: general.ob_server_token,
     ob_message_format: general.ob_message_format,
-    ob_heartbeat_seconds: Number(general.ob_heartbeat_seconds) || 0,
+    ob_heartbeat_seconds: heartbeat,
     client_attachments: general.client_attachments,
     ob_networks: draft.value,
   }
   if (await putSettings(payload)) {
+    baseline.value = { general: snapshotGeneral(), networks: JSON.parse(JSON.stringify(draft.value)) }
     await load()
     await refreshStatus(true)
   }
@@ -113,31 +128,27 @@ function openEdit(index) {
 }
 function applyEdit(node) {
   const index = editing.value
-  draft.value = draft.value.map((item, i) => (i === index ? node : item))
+  if (index === draft.value.length) draft.value.push(node)
+  else draft.value[index] = node
   editing.value = null
   editingNode.value = null
 }
-function addNode(type) {
+function addNode(type, fromGeneral = false) {
   const node = blankNode(type, draft.value.length)
   node.name = uniqueName(type, draft.value)
-  draft.value = [...draft.value, node]
+  if (fromGeneral) {
+    node.host = general.ob_server_host || '127.0.0.1'
+    node.port = general.ob_server_port
+    node.access_token = general.ob_server_token || ''
+  }
+  // 新入口先留在弹窗内，确认后才能随整页提交。
   activeType.value = type
-  openEdit(draft.value.length - 1)
+  editing.value = draft.value.length
+  editingNode.value = node
 }
 function confirmRemove() {
   draft.value = draft.value.filter((_, i) => i !== pendingRemove.value)
   pendingRemove.value = null
-}
-// 把「通用设置」造出来的那个隐式入口落成一个真入口，行为不变而多出一份可单独调的配置。
-function materializeGeneral() {
-  const node = blankNode('ws_server', draft.value.length)
-  node.name = uniqueName('ws_server', draft.value)
-  node.host = general.ob_server_host || '127.0.0.1'
-  node.port = Number(general.ob_server_port) || 7999
-  node.access_token = general.ob_server_token || ''
-  draft.value = [...draft.value, node]
-  activeType.value = 'ws_server'
-  openEdit(draft.value.length - 1)
 }
 
 onMounted(load)
@@ -157,7 +168,7 @@ function onTabKey(e) {
 <template>
   <div class="nodes-page">
     <div v-if="!loaded && !loadError" class="card empty"><AppIcon name="LoaderCircle" :size="25" />正在读取节点配置…</div>
-    <div v-else-if="loadError" class="card load-error">
+    <div v-else-if="loadError" class="card load-error" role="alert">
       <AppIcon name="CircleAlert" :size="26" />
       <h3>无法读取节点配置</h3>
       <p>{{ loadError }}</p>
@@ -165,7 +176,7 @@ function onTabKey(e) {
       <button class="btn btn-outline" @click="load"><AppIcon name="RefreshCw" :size="15" />重新读取</button>
     </div>
 
-    <div v-else class="nodes-layout">
+    <div v-else class="nodes-layout" :inert="saving || loading" :aria-busy="saving || loading">
       <aside class="nodes-side">
         <section class="card account-card" aria-labelledby="account-heading">
           <h3 id="account-heading" class="card-title"><AppIcon name="Activity" :size="17" />本机账号</h3>
@@ -175,9 +186,9 @@ function onTabKey(e) {
               <strong>{{ self.nickname || '还没有读到昵称' }}</strong>
               <small class="mono">{{ self.wxid || '—' }}</small>
             </div>
-            <span class="status-dot" :class="{ on: status.running }" :title="status.running ? '桥接运行中' : '桥接未运行'"></span>
           </div>
           <ul class="account-stats">
+            <li><span>桥接</span><strong>{{ bridge }}</strong></li>
             <li><span>入口</span><strong class="mono">{{ draft.length }}</strong></li>
             <li><span>启用</span><strong class="mono">{{ enabledCount }}</strong></li>
             <li><span>在线连接</span><strong class="mono">{{ connections }}</strong></li>
@@ -197,16 +208,17 @@ function onTabKey(e) {
             <p class="hint mono">UIN {{ self.wxid || '—' }} · 共 {{ draft.length }} 个入口</p>
           </div>
           <div class="head-actions">
-            <span v-if="dirty" class="dirty-flag">有未保存的改动</span>
+            <span v-if="dirty" class="dirty-flag" role="status">有未保存的改动</span>
             <button v-if="activeType !== 'general'" class="btn btn-outline" @click="addNode(activeType)">
               <AppIcon name="Plus" :size="15" />新建{{ activeMeta.tab }}
             </button>
-            <button class="btn save-btn" :disabled="!dirty || saving" @click="save">
-              <AppIcon :name="saving ? 'LoaderCircle' : saved ? 'Check' : 'CheckCheck'" :size="16" />
-              {{ saving ? '正在保存…' : saved ? '已保存' : '保存' }}
+            <button class="btn save-btn" :disabled="!dirty || saving || loading" @click="save">
+              <AppIcon :name="saving || loading ? 'LoaderCircle' : saved && !dirty ? 'Check' : 'CheckCheck'" :size="16" />
+              {{ saving ? '正在保存…' : loading ? '正在核对…' : saved && !dirty ? '已保存' : '保存' }}
             </button>
           </div>
         </header>
+        <p v-if="dirty" class="hint">保存会一起提交附件目录、通用设置和所有类型的入口。</p>
 
         <div class="node-tabs" role="tablist" aria-label="入口类型" @keydown="onTabKey">
           <button type="button" role="tab" :aria-selected="activeType === 'general' ? 'true' : 'false'" :class="{ active: activeType === 'general' }" @click="activeType = 'general'">通用设置</button>
@@ -250,20 +262,19 @@ function onTabKey(e) {
             </div>
           </div>
           <div class="endpoint-preview">
-            <span class="mini-dot"></span>OneBot v11 正向 WebSocket<span class="mono">{{ endpoint }}</span>
+            默认 WebSocket 地址<span class="mono">{{ endpoint }}</span>
           </div>
-          <p class="hint">这些值只在没有任何入口条目时兜底；把所有入口停用不会造出兜底监听。</p>
+          <p class="hint">没有独立入口时，桥接按这里的地址和令牌监听。停用全部入口不会启用默认监听。</p>
         </div>
 
         <div v-else class="tab-panel" role="tabpanel">
           <div v-if="activeType === 'ws_server' && !draft.length" class="node-row general-row">
-            <span class="state-dot on"></span>
             <div class="node-main">
               <strong>通用设置生成的入口</strong>
-              <small class="mono">{{ general.ob_server_host || '127.0.0.1' }}:{{ general.ob_server_port || 7999 }}/</small>
+              <small class="mono">{{ endpoint }}</small>
             </div>
             <span class="node-state">按通用设置</span>
-            <button class="btn btn-outline btn-sm" @click="materializeGeneral">转为独立入口</button>
+            <button class="btn btn-outline btn-sm" @click="addNode('ws_server', true)">转为独立入口</button>
           </div>
           <ul v-if="rows.length" class="node-list">
             <li v-for="row in rows" :key="row.index" class="node-row" :class="{ off: row.node.enabled === false }">
@@ -273,7 +284,7 @@ function onTabKey(e) {
                 <small class="mono">{{ row.target }}</small>
               </div>
               <span class="node-state" :class="row.tone">{{ row.stateLabel }}</span>
-              <span class="node-conn mono">{{ row.connections ? row.connections + ' 个连接' : '—' }}</span>
+              <span class="node-conn mono">{{ row.connections === null ? '—' : row.connections + ' 个连接' }}</span>
               <ToggleSwitch :model-value="row.node.enabled !== false" :label="`启用 ${row.node.name}`" @update:model-value="setEnabled(row.index, $event)" />
               <button type="button" class="icon-btn" :aria-label="`编辑 ${row.node.name}`" :title="`编辑 ${row.node.name}`" @click="openEdit(row.index)"><AppIcon name="Pencil" :size="15" /></button>
               <button type="button" class="icon-btn danger" :aria-label="`删除 ${row.node.name}`" :title="`删除 ${row.node.name}`" @click="pendingRemove = row.index"><AppIcon name="Trash2" :size="15" /></button>
@@ -291,11 +302,11 @@ function onTabKey(e) {
       </section>
     </div>
 
-    <NodeDialog :open="editing !== null" :node="editingNode" @close="editing = null; editingNode = null" @save="applyEdit" />
+    <NodeDialog :open="editing !== null" :node="editingNode" @dirty="dialogDirty = $event" @close="editing = null; editingNode = null" @save="applyEdit" />
     <ConfirmDialog
       :open="pendingRemove !== null"
       title="删除这个入口"
-      :message="pendingRemove !== null ? `把「${draft[pendingRemove]?.name}」从入口列表里删掉，保存后桥接停止监听它。` : ''"
+      :message="pendingRemove !== null ? `从草稿中删除「${draft[pendingRemove]?.name}」？${draft.length === 1 ? `这是最后一个独立入口。保存后桥接将按通用设置监听 ${endpoint}。如需停止监听，请改用停用开关。` : '点页面上的「保存」后生效。'}` : ''"
       confirm-text="删除"
       danger
       @cancel="pendingRemove = null"
@@ -345,18 +356,16 @@ function onTabKey(e) {
 .node-state.err { color:var(--danger); }
 .node-conn { font-size:10.5px; color:var(--muted); text-align:right; }
 .state-dot { width:8px; height:8px; border-radius:50%; background:var(--border); }
-.state-dot.on { background:var(--primary); }
 .state-dot.ok { background:var(--primary); }
 .state-dot.warn { background:var(--warn); }
 .state-dot.err { background:var(--danger); }
 .icon-btn.danger:hover { color:var(--danger); }
-.general-row { border-style:dashed; }
-.general-row .node-main { grid-column:span 1; }
+.node-row.general-row { border-style:dashed; display:flex; flex-wrap:wrap; }
+.general-row .node-main { flex:1 1 160px; }
 .node-empty { display:flex; flex-direction:column; align-items:center; gap:10px; padding:34px 20px; border:1px dashed var(--border); border-radius:10px; color:var(--muted); }
 .node-empty p { font-size:12.5px; }
 .endpoint-preview { display:flex; align-items:center; gap:8px; padding:13px; border-radius:8px; background:var(--inset); font-size:11px; color:var(--muted); }
-.endpoint-preview .mini-dot { width:6px; height:6px; border-radius:50%; background:var(--primary); }
-.endpoint-preview .mono { margin-left:auto; color:var(--text); }
+.endpoint-preview .mono { margin-left:auto; color:var(--text); overflow-wrap:anywhere; }
 .load-error { display:flex; flex-direction:column; align-items:center; gap:9px; padding:48px 24px; text-align:center; box-shadow:none; }
 .load-error > .app-icon { color:var(--danger); }
 .load-error h3 { font-size:14px; font-weight:600; }

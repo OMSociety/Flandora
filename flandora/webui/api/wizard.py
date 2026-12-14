@@ -1,4 +1,4 @@
-"""取钥向导组：四步流程（免责声明 → 数据库口令 → 图片密钥 → 校验）。
+"""接入向导：使用授权、基础收件、可选图片支持和数据库访问校验。
 
 状态机与真正的取钥动作都在 ``flandora.wizard``（底层是 ``flandora.wxkey``），本组
 只把每一步转成 HTTP。会启动注入/扫描线程或改动已存密钥的四条登记为 ``defer``，
@@ -50,9 +50,9 @@ def _wizard_or_error():
     try:
         from ... import wizard as wizard_mod
     except ImportError as e:
-        log.error(f"[面板] 取钥向导模块不可用: {e}")
+        log.error(f"[面板] 接入向导模块不可用: {e}")
         return None, JSONResponse(
-            {"ok": False, "error": "取钥向导模块不可用（缺依赖或导入失败），详细原因见运行日志"},
+            {"ok": False, "error": "接入向导模块不可用（缺依赖或导入失败），详细原因见运行日志"},
             500,
         )
     return wizard_mod.wizard(), None
@@ -67,8 +67,8 @@ def api_wizard_status():
     try:
         return {"ok": True, **wiz.status()}
     except Exception as e:
-        log.error(f"[面板] 读取取钥向导状态失败: {e}")
-        return JSONResponse({"ok": False, "error": "读取取钥向导状态失败，详细原因见运行日志"}, 500)
+        log.error(f"[面板] 读取接入向导状态失败: {e}")
+        return JSONResponse({"ok": False, "error": "读取接入向导状态失败，详细原因见运行日志"}, 500)
 
 
 @router.post("/api/wizard/disclaimer")

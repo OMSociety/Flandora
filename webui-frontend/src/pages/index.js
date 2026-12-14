@@ -61,9 +61,9 @@ export const PAGES = [
   {
     id: 'wizard',
     group: '连接与诊断',
-    label: '取钥向导',
+    label: '接入向导',
     icon: 'KeyRound',
-    description: '配置数据库与图片密钥',
+    description: '检查微信接入与图片支持',
     component: Wizard,
     menu: true,
   },

@@ -4,38 +4,30 @@ import AppIcon from '../AppIcon.vue'
 import PasswordInput from '../PasswordInput.vue'
 import ConfirmDialog from '../ConfirmDialog.vue'
 import SectionFoot from './SectionFoot.vue'
-import { useSettingsSave } from '../../composables/useSettingsSave'
+import { useSettingsLock, useSettingsSave } from '../../composables/useSettingsSave'
 import { get, post } from '../../api'
 import { toast } from '../../store'
 
 const props = defineProps({
   cfg: { type: Object, required: true },
+  baseline: { type: Object, required: true },
+  listenDirty: Boolean,
   active: { type: Boolean, default: true },
 })
-const emit = defineEmits(['reload'])
+const emit = defineEmits(['reload', 'commit', 'dirty'])
 
 // 证书文件是否真的在盘上、当前监听在哪，只有服务端自己知道，配置接口答不了，所以读 /api/status。
-const webui = ref({ port: 4950, host: '127.0.0.1', tls: false, tls_cert_set: false, tls_key_set: false })
+const webui = ref({})
 async function loadStatus() {
   const res = await get('/api/status', true)
-  if (res.ok && res.data && res.data.webui) webui.value = res.data.webui
+  webui.value = res.ok && res.data?.ok !== false ? res.data?.webui || {} : {}
 }
 onMounted(() => { loadStatus(); loadAutostart() })
 watch(() => props.active, (on) => { if (on) { loadStatus(); loadAutostart() } })
 
-const restartDialog = ref(false)
-const restarting = ref(false)
+const writing = useSettingsLock()
 const restartFrom = ref('')
-
-async function restartBridge() {
-  if (restarting.value) return
-  restarting.value = true
-  const res = await post('/api/control', { action: 'restart' })
-  restarting.value = false
-  restartDialog.value = false
-  if (res.ok && res.data && res.data.ok !== false) toast('已重启桥接服务', 'success')
-  else toast('重启失败' + (res.data?.error ? ': ' + res.data.error : ''), 'error')
-}
+const restartHint = '请从托盘菜单选择「重启桥接」，再用新地址打开面板。'
 
 // ---------- 面板访问 ----------
 
@@ -47,7 +39,7 @@ const pwDirty = computed(() => pwEnabled.value !== !!props.cfg.webui_password_se
 // 清密码要顺带收回监听：绑在所有网卡上时，后端不许留「0.0.0.0 + 无密码」，
 // 硬这么干的话重启后面板直接拒绝启动。
 const clearDialog = ref(false)
-const clearingOpenBind = computed(() => !pwEnabled.value && props.cfg.web_bind_host === '0.0.0.0')
+const clearingOpenBind = computed(() => !pwEnabled.value && [props.baseline.web_bind_host, props.cfg.web_bind_host].includes('0.0.0.0'))
 
 async function applyPassword() {
   let payload
@@ -68,6 +60,7 @@ async function applyPassword() {
 async function clearPasswordAndBind() {
   clearDialog.value = false
   if (await savePassword({ webui_password_clear: true, web_bind_host: '127.0.0.1' })) {
+    props.cfg.web_bind_host = '127.0.0.1'
     pwNew.value = ''
     emit('reload')
   }
@@ -76,7 +69,6 @@ async function clearPasswordAndBind() {
 // ---------- 服务监听 ----------
 
 const { saving: listenSaving, saved: listenSaved, save: saveListenConfig } = useSettingsSave()
-const portSaved = ref(false)
 
 function listenPayload() {
   return {
@@ -86,13 +78,14 @@ function listenPayload() {
 }
 async function saveListen() {
   restartFrom.value = ''
-  if (await saveListenConfig(listenPayload())) {
-    portSaved.value = true
+  const payload = listenPayload()
+  if (await saveListenConfig(payload)) {
+    emit('commit', payload)
     restartFrom.value = 'listen'
     loadStatus()
   }
 }
-function onListenInput() { portSaved.value = false; restartFrom.value = '' }
+function onListenInput() { restartFrom.value = '' }
 
 // 监听地址要对外开放时，先得有一道门：没有密码就只让本机连。
 const canOpenBind = computed(() => !!props.cfg.webui_password_set || props.cfg.web_bind_host === '0.0.0.0')
@@ -101,10 +94,12 @@ const canOpenBind = computed(() => !!props.cfg.webui_password_set || props.cfg.w
 
 const certPem = ref('')
 const keyPem = ref('')
-const tlsTouched = ref(false)
 const { saving: tlsSaving, saved: tlsSaved, save: saveTlsConfig } = useSettingsSave()
 const installed = computed(() => !!(webui.value.tls_cert_set && webui.value.tls_key_set))
-const certDirty = computed(() => !!certPem.value.trim() || !!keyPem.value.trim() || tlsTouched.value)
+const certDirty = computed(() => !!certPem.value.trim() || !!keyPem.value.trim() || props.cfg.webui_tls !== props.baseline.webui_tls)
+watch([pwDirty, certDirty], ([password, tls]) => {
+  emit('dirty', [password && '面板访问', tls && 'HTTPS 证书'].filter(Boolean))
+})
 const canToggleTls = computed(() => installed.value || (!!certPem.value.trim() && !!keyPem.value.trim()))
 
 async function saveTls() {
@@ -117,8 +112,8 @@ async function saveTls() {
   if (await saveTlsConfig(payload)) {
     certPem.value = ''
     keyPem.value = ''
-    tlsTouched.value = false
-    if (Object.keys(payload).some((key) => key !== 'webui_tls')) restartFrom.value = 'tls'
+    emit('commit', { webui_tls: payload.webui_tls })
+    restartFrom.value = 'tls'
     await loadStatus()
   }
 }
@@ -212,12 +207,18 @@ async function onBackupChosen(event) {
 
 async function applyRestore() {
   restoreDialog.value = false
-  if (!pending.value) return
-  const res = await post('/api/config/restore', {
-    config: pending.value.config,
-    include_sensitive: restoreSensitive.value ? 1 : 0,
-  })
-  pending.value = null
+  if (!pending.value || writing.value) return
+  writing.value = true
+  let res
+  try {
+    res = await post('/api/config/restore', {
+      config: pending.value.config,
+      include_sensitive: restoreSensitive.value ? 1 : 0,
+    })
+  } finally {
+    writing.value = false
+    pending.value = null
+  }
   if (!res.ok || !res.data || res.data.ok === false) {
     restoreMsg.value = '恢复失败：' + (res.data?.error || `HTTP ${res.status}`)
     return
@@ -268,7 +269,7 @@ async function applyRestore() {
           <p class="hint">{{ cfg.webui_password_set ? '改密码会让其它浏览器上已登录的会话立刻失效。' : '设置后这块面板与它的全部接口都要先登录；不开密码时面板只监听本机（要绑所有网卡得先设密码）。' }}</p>
         </div>
       </div>
-      <SectionFoot :saving="pwSaving" :saved="pwSaved" :disabled="!pwDirty" label="保存密码" @save="applyPassword" />
+      <SectionFoot :saving="pwSaving" :saved="pwSaved && !pwDirty" :disabled="!pwDirty" label="保存密码" @save="applyPassword" />
     </section>
 
     <section class="card settings-section" aria-labelledby="access-listen-heading">
@@ -291,12 +292,9 @@ async function applyRestore() {
           <p v-if="!canOpenBind" class="hint">要先在「面板访问」里设一个密码，才允许局域网连进来。</p>
         </div>
       </div>
-      <p class="hint restart-hint"><AppIcon name="CircleAlert" :size="14" />当前监听：{{ webui.host }}:{{ webui.port }}；端口与绑定地址保存后都要重启桥接才换绑。</p>
-      <div v-if="restartFrom === 'listen'" class="restart-row">
-        <span>{{ portSaved ? '监听设置已保存，重启桥接服务后生效。' : '配置已改动，重启桥接服务后生效。' }}</span>
-        <button type="button" class="btn btn-outline btn-sm" :disabled="restarting" @click="restartDialog = true"><AppIcon name="RotateCcw" :size="14" />重启桥接服务</button>
-      </div>
-      <SectionFoot :saving="listenSaving" :saved="listenSaved" label="保存监听" hint="端口与绑定地址重启后生效" @save="saveListen" />
+      <p class="hint restart-hint"><AppIcon name="CircleAlert" :size="14" />当前监听：{{ webui.host && webui.port ? `${webui.host}:${webui.port}` : '待确认' }}。仪表盘的重启不会更改面板监听地址。</p>
+      <p v-if="restartFrom === 'listen'" class="restart-row" role="status">监听设置已保存。{{ restartHint }}</p>
+      <SectionFoot :saving="listenSaving" :saved="listenSaved && !listenDirty" label="保存监听" hint="端口与绑定地址重启后生效" @save="saveListen" />
     </section>
 
     <section class="card settings-section" aria-labelledby="access-tls-heading">
@@ -309,9 +307,9 @@ async function applyRestore() {
       </div>
       <p class="cert-state" :class="installed ? 'ok' : 'missing'">
         <AppIcon :name="installed ? 'CircleCheck' : 'CircleAlert'" :size="15" />
-        {{ installed ? '证书已装好' : '还没有证书' }}<span v-if="webui.tls"> · 当前正以 HTTPS 提供服务</span>
+        {{ installed ? '证书已装好' : webui.tls_cert_set === false || webui.tls_key_set === false ? '还没有证书' : '证书状态待确认' }}<span v-if="webui.tls"> · 当前正以 HTTPS 提供服务</span>
       </p>
-      <label class="check-label"><input type="checkbox" v-model="cfg.webui_tls" :disabled="!canToggleTls" @change="tlsTouched = true" /> 用 HTTPS 提供面板</label>
+      <label class="check-label"><input type="checkbox" v-model="cfg.webui_tls" :disabled="!canToggleTls" /> 用 HTTPS 提供面板</label>
       <div class="grid-2">
         <div class="field">
           <label for="tls-cert">证书 PEM</label>
@@ -322,12 +320,9 @@ async function applyRestore() {
           <textarea id="tls-key" v-model="keyPem" class="input mono" rows="4" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
         </div>
       </div>
-      <p class="hint">两段要一起贴；私钥写进服务器后权限收到 600，不会进 config.json。证书或私钥解析不了会当场拒绝保存。重启桥接后生效。</p>
-      <div v-if="restartFrom === 'tls'" class="restart-row">
-        <span>证书已写入，重启桥接服务后生效。</span>
-        <button type="button" class="btn btn-outline btn-sm" :disabled="restarting" @click="restartDialog = true"><AppIcon name="RotateCcw" :size="14" />重启桥接服务</button>
-      </div>
-      <SectionFoot :saving="tlsSaving" :saved="tlsSaved" :disabled="!certDirty" label="保存证书" hint="替换证书后重启生效" @save="saveTls" />
+      <p class="hint">更换证书时请同时填写证书和私钥。私钥保存在服务器上，不写入 config.json。</p>
+      <p v-if="restartFrom === 'tls'" class="restart-row" role="status">HTTPS 设置已保存。{{ restartHint }}</p>
+      <SectionFoot :saving="tlsSaving" :saved="tlsSaved && !certDirty" :disabled="!certDirty" label="保存证书" hint="替换证书后重启生效" @save="saveTls" />
     </section>
 
     <section class="card settings-section" aria-labelledby="access-backup-heading">
@@ -351,21 +346,9 @@ async function applyRestore() {
         <input ref="filePicker" class="file-input" type="file" accept=".json,application/json" @change="onBackupChosen" />
         <p v-if="restoreMsg" class="backup-msg">{{ restoreMsg }}</p>
       </div>
-      <div v-if="restartFrom === 'restore'" class="restart-row">
-        <span>备份里有需要重启才生效的配置。</span>
-        <button type="button" class="btn btn-outline btn-sm" :disabled="restarting" @click="restartDialog = true"><AppIcon name="RotateCcw" :size="14" />重启桥接服务</button>
-      </div>
+      <p v-if="restartFrom === 'restore'" class="restart-row" role="status">部分配置需要重启。{{ restartHint }}</p>
     </section>
 
-    <ConfirmDialog
-      :open="restartDialog"
-      title="重启桥接服务"
-      message="重启期间消息收发会中断几秒钟，面板会自动恢复连接。确定现在重启吗？"
-      confirm-text="重启"
-      :danger="true"
-      @cancel="restartDialog = false"
-      @confirm="restartBridge"
-    />
     <ConfirmDialog
       :open="clearDialog"
       title="清掉密码并收回监听"
@@ -411,13 +394,9 @@ async function applyRestore() {
 .file-input { display:none; }
 .restart-hint { display:flex; align-items:center; gap:6px; margin-top:16px; color:var(--warning); }
 .restart-row { display:flex; flex-wrap:wrap; align-items:center; gap:10px 14px; margin-top:14px; padding:11px 14px; border:1px solid var(--border); border-radius:10px; background:var(--inset); font-size:12px; color:var(--muted); }
-.restart-row span { display:inline-flex; align-items:center; }
-.restart-row .btn { margin-left:auto; }
 @media(max-width:767px) {
   .settings-section { padding:17px; }
   .radio-label { min-height:44px; }
   .check-label { min-height:44px; }
-  .restart-row { align-items:flex-start; flex-direction:column; }
-  .restart-row .btn { margin-left:0; }
 }
 </style>

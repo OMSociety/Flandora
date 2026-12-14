@@ -125,7 +125,7 @@ export async function mockApi(page, options = {}) {
   const requests = []
   const desktopStatus = {
     ok: true, enabled: true, running: false, logged_in: false,
-    state: 'absent', desktop: 'FlandoraSandbox', exe_found: true, error: '',
+    state: 'absent', desktop: 'FlandoraSandbox', exe_found: true, error: '', window_id: '', privilege: null,
     ...(options.desktopStatus || {}),
   }
   // options.auth = { password } 时模拟「面板设了密码」：登录前所有接口都回 401。

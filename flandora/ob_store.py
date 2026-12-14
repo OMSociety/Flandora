@@ -227,7 +227,7 @@ class MessageStore:
     def counts_since(self, since: float) -> dict:
         """``since`` 之后的条数：``events`` 是全部推送事件，``messages`` 只算消息类。
 
-        面板的「今日消息」用它：消息类对应「接收消息」，全部对应「已推送事件」。
+        面板的「今日消息」用它：消息类对应「接收消息」，全部对应「已存档事件」。
         """
         with self._lock:
             row = self._con.execute(

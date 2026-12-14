@@ -1,7 +1,7 @@
 # AGENTS.md — Flandora Agent 宪法
 
 适用范围：本仓库全部目录；子目录另有 AGENTS.md 时，以更接近改动点的那份为准。
-最后更新：2026-12-09
+最后更新：2026-12-15
 
 ## 项目概览
 
@@ -18,7 +18,7 @@
 - pytest（后端）、Playwright（前端），PyInstaller + Inno Setup（打包）
 - 专有依赖：`uiautomation`（窗口自动化）、`frida`（只打进取钥器）、`zstandard`、`Pillow`
 - 托盘管理器（`manager/`）：`pystray` 托盘图标与菜单 + `Pillow` 画图标；`Flandora.exe` 是用户入口
-- 表情解码：`flandora/wx_emoticon.py` 调用随包的 LGPL 共享构建 `tools/ffmpeg/ffmpeg.exe`；
+- 图片与表情解码：`flandora/wxgf.py` 调用随包的 LGPL 共享构建 `tools/ffmpeg/ffmpeg.exe`；
   下载与 sha256 校验在 `build.py` 的 `FFMPEG_*` 常量，桥接 exe 自身不带 FFmpeg 库
 
 文档索引：
@@ -74,7 +74,7 @@ run_bridge.py -> flandora.main
    收件：wx_source -> wx_store -> wx_crypto/zstandard -> bridge_core -> ob_protocol -> ob_network -> OneBot 客户端
    更新：webui/api/update.py -> updater（下载/暂存/生成替换脚本）+ 退出后执行的 PowerShell 脚本
    发件：面板 /api/send 或 OneBot 调用 -> senders.create_sender() -> uia_sender -> wx_desktop（隔离桌面）
-   面板：flandora/webui/api/*.py 的 12 个路由器（每个模块导出 `ROUTES`，有 defer 档的再导出 `DEFER_REASONS`），webui/app.py 是组合根
+   面板：flandora/webui/api/__init__.py 的 ROUTER_MODULES 汇总各组路由器（每个模块导出 `ROUTES`，有 defer 档的再导出 `DEFER_REASONS`），webui/app.py 是组合根
    管理器：manager/（paths 收路径与端口、bridge 管桥接进程、tray 出托盘图标与菜单、main 取单实例锁；桥接侧由 flandora/stop_request.py 接停止信号）
    进程级状态：flandora/runtime/（LIFECYCLE 管阶段/暂停/桥接线程，RUNTIME 管 sender、bridge、OneBot 入口占用与版本提示）
    身份与名字索引：flandora/ob_ids.py（SELF、remember_name/lookup_name，账号级，换账号一起复位）
@@ -96,7 +96,7 @@ run_bridge.py -> flandora.main
   （`tests/test_runtime_lifecycle.py`、`tests/architecture_allowlist.py`）。
 - **配置只经 `config.store.ConfigStore` 读写**，字段、默认值与校验只在 `config/fields.py`；
   不许 import 期改配置、不许模块级 `config.X = ...`（`config.__init__` 的模块级覆盖表支持 `config.X` 读取与测试打补丁；写配置一律走 `store.update()`）。
-- **出站唯一路径 `domain/send.py::execute`**：面板与 OneBot 两条入口都汇到它，不许新增第四条发送路径
+- **出站唯一路径 `domain/send.py::execute`**：面板与 OneBot 两条入口都汇到它，不许另建发送路径
   （`tests/test_domain_send_entries.py`）。
 - **模块级可变全局**只允许上面第 4 条的三个对象与全大写常量/类型别名，存量登记在
   `tests/architecture_allowlist.py`，新增即红。
@@ -115,7 +115,7 @@ run_bridge.py -> flandora.main
 | 加一个面板页面 | `webui-frontend/src/pages/index.js` 的 `PAGES` 加一项（id/group/label/icon/description/component），侧栏、路由与 Playwright 用例都从这张表派生 |
 | 改收件（读库、字段解析） | `flandora/bridge_core.py`，数据层在 `flandora/wx_store.py` |
 | 改发送（投递、清空输入框） | `flandora/uia_sender.py` |
-| 改表情解码（缓存定位、密钥派生、wxgf 解帧） | `flandora/wx_emoticon.py`；随包 FFmpeg 的版本、地址与 sha256 在 `build.py` 的 `FFMPEG_*` |
+| 改普通图片与表情解码 | `flandora/wx_store.py` 选择图片副本，`flandora/wx_emoticon.py` 处理表情缓存，`flandora/wxgf.py` 解析容器并调用 FFmpeg；随包版本、地址与 sha256 在 `build.py` 的 `FFMPEG_*` |
 | 改桌面隔离与接管 | `flandora/wx_desktop.py` |
 | 改无障碍动态定位、进程核验与写入事务 | `flandora/win32/accessibility.py`；调用与控件复查在 `flandora/uia_sender.py` |
 | 改托盘图标、悬停提示或右键菜单 | `manager/tray.py` |
@@ -125,6 +125,7 @@ run_bridge.py -> flandora.main
 | 加后端测试 | `tests/test_<模块>.py`，Windows 专属用例直接调用桌面 API |
 | 加前端测试 | `webui-frontend/tests/console.spec.js`，夹具在 `tests/fixtures.js` |
 | 改「微信画面」页与隔离桌面控件 | `webui-frontend/src/pages/Desktop.vue`，端点见 `flandora/webui/api/desktop.py` 的 `/api/desktop/*` |
+| 改「接入向导」与接入状态判断 | `webui-frontend/src/pages/Wizard.vue`、`webui-frontend/src/pages/accessStatus.js`；授权、账号匹配、本地收件源与 OneBot 连接分别判断，不能用最近一次任务结果代替当前状态 |
 | 改打包或安装器 | `build.py`、`installer/Flandora.iss`（版本与载荷目录在 `installer/version.iss`，由同步脚本生成） |
 | 改更新与替换 | `flandora/updater.py`、`flandora/webui/api/update.py` 的 `/api/update/*` |
 | 改事件总线或窗口能力 | `flandora/runtime/events.py`、`flandora/win32/windows.py`（两者都是被依赖方，不许反向 import 上层） |
@@ -133,7 +134,7 @@ run_bridge.py -> flandora.main
 
 `wx_source` 轮询微信本地库（`wlog` 增量）→ `wx_store` 只读查询配合 `wx_crypto` 解密 → `bridge_core`
 组装 OneBot 事件（群消息带 `is_mentioned`；撤回与拍一拍先摘成 `notice`，不进消息流）→ `ob_protocol` 整形 → `ob_network` 按入口推给已连接的客户端，其中每条连接建立时推 `lifecycle(connect)`、停止时推 `disable`，心跳按 `ob_heartbeat_seconds` 定时推；
-发送方向由 `senders` 选出的 `uia_sender` 在隔离桌面上把文本投递进微信输入框并回车。
+发送方向由 `senders` 选出的 `uia_sender` 准备文字、群提及、图片或文件，复核目标会话和草稿后，向微信窗口中的唯一「发送」按钮投递一次点击。只有目标输入框已空且有本次发送的证据时才判为成功；结果不明不重发。见[发送控件与隔离桌面](docs/known-limits-desktop.md#正文输入与发送确认)。
 
 启停方向：`main.start_bridge()` 先 `OneBotServer.start()` 再起桥接线程，`stop_bridge()` 先
 `LIFECYCLE.begin_stop()` 让收件循环退出（最多等 5 秒）再 `OneBotServer.stop()` 释放端口，最后
@@ -228,20 +229,13 @@ run_bridge.py -> flandora.main
   1.0.1 起才写版本条目。日常细节仍写在 commit body。
 - 直接提交到 `main`。
 
-## 待办与未实现
+## 能力边界与未实现动作
 
-- 语音、视频、文件本体：语音取 `media_0.db` 的 SILK 转 WAV，文件与视频取微信已落盘的明文（`msg/file`、`msg/video`）。
-  视频只有缩略图落盘、mp4 还没下载时（对方未点开）等 30 秒后按文字推送；不做微信 CDN 下载协议。细节见 `docs/wip.md` 第二节。
-- 撤回（`delete_msg`）：气泡能定位（聊天区里是 `ListItemControl`，Name 就是正文；会话列表里也有同名条目，靠 x 坐标区分），
-  但聊天区是自绘渲染子窗 `MMUIRenderSubWindowHW`，向主窗与它分别投 `WM_RBUTTONDOWN/UP`、`WM_CONTEXTMENU` 都不出菜单。
-  对照：同样往主窗投右键点会话列表能弹出会话菜单，说明投递本身有效，是这块子窗不认合成消息；非活动桌面上
-  `SetCursorPos` 直接失败，真实鼠标也没有落点。要么把隔离桌面切到前台（会占用户屏幕），要么由人在客户端里点。
-  实测记录见 `docs/needs-user.md` 第 2 节。
-- 拍一拍（`send_poke` / `friend_poke`）：头像与消息气泡在同一块自绘区域，和撤回撞同一堵墙。收件侧不受影响，
-  别人拍一拍会以 `notice/notify + sub_type=poke` 推出去（`tests/test_ob_notice.py` 覆盖）。
-- 引用回复（发送方向的 `reply` 段）：微信 PC 引用的入口同样是右键消息菜单，因此与撤回同一限制。收件方向已通
-  （`refermsg` 的 `svrid` 回查 `msg_ids` 得到被引 `message_id`），只有「主动引用某条历史消息」这一半挂着。
-- 语音转文字（ASR）不做：转写与回复策略归 OneBot v11 客户端。
+动作是否可用以[动作目录](flandora/action_catalog.py)的 `implemented` 和 `wip` 为准。详见[能力边界](docs/wip.md)与[协议说明](docs/protocol.md)。
+
+- 收件支持语音、视频和文件。桥接最多等 30 秒读取本机已有的媒体，超时只推文字，不主动从微信 CDN 下载。语音转文字与回复策略由 OneBot 客户端负责。
+- 撤回与拍一拍可接收 `notice`，不能主动调用 `delete_msg`、`send_poke` 或 `friend_poke`。
+- 收到引用时可还原 `reply` 段；发送时跳过该段，其他可发送的段照常处理。只发引用段会失败。
 
 ## 已知风险区
 
@@ -252,7 +246,7 @@ run_bridge.py -> flandora.main
 | `flandora/uia_sender.py` | 输入框有清不掉的残留时会取消发送，避免把旧草稿当新消息发出去 | 跑 `tests/test_clear_input.py`；失败原因在 `sender._last_error` |
 | `flandora/bridge_core.py` | 群消息语义（全量上报、`is_mentioned`、群内按发言人分 user_id）是设计约定 | 跑 `tests/test_group_passthrough.py` |
 | `flandora/wxkey/store.py` | DPAPI 额外熵参与派生，改动即作废已存口令 | 改熵值或字段布局须同时抬 `FORMAT_VERSION`；见「禁止操作」 |
-| `webui-frontend/src/pages/Wizard.vue` | 2 秒轮询曾把免责声明勾选冲回 false，第一步永远无法完成 | 跑 Playwright 用例 `wizard keeps the disclaimer tick across status polling` |
+| `webui-frontend/src/pages/Wizard.vue` | 状态轮询不能清除用户在「使用须知与授权」中尚未提交的勾选 | 跑 Playwright 用例 `wizard keeps the disclaimer tick across status polling` |
 | `flandora/webui/dist` 与 `build.py` | 前端产物比源码旧时会把旧界面打进安装包 | 打包前跑 `python build.py --check`；确认它打印的产物时间不早于源码 |
 | `flandora/updater.py` | 替换脚本在程序退出后才动手，写错路径或新版本起不来会让程序目录处于半更新状态 | 改完跑 `tests/test_updater.py`；发版前按 `docs/smoke-test.md` 第 10 节走一遍回滚路径 |
 
@@ -264,7 +258,7 @@ run_bridge.py -> flandora.main
 | `隔离桌面启动失败：默认桌面上已有微信在运行` | 退出自己桌面的微信，或在面板点「结束桌面上的微信」 |
 | `找不到微信可执行文件` | 在 `data/config.json` 把 `wechat_exe` 填成 `Weixin.exe` 完整路径；`/api/desktop/status` 的 `exe_found` 应为 `true` |
 | `前端尚未构建` / 面板 503 | `cd webui-frontend; npm install; npm run build` |
-| `输入框有清不掉的残留` | 在「微信画面」里手动清空输入框再重试；根因看日志里的残留文本 |
+| `输入框有清不掉的残留` | 在「微信画面」里核对目标会话和发送结果，确认草稿归属后再处理 |
 | `事件无法调用任何订阅者` | 窗口绑定只能由桥接进程做，别用独立脚本试绑沙箱窗口，改为重启桥接后验证 |
 | `版本号漂移` / `PayloadDir 指向` | 先改 `flandora/__init__.py` 的 `__version__`，再跑 `python tools/sync_version.py` |
 

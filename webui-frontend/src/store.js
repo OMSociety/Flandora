@@ -1,5 +1,5 @@
-import { reactive } from 'vue'
-import { get } from './api'
+import { computed, reactive } from 'vue'
+import { get, request } from './api'
 
 // ============ toasts ============
 export const toasts = reactive([])
@@ -22,10 +22,10 @@ export const status = reactive({
   version: '',
   web_port: null,
   send_method: 'uia',
-  ob: { host: '', port: 0, connected: false, clients: 0 },
-  inbound: { source: 'local', ready: false },
+  ob: { connected: null, clients: null },
+  inbound: { ready: null },
   counters: { recv: 0, pushed: 0, sent: 0, dropped: 0 },
-  window: null,
+  window: undefined,
   window_locked: false,
 })
 
@@ -33,22 +33,37 @@ let statusTimer = null
 
 // 面板进程停了以后 /api/status 会一直失败，界面上的 PID、端口都是最后一帧；
 // 记下最后一次成功读数的时间；失败时页面标出「数据截至」，别把上一次的数值当现状。
-export const statusMeta = reactive({ stale: false, updatedAt: '' })
+export const statusMeta = reactive({ stale: false, updatedAt: '', receivedAt: 0 })
+export const currentStatus = computed(() => statusMeta.receivedAt && !statusMeta.stale ? status : null)
+let expiryTimer = null
+let pendingStatus = null
 
-export async function refreshStatus(silent = false) {
-  const res = await get('/api/status', silent)
-  if (res.ok && res.data) {
-    Object.assign(status, res.data)
-    status.ob = Object.assign({ host: '', port: 0, connected: false, clients: 0 }, res.data.ob)
-    status.inbound = Object.assign({ source: 'local', ready: false }, res.data.inbound)
-    status.counters = Object.assign(
-      { recv: 0, pushed: 0, sent: 0, dropped: 0 },
-      res.data.counters
-    )
-    status.window = res.data.window && typeof res.data.window === 'object' ? res.data.window : null
-    status.window_locked = !!res.data.window_locked
+export function refreshStatus(silent = false) {
+  if (!pendingStatus) {
+    pendingStatus = readStatus(silent).finally(() => { pendingStatus = null })
+  }
+  return pendingStatus
+}
+
+async function readStatus(silent) {
+  const res = await request('/api/status', { silent, signal: AbortSignal.timeout(8000) })
+  const data = res.data
+  if (res.ok && data?.ok !== false && typeof data?.running === 'boolean') {
+    // 每次按完整快照替换。缺字段表示待确认，不能沿用上次结果或当作明确的否定。
+    for (const key of Object.keys(status)) if (!Object.hasOwn(data, key)) delete status[key]
+    const boolean = value => typeof value === 'boolean' ? value : null
+    Object.assign(status, data, {
+      paused: boolean(data.paused),
+      ob: { ...data.ob, connected: boolean(data.ob?.connected), clients: Number.isSafeInteger(data.ob?.clients) && data.ob.clients >= 0 ? data.ob.clients : null },
+      inbound: { ...data.inbound, ready: boolean(data.inbound?.ready) },
+      counters: data.counters || {},
+      window: data.window === null || (Number.isSafeInteger(data.window?.hwnd) && data.window.hwnd > 0) ? data.window : undefined,
+    })
     statusMeta.stale = false
+    statusMeta.receivedAt = Date.now()
     statusMeta.updatedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    clearTimeout(expiryTimer)
+    expiryTimer = setTimeout(() => { statusMeta.stale = true }, 12000)
   } else {
     statusMeta.stale = true
   }
@@ -66,6 +81,8 @@ export function startStatusPolling(interval = 5000) {
 }
 
 export function stopStatusPolling() {
+  clearTimeout(expiryTimer)
+  statusMeta.stale = true
   if (statusTimer) clearInterval(statusTimer)
   statusTimer = null
 }
@@ -100,11 +117,12 @@ export function clearMessages() {
 }
 
 export async function loadInitialMessages(limit = 200) {
-  const res = await get(`/api/messages?limit=${limit}`)
-  if (res.ok && res.data && Array.isArray(res.data.messages) && res.data.messages.length) {
+  const res = await get(`/api/messages?limit=${limit}`, true)
+  if (res.ok && res.data?.ok !== false && Array.isArray(res.data?.messages) && res.data.messages.length) {
     // 仅在未被 WS 快照填充时使用 REST 作为初始种子
     if (messages.length === 0) setMessages(res.data.messages)
   }
+  return res
 }
 
 // ============ logs (oldest first) ============

@@ -181,7 +181,7 @@ input[type='checkbox'] { accent-color:var(--primary-strong); width:15px; height:
 code { background:var(--inset); padding:1px 5px; border-radius:4px; font-family:var(--mono); font-size:11px; }
 .progress-track { height:6px; border-radius:8px; background:var(--inset); overflow:hidden; }
 .progress-fill { height:100%; background:var(--primary-strong); border-radius:inherit; }
-.confirm-message { font-size:12px; line-height:1.8; color:var(--text); }
+.confirm-message { font-size:12px; line-height:1.8; color:var(--text); white-space:pre-wrap; overflow-wrap:anywhere; }
 .confirm-actions { display:flex; justify-content:flex-end; gap:9px; margin-top:20px; }
 .toast-wrap { position:fixed; right:22px; bottom:22px; z-index:1400; display:flex; flex-direction:column; gap:8px; width:min(380px,calc(100vw - 32px)); }
 .toast-item { display:flex; align-items:flex-start; gap:9px; padding:12px 14px; border:1px solid var(--border); border-radius:10px; background:var(--card); color:var(--text-strong); box-shadow:0 10px 30px rgb(0 0 0 / .1); font-size:12px; line-height:1.6; animation:toast-in .2s ease-out; }

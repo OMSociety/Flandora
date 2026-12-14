@@ -1,7 +1,9 @@
 <script setup>
-import { ref, reactive, onMounted, onBeforeUnmount } from 'vue'
+import { computed, ref, reactive, watch, onMounted, onBeforeUnmount } from 'vue'
 import { get } from '../api'
 import { toast } from '../store'
+import { useDirtyGuard } from '../composables/useDirtyGuard'
+import { provideSettingsLock } from '../composables/useSettingsSave'
 import AppIcon from '../components/AppIcon.vue'
 import SettingsNav from '../components/settings/SettingsNav.vue'
 import AccessSection from '../components/settings/AccessSection.vue'
@@ -23,29 +25,50 @@ const DEFAULTS = {
   webui_password_set: false,
 }
 const cfg = reactive({})
+const baseline = ref({})
 const loaded = ref(false)
+const loading = ref(false)
+const writing = provideSettingsLock()
 const loadError = ref('')
-const configEpoch = ref(0)
+const advancedDirty = ref(false)
+const accessDirty = ref([])
+const { markDirty, clearDirty } = useDirtyGuard()
+const changed = (key) => cfg[key] !== baseline.value[key]
+const listenDirty = computed(() => changed('web_port') || changed('web_bind_host'))
+const logDirty = computed(() => changed('log_max_mb') || changed('log_backup_count'))
+const pending = computed(() => [
+  ...accessDirty.value,
+  ...(listenDirty.value ? ['服务监听'] : []),
+  ...(logDirty.value ? ['日志策略'] : []),
+  ...(advancedDirty.value ? ['高级 JSON'] : []),
+])
+watch(() => pending.value.length > 0, (dirty) => (dirty ? markDirty() : clearDirty()))
+
+function commit(fields) {
+  baseline.value = { ...baseline.value, ...fields }
+}
 
 function applyConfig(obj) {
-  Object.keys(cfg).forEach((k) => delete cfg[k])
-  Object.assign(cfg, JSON.parse(JSON.stringify(obj || {})))
-  Object.keys(DEFAULTS).forEach((key) => { if (!(key in cfg)) cfg[key] = DEFAULTS[key] })
-  if (!cfg.group_name_map || typeof cfg.group_name_map !== 'object' || Array.isArray(cfg.group_name_map)) cfg.group_name_map = {}
+  // 独立保存的表单只编辑自己的字段；高级 JSON 始终以已保存的快照为底稿。
+  const next = { ...DEFAULTS, ...obj }
+  for (const key of Object.keys(DEFAULTS)) {
+    if (!loaded.value || !changed(key)) cfg[key] = next[key]
+  }
+  baseline.value = next
 }
 
 async function load() {
-  // 首次读取才进骨架态：分区保存后的重读不该把页面（连同它刚显示的结果）整块拆掉重来。
-  if (!loaded.value) loaded.value = false
+  if (loading.value) return
+  loading.value = true
   loadError.value = ''
-  const res = await get('/api/config')
-  if (res.ok && res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+  const res = await get('/api/config', true)
+  loading.value = false
+  if (res.ok && res.data?.ok !== false && typeof res.data?.webui_password_set === 'boolean') {
     applyConfig(res.data)
     loaded.value = true
-    configEpoch.value++
   } else {
     // 读不到就停在错误态：若渲染出只含 DEFAULTS 的空表单，一次保存就会覆盖真实配置。
-    loadError.value = res.data?.error || (res.status ? `HTTP ${res.status}` : '无法连接桥接服务')
+    loadError.value = res.data?.error || (res.ok ? '返回的配置格式不正确' : res.status ? `HTTP ${res.status}` : '无法连接桥接服务')
     toast('加载配置失败：' + loadError.value, 'error')
   }
 }
@@ -74,13 +97,20 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', syncSectionFromHa
 <template>
   <div class="settings-page">
     <div v-if="!loaded && !loadError" class="card empty"><AppIcon name="LoaderCircle" :size="25" />正在读取配置…</div>
-    <div v-else-if="loadError" class="card load-error"><AppIcon name="CircleAlert" :size="26" /><h3>无法读取配置</h3><p>{{ loadError }}</p><p class="hint">为避免用空值覆盖 config.json，配置编辑已停用。请确认桥接服务正在运行后重试。</p><button class="btn btn-outline" @click="load"><AppIcon name="RefreshCw" :size="15" />重新读取</button></div>
-    <div v-else class="settings-layout">
+    <div v-if="loadError" class="card load-error" role="alert">
+      <AppIcon name="CircleAlert" :size="26" /><h3>无法读取配置</h3><p>{{ loadError }}</p>
+      <p class="hint">{{ loaded ? '下方保留了之前的内容，暂时不能编辑。请重新读取最新配置。' : '为避免用空值覆盖 config.json，配置编辑已停用。请确认桥接服务正在运行后重试。' }}</p>
+      <button class="btn btn-outline" @click="load"><AppIcon name="RefreshCw" :size="15" />重新读取</button>
+    </div>
+    <p v-if="loaded && loading" role="status" class="hint">正在核对已保存的配置…</p>
+    <p v-if="pending.length" role="status" class="banner">未保存：{{ pending.join('、') }}。请在对应区域分别保存。</p>
+    <p v-if="writing" role="status" class="hint">正在保存，请稍候…</p>
+    <div v-if="loaded" class="settings-layout" :inert="writing || loading || !!loadError" :aria-busy="writing || loading">
       <SettingsNav :items="SECTIONS" :active="activeSection" @select="selectSection" />
       <div class="settings-content">
-        <AccessSection v-show="activeSection === 'access'" :cfg="cfg" :active="activeSection === 'access'" @reload="load" />
-        <StorageSection v-show="activeSection === 'storage'" :cfg="cfg" :active="activeSection === 'storage'" />
-        <AdvancedSection v-show="activeSection === 'advanced'" :cfg="cfg" :active="activeSection === 'advanced'" :epoch="configEpoch" @reload="load" />
+        <AccessSection v-show="activeSection === 'access'" :cfg="cfg" :baseline="baseline" :listen-dirty="listenDirty" :active="activeSection === 'access'" @dirty="accessDirty = $event" @commit="commit" @reload="load" />
+        <StorageSection v-show="activeSection === 'storage'" :cfg="cfg" :log-dirty="logDirty" :active="activeSection === 'storage'" @commit="commit" />
+        <AdvancedSection v-show="activeSection === 'advanced'" :cfg="baseline" :active="activeSection === 'advanced'" @dirty="advancedDirty = $event" @reload="load" />
         <AboutSection v-show="activeSection === 'about'" />
       </div>
     </div>

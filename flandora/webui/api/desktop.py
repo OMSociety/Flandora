@@ -118,10 +118,14 @@ def api_desktop_screenshot():
     mgr = wx_desktop.manager()
     if not mgr.enabled():
         return JSONResponse({"ok": False, "error": "隔离桌面模式未开启"}, 400)
-    png = mgr.screenshot_png()
+    png, window_id = mgr.preview()
     if png is None:
         return JSONResponse({"ok": False, "error": "没取到画面：微信窗口不在或尚未出现"}, 404)
-    return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
+    return Response(
+        content=png,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store", "X-Window-Id": window_id},
+    )
 
 
 @router.post("/api/desktop/click")
@@ -140,11 +144,14 @@ def api_desktop_click(payload: dict):
         y = int((payload or {}).get("y", -1))
     except (TypeError, ValueError):
         return JSONResponse({"ok": False, "error": "x/y 必须是整数"}, 400)
-    if not wx_desktop.manager().click(x, y):
+    window_id = payload.get("window_id")
+    if "window_id" in payload and (not isinstance(window_id, str) or not window_id):
+        return JSONResponse({"ok": False, "error": "无法核对窗口，请刷新画面。"}, 400)
+    if not wx_desktop.manager().click(x, y, window_id=window_id):
         return JSONResponse(
             {
                 "ok": False,
-                "error": f"点击未送达（窗口不在、坐标越界，或微信的权限级别高于 Flandora）: {x},{y}",
+                "error": "点击未送达，请刷新画面并核对窗口和权限。",
             },
             400,
         )

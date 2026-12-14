@@ -34,6 +34,7 @@ Desktop 上，它升到前台只影响那个桌面，用户所在的 Default 桌
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import logging
 import os
 import subprocess
@@ -196,6 +197,7 @@ class IsolatedDesktop:
 
     def __init__(self, name: str = "FlandoraSandbox") -> None:
         self.name = name
+        self.preview_id = os.urandom(16)
         self.handle = None
         self.pid = 0
         self._proc = _PROCESS_INFORMATION()
@@ -336,6 +338,7 @@ class IsolatedDesktop:
                 found.append(
                     {
                         "hwnd": hwnd,
+                        "pid": pid.value,
                         "class": cls.value,
                         "title": txt.value,
                         "width": r.right - r.left,
@@ -789,12 +792,28 @@ class DesktopManager:
             "height": best["rect"][3] - best["rect"][1],
         }
 
+    @staticmethod
+    def _window_id(desk: IsolatedDesktop, win: dict) -> str:
+        # 同进程的图片查看器也用主窗类名。无法确认标题时只展示，不为其签发操作标识。
+        title = win.get("title", "").strip()
+        if (
+            win.get("class") != MAIN_WINDOW_CLASS
+            or title not in MAIN_WINDOW_TITLES
+            or not win.get("pid")
+        ):
+            return ""
+        identity = (win["pid"], win["hwnd"], title, win["width"], win["height"])
+        return hashlib.blake2s(
+            repr(identity).encode(), key=desk.preview_id, digest_size=16
+        ).hexdigest()
+
     def status(self) -> dict:
         desk = self._desk
         info: dict = {
             "enabled": self.enabled(),
             "running": False,
             "logged_in": False,
+            "window_id": "",
             "wxid": "",
             "width": 0,
             "height": 0,
@@ -823,6 +842,7 @@ class DesktopManager:
             info["running"] = bool(weixin_pids())
         win = self.window() if (desk and desk.is_open) else None
         if win:
+            info["window_id"] = self._window_id(desk, win)
             info["width"] = win["width"]
             info["height"] = win["height"]
             try:
@@ -883,39 +903,45 @@ class DesktopManager:
     # ---- 截图与点击 ----
 
     def screenshot_png(self) -> bytes | None:
+        return self.preview()[0]
+
+    def preview(self) -> tuple[bytes | None, str]:
         """取一帧微信画面：先试 PrintWindow，失败再切桌面抓屏。
 
         优先使用 PrintWindow；窗口未响应时切桌面抓一帧再切回，
         面板在进入页面、用户操作或窗口状态变化时触发。
         """
-        win = self.window()
-        if not win:
-            return None
         with self._lock:
             desk = self._desk
-        if not desk:
-            return None
+        win = desk.main_window(timeout=0.1) if desk and desk.is_open else None
+        if not win:
+            return None, ""
+        window_id = self._window_id(desk, win)
         if self._printwindow_ok is not False:
             png = desk.capture_png(win["hwnd"], win["width"], win["height"])
             if png is not None:
                 self._printwindow_ok = True
-                return png
+                return png, window_id
             self._printwindow_ok = False
         raw = desk.capture_screen(win["hwnd"], win["left"], win["top"], win["width"], win["height"])
-        return _png_bytes(raw, win["width"], win["height"])
+        return _png_bytes(raw, win["width"], win["height"]), window_id
 
-    def click(self, client_x: int, client_y: int) -> bool:
+    def click(self, client_x: int, client_y: int, *, window_id: str | None = None) -> bool:
         """把面板上的点击转发到隔离桌面上的微信窗口。"""
-        win = self.window()
-        if not win:
-            return False
-        if not (0 <= client_x < win["width"] and 0 <= client_y < win["height"]):
-            return False
         with self._lock:
             desk = self._desk
-        if not desk:
-            return False
-        return desk.click(win["hwnd"], client_x, client_y)
+            win = desk.main_window(timeout=0.1) if desk and desk.is_open else None
+            if not win or not (0 <= client_x < win["width"] and 0 <= client_y < win["height"]):
+                return False
+            if window_id is not None:
+                if not window_id or window_id != self._window_id(desk, win):
+                    return False
+                try:
+                    if self.privilege_status(win["hwnd"]).get("blocked") is not False:
+                        return False
+                except OSError:
+                    return False
+            return desk.click(win["hwnd"], client_x, client_y)
 
 
 def _current_wxid() -> str:

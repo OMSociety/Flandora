@@ -13,13 +13,14 @@ const props = defineProps({
   open: { type: Boolean, default: false },
   node: { type: Object, default: null },
 })
-const emit = defineEmits(['close', 'save'])
+const emit = defineEmits(['close', 'save', 'dirty'])
 
 const form = ref(null)
 const discardDialog = ref(false)
 const dirty = computed(
   () => !!form.value && !!props.node && JSON.stringify(form.value) !== JSON.stringify(props.node),
 )
+watch(dirty, (value) => emit('dirty', value))
 function requestClose() {
   if (dirty.value) discardDialog.value = true
   else emit('close')
@@ -131,12 +132,12 @@ function submit() {
             <input id="node-timeout" v-model.number="form.timeout_ms" class="input" type="number" min="100" max="120000" />
           </div>
         </div>
-        <p class="hint">同一个入口可同时挂多个，保存后立刻生效：新增的起、删掉的断开、改过的重建。</p>
+        <p class="hint">「保存修改」只更新草稿。回到节点配置页再点「保存」，桥接才会应用改动。</p>
       </div>
 
       <div class="dialog-foot">
         <span v-if="problem" class="dialog-problem">{{ problem }}</span>
-        <button class="btn btn-outline" @click="emit('close')">取消</button>
+        <button class="btn btn-outline" @click="requestClose">取消</button>
         <button class="btn" :disabled="!!problem" @click="submit">保存修改</button>
       </div>
     </div>

@@ -209,6 +209,9 @@ class _FakeDesktop:
 
     def __init__(self, width=1276, height=669, printwindow_png=None, screen_raw=b"raw"):
         self.is_open = True
+        self.preview_id = os.urandom(16)
+        self.hwnd = 7
+        self.title = "微信"
         self.width = width
         self.height = height
         self.printwindow_png = printwindow_png
@@ -218,9 +221,10 @@ class _FakeDesktop:
 
     def main_window(self, timeout=0.1):
         return {
-            "hwnd": 7,
+            "hwnd": self.hwnd,
+            "pid": 123,
             "class": "Qt51514QWindowIcon",
-            "title": "微信",
+            "title": self.title,
             "left": 100,
             "top": 50,
             "width": self.width,
@@ -281,6 +285,42 @@ def test_status_treats_large_qt_window_as_logged_in(monkeypatch, desktop_cfg):
 
 
 # ===== 7. 点击投递与权限级别 =====
+
+
+def test_preview_click_checks_the_window_not_login_state(monkeypatch, desktop_cfg):
+    from flandora.webui.api import desktop
+
+    desktop_cfg(ISOLATED_DESKTOP=True, ISOLATED_DESKTOP_NAME="FlandoraTestDesk")
+    mgr = wx_desktop.DesktopManager()
+    desk = mgr._desk = _FakeDesktop(width=296, height=388, printwindow_png=b"PNG")
+    clicks = []
+    desk.click = lambda *args: clicks.append(args) is None
+    monkeypatch.setattr(wx_desktop, "manager", lambda: mgr)
+    monkeypatch.setattr(wx_desktop, "_current_wxid", lambda: "")
+    monkeypatch.setattr(wx_desktop.win32_windows, "state_from_handle", lambda hwnd: "unknown")
+    monkeypatch.setattr(mgr, "privilege_status", lambda hwnd: {"blocked": False})
+    status = desktop.api_desktop_status()
+    assert status["state"] == "unknown" and not status["logged_in"]
+    preview = desktop.api_desktop_screenshot()
+    assert preview.body == b"PNG" and status["window_id"]
+    assert preview.headers["X-Window-Id"] == status["window_id"]
+    payload = {"x": 148, "y": 294, "window_id": status["window_id"]}
+    assert desktop.api_desktop_click(payload) == {"ok": True}
+    for bad in (None, "", 123, "different"):
+        assert desktop.api_desktop_click({**payload, "window_id": bad}).status_code == 400
+    desk.hwnd += 1
+    assert desktop.api_desktop_click(payload).status_code == 400
+    desk.hwnd -= 1
+    desk.width += 1
+    assert desktop.api_desktop_click(payload).status_code == 400
+    desk.width -= 1
+    desk.title = "图片和视频"
+    assert not mgr.status()["window_id"]
+    assert desktop.api_desktop_click(payload).status_code == 400
+    desk.title = "微信"
+    monkeypatch.setattr(mgr, "privilege_status", lambda hwnd: {"blocked": True})
+    assert desktop.api_desktop_click(payload).status_code == 400
+    assert clicks == [(7, 148, 294)]
 
 
 class _PostMessageStub:

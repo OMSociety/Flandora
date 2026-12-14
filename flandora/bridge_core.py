@@ -630,12 +630,12 @@ class Flandora:
                     wrong_key_rounds = 0
                 except wx_crypto.WrongKey:
                     # 微信正在写库时偶尔会这样。收件不该因此停摆：记一次、歇一拍接着轮询，
-                    # 连续失败到一定次数才说明口令真的不对（换过账号，要去取钥向导重取）。
+                    # 持续失败也可能是账号变更，不能仅凭单次失败断定配置失效。
                     wrong_key_rounds += 1
                     if wrong_key_rounds == 1 or wrong_key_rounds % 20 == 0:
                         log.warning(
                             "这一轮读库时口令校验不过（第 %d 次）；微信正在写库时常有，"
-                            "若一直这样，请在面板的取钥向导里重新取一次口令",
+                            "若持续失败，请在面板的「接入向导」中核对账号与校验结果",
                             wrong_key_rounds,
                         )
                     time.sleep(max(1.0, source.poll_seconds))

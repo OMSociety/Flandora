@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test'
 import { mockApi } from './fixtures'
 
-test('debug page invokes an action and shows the response', async ({ page }) => {
+test('debug writes require one confirmation and double clicks submit once', async ({ page }) => {
   const requests = await mockApi(page)
   await page.goto('/#/dev')
 
@@ -9,13 +9,86 @@ test('debug page invokes an action and shows the response', async ({ page }) => 
   await page.getByLabel('动作', { exact: true }).selectOption('send_msg')
   await expect(page.getByText('发送一条消息')).toBeVisible()
 
-  await page.getByRole('button', { name: '执行' }).click()
+  const execute = page.getByRole('button', { name: '执行', exact: true })
+  await execute.click()
+  await expect(page.getByText('请填写必填参数 message_type')).toBeVisible()
+  await page.locator('#param-message_type').fill('group')
+  await execute.click()
+  const dialog = page.getByRole('dialog', { name: '确认执行动作' })
+  await expect(dialog).toContainText('send_msg')
+  await expect(dialog).toContainText('group')
+  await dialog.getByRole('button', { name: '取消' }).click()
+  expect(requests.filter((r) => r.path === '/api/debug/invoke')).toHaveLength(0)
+  await execute.click()
+  await dialog.getByRole('button', { name: '确认执行' }).evaluate((button) => { button.click(); button.click() })
   await expect(page.getByText('成功 · 12 ms')).toBeVisible()
   await expect(page.locator('pre.code-block').first()).toContainText('"message_id": 41')
 
-  const invoke = requests.find((r) => r.path === '/api/debug/invoke')
-  expect(invoke.method).toBe('POST')
-  expect(invoke.body.action).toBe('send_msg')
+  expect(requests.filter((r) => r.path === '/api/debug/invoke')).toEqual([
+    { method: 'POST', path: '/api/debug/invoke', body: { action: 'send_msg', params: { message_type: 'group' } } },
+  ])
+})
+
+test('only explicitly read-only actions bypass confirmation, and a category change clears the previous target', async ({ page }) => {
+  const requests = await mockApi(page)
+  await page.route('**/api/debug/actions', (route) => route.fulfill({ json: {
+    categories: ['信息', '消息'],
+    actions: [
+      { name: 'get_status', summary: '查询状态', category: '信息', readOnly: true, implemented: true, params: [] },
+      { name: 'get_contact_id', summary: '分配并记录 ID', category: '信息', implemented: true, params: [] },
+    ],
+  } }))
+  await page.goto('/#/dev')
+  const action = page.getByLabel('动作', { exact: true })
+  await action.selectOption('get_status')
+  await page.getByRole('button', { name: '只读查询' }).click()
+  await expect(page.getByText('成功 · 12 ms')).toBeVisible()
+  await action.selectOption('get_contact_id')
+  await page.getByRole('button', { name: '执行', exact: true }).click()
+  await expect(page.getByRole('dialog')).toContainText('get_contact_id')
+  await page.getByRole('button', { name: '取消' }).click()
+  await page.locator('#debug-category').selectOption('消息')
+  await expect(action).toHaveValue('')
+  await expect(page.getByRole('button', { name: '执行', exact: true })).toBeDisabled()
+  expect(requests.filter((r) => r.path === '/api/debug/invoke').map((r) => r.body.action)).toEqual(['get_status'])
+})
+
+test('send shortcut previews the recipient and text, and an unknown result preserves the draft', async ({ page }) => {
+  await mockApi(page)
+  const sends = []
+  await page.route('**/api/send', (route) => {
+    sends.push(route.request().postDataJSON())
+    return route.abort()
+  })
+  await page.goto('/#/dev?tab=send')
+  await expect(page.locator('.compose-card')).toContainText('桥接运行中 · 微信窗口已检测到')
+  await expect(page.getByText('发送通道已就绪')).toHaveCount(0)
+  await page.locator('#test-contact').fill(' 文件传输助手 ')
+  const draft = page.locator('#test-message')
+  await draft.fill('核对文本')
+  await draft.press('Control+Enter')
+  const dialog = page.getByRole('dialog', { name: '发送到微信？' })
+  await expect(dialog).toContainText('文件传输助手')
+  await expect(dialog).toContainText('核对文本')
+  await dialog.getByRole('button', { name: '取消' }).click()
+  expect(sends).toHaveLength(0)
+  await page.getByRole('button', { name: '发送测试消息' }).click()
+  await dialog.getByRole('button', { name: '确认发送' }).evaluate((button) => { button.click(); button.click() })
+  await expect(page.locator('.compose-card [role=alert]')).toContainText('避免重复发送')
+  await expect(draft).toHaveValue('核对文本')
+  expect(sends).toEqual([{ contact: '文件传输助手', text: '核对文本' }])
+})
+
+test('unknown bridge status prevents a send from either the button or shortcut', async ({ page }) => {
+  const requests = await mockApi(page)
+  await page.route('**/api/status', (route) => route.fulfill({ status: 503, json: { ok: false } }))
+  await page.goto('/#/dev?tab=send')
+  await page.locator('#test-contact').fill('文件传输助手')
+  await expect(page.locator('.compose-card')).toContainText('暂时无法确认桥接状态')
+  await expect(page.getByRole('button', { name: '发送测试消息' })).toBeDisabled()
+  await page.locator('#test-message').press('Control+Enter')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  expect(requests.filter((r) => r.path === '/api/send')).toHaveLength(0)
 })
 
 test('debug page shows unimplemented actions with their reason', async ({ page }) => {
@@ -24,6 +97,7 @@ test('debug page shows unimplemented actions with their reason', async ({ page }
 
   await page.getByLabel('动作', { exact: true }).selectOption('set_group_kick')
   await expect(page.getByText('微信 PC 客户端不提供对应接口')).toBeVisible()
+  await expect(page.getByRole('button', { name: '执行', exact: true })).toBeDisabled()
 })
 
 test('message builder renders CQ preview', async ({ page }) => {

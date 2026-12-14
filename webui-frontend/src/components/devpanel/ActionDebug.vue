@@ -3,14 +3,18 @@ import { ref, computed, onMounted } from 'vue'
 import { get, post } from '../../api'
 import { toast } from '../../store'
 import AppIcon from '../AppIcon.vue'
+import ConfirmDialog from '../ConfirmDialog.vue'
 import { segmentsToCq } from '../../utils/cq'
 import { copyText } from '../../utils/clipboard'
 
 const catalog = ref({ categories: [], actions: [] })
+const catalogError = ref('')
 const category = ref('')
 const actionName = ref('')
 const values = ref({})
 const running = ref(false)
+const pending = ref(null)
+const invokeError = ref('')
 const result = ref(null)
 
 const events = ref([])
@@ -23,7 +27,14 @@ const builder = ref([{ type: 'text', value: '你好' }])
 const actions = computed(() =>
   catalog.value.actions.filter((a) => !category.value || a.category === category.value),
 )
-const action = computed(() => catalog.value.actions.find((a) => a.name === actionName.value) || null)
+const action = computed(() => actions.value.find((a) => a.name === actionName.value) || null)
+const isReadOnly = computed(() => action.value?.readOnly === true)
+const confirmation = computed(() => {
+  if (!pending.value) return ''
+  const { action, params } = pending.value
+  const preview = JSON.stringify(params)
+  return `将真实执行 ${action}：${pending.value.summary}。\n请核对参数：${preview.length > 600 ? preview.slice(0, 600) + '…（仅显示前 600 个字符）' : preview}`
+})
 const builderSegments = computed(() =>
   builder.value
     .filter((row) => String(row.value ?? '').trim() !== '')
@@ -48,24 +59,30 @@ function builderPlaceholder(type) {
 }
 
 async function loadCatalog() {
-  const res = await get('/api/debug/actions')
-  if (res.ok && res.data) catalog.value = res.data
-  else toast('动作目录加载失败', 'error')
+  catalogError.value = ''
+  const res = await get('/api/debug/actions', true)
+  if (res.ok && res.data?.ok !== false && Array.isArray(res.data?.categories) && Array.isArray(res.data?.actions)) {
+    catalog.value = res.data
+  } else {
+    catalogError.value = res.data?.error || '动作目录加载失败，请检查桥接服务。'
+  }
 }
 
 function onActionChange() {
   values.value = {}
   result.value = null
+  invokeError.value = ''
 }
 
-async function invoke() {
-  if (!actionName.value) {
-    toast('先选一个动作', 'error')
-    return
-  }
+function invoke() {
+  if (running.value || pending.value || action.value?.implemented !== true) return
   const params = {}
-  for (const p of action.value?.params || []) {
+  for (const p of action.value.params) {
     const v = values.value[p.name]
+    if (p.required && !String(v ?? '').trim()) {
+      toast(`请填写必填参数 ${p.name}`, 'error')
+      return
+    }
     if (p.type === 'message') {
       const raw = String(v ?? '').trim()
       if (!raw) continue
@@ -82,15 +99,29 @@ async function invoke() {
     else if (p.type === 'bool') params[p.name] = !!v
     else params[p.name] = v
   }
+  const payload = { action: action.value.name, params }
+  if (isReadOnly.value) execute(payload)
+  else pending.value = { ...payload, summary: action.value.summary }
+}
+
+async function execute(payload) {
+  if (!payload || running.value) return
+  pending.value = null
   running.value = true
-  const res = await post('/api/debug/invoke', { action: actionName.value, params })
-  running.value = false
-  if (!res.data) {
-    toast(res.status ? `调用失败（HTTP ${res.status}）` : '调用失败：没有响应体', 'error')
-    return
+  result.value = null
+  invokeError.value = ''
+  try {
+    const res = await post('/api/debug/invoke', { action: payload.action, params: payload.params }, true)
+    if (!res.ok || !res.data?.response || typeof res.data.ok !== 'boolean') {
+      const reason = res.data?.error || (res.status ? `未收到有效响应（HTTP ${res.status}）` : '无法连接桥接服务')
+      invokeError.value = isReadOnly.value ? `查询失败：${reason}` : `执行结果待核实：${reason}。请先核对实际结果，避免重复执行。`
+      return
+    }
+    result.value = res.data
+    toast(res.data.ok ? `已执行，用时 ${res.data.elapsed_ms} ms` : '动作返回失败，原因见响应', res.data.ok ? 'success' : 'error')
+  } finally {
+    running.value = false
   }
-  result.value = res.data
-  toast(res.data.ok ? `已执行，用时 ${res.data.elapsed_ms} ms` : '动作返回失败，原因见响应', res.data.ok ? 'success' : 'error')
 }
 
 function addRow(type) {
@@ -102,17 +133,18 @@ function removeRow(index) {
 }
 
 function fillSendMsg() {
+  if (running.value || pending.value) return
   if (!builderSegments.value.length) {
     toast('先往构造器里加至少一段', 'error')
     return
   }
   category.value = ''
   actionName.value = 'send_msg'
+  onActionChange()
   values.value = {
     message_type: 'group',
     message: JSON.stringify(builderSegments.value, null, 2),
   }
-  result.value = null
   toast('已填进 send_msg，补齐 group_id 或 user_id 再执行', 'info')
 }
 
@@ -158,17 +190,21 @@ onMounted(() => {
           <AppIcon name="Wrench" :size="18" />
         </div>
 
-        <div class="form-grid">
+        <div v-if="catalogError" class="banner banner-danger" role="alert">
+          <span>{{ catalogError }}</span>
+          <button class="btn btn-outline btn-sm" type="button" @click="loadCatalog">重试</button>
+        </div>
+        <div v-else class="form-grid">
           <div class="field">
             <label for="debug-category">分类</label>
-            <select id="debug-category" v-model="category" class="input">
+            <select id="debug-category" v-model="category" class="input" :disabled="running" @change="actionName = ''; onActionChange()">
               <option value="">全部（{{ catalog.actions.length }} 个动作）</option>
               <option v-for="c in catalog.categories" :key="c" :value="c">{{ c }}</option>
             </select>
           </div>
           <div class="field">
             <label for="debug-action">动作</label>
-            <select id="debug-action" v-model="actionName" class="input" @change="onActionChange">
+            <select id="debug-action" v-model="actionName" class="input" :disabled="running" @change="onActionChange">
               <option value="">请选择</option>
               <option v-for="a in actions" :key="a.name" :value="a.name">
                 {{ a.implemented ? a.name : a.name + '（未实现）' }}
@@ -182,6 +218,8 @@ onMounted(() => {
           <p v-if="!action.implemented" class="action-wip">
             <AppIcon name="CircleAlert" :size="14" /><span>{{ action.wip || '暂未实现' }}</span>
           </p>
+          <p v-else-if="isReadOnly" class="hint">只读查询，不修改数据。</p>
+          <p v-else class="action-wip">确认后会真实执行，可能发送微信消息或写入数据。</p>
           <p v-if="action.aliases?.length" class="hint">别名：{{ action.aliases.join('、') }}</p>
         </div>
 
@@ -196,17 +234,19 @@ onMounted(() => {
               v-if="p.type === 'message'"
               :id="`param-${p.name}`"
               v-model="values[p.name]"
+              :disabled="running"
               class="textarea mono"
               rows="5"
               :placeholder="`消息段数组或 CQ 字符串，例如 [{&quot;type&quot;:&quot;text&quot;,&quot;data&quot;:{&quot;text&quot;:&quot;你好&quot;}}]`"
             ></textarea>
             <label v-else-if="p.type === 'bool'" class="check-label">
-              <input v-model="values[p.name]" type="checkbox" />{{ p.desc || p.name }}
+              <input v-model="values[p.name]" type="checkbox" :disabled="running" />{{ p.desc || p.name }}
             </label>
             <input
               v-else
               :id="`param-${p.name}`"
               v-model="values[p.name]"
+              :disabled="running"
               class="input"
               :type="p.type === 'int' ? 'number' : 'text'"
               :placeholder="p.desc || ''"
@@ -216,14 +256,15 @@ onMounted(() => {
         </div>
 
         <div class="invoke-footer">
-          <span class="hint">参数留空即不传；数量型按数字发送。</span>
-          <button class="btn" :disabled="!actionName || running" @click="invoke">
+          <span class="hint">可选参数留空即不传；数量型按数字发送。</span>
+          <button class="btn" :disabled="action?.implemented !== true || running" @click="invoke">
             <AppIcon :name="running ? 'LoaderCircle' : 'Play'" :size="15" />
-            {{ running ? '执行中…' : '执行' }}
+            {{ running ? '执行中…' : isReadOnly ? '只读查询' : '执行' }}
           </button>
         </div>
 
-        <div v-if="result" class="result">
+        <div v-if="invokeError" class="result banner banner-danger" role="alert">{{ invokeError }}</div>
+        <div v-else-if="result" class="result">
           <div class="result-head">
             <span class="badge" :class="result.ok ? 'badge-green' : 'badge-red'">
               {{ result.ok ? '成功' : '失败' }} · {{ result.elapsed_ms }} ms
@@ -261,7 +302,7 @@ onMounted(() => {
             <textarea id="builder-cq" class="textarea mono" rows="3" readonly :value="builderCq"></textarea>
           </div>
           <div class="builder-actions">
-            <button class="btn btn-outline btn-sm" type="button" @click="fillSendMsg">
+            <button class="btn btn-outline btn-sm" type="button" :disabled="running" @click="fillSendMsg">
               <AppIcon name="ArrowUpRight" :size="14" />填进 send_msg
             </button>
             <button class="btn btn-outline btn-sm" type="button" @click="copyCq">
@@ -295,6 +336,10 @@ onMounted(() => {
         </section>
       </aside>
     </div>
+    <ConfirmDialog
+      :open="!!pending" title="确认执行动作" :message="confirmation" confirm-text="确认执行" danger
+      @cancel="pending = null" @confirm="execute(pending)"
+    />
   </div>
 </template>
 
@@ -311,7 +356,8 @@ onMounted(() => {
 .param-type { margin-left:7px; padding:1px 6px; border-radius:4px; background:var(--inset); font-size:10px; color:var(--muted); }
 .param-required { margin-left:6px; font-size:10px; color:var(--danger); }
 .check-label { display:flex; align-items:center; gap:8px; font-size:12.5px; }
-.invoke-footer { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-top:18px; padding-top:16px; border-top:1px solid var(--border); }
+.invoke-footer { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-top:18px; padding-top:16px; border-top:1px solid var(--border); }
+.invoke-card .banner { overflow-wrap:anywhere; }
 .result { margin-top:18px; }
 .result-head { margin-bottom:8px; }
 .code-block { margin:0; padding:12px 14px; max-height:320px; overflow:auto; border-radius:8px; background:var(--inset); font-family:var(--mono); font-size:11.5px; line-height:1.6; white-space:pre-wrap; word-break:break-all; }

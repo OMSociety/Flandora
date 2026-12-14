@@ -8,7 +8,8 @@ import ConfirmDialog from './components/ConfirmDialog.vue'
 import Login from './pages/Login.vue'
 import { get } from './api'
 import { wsState, connectWS, closeWS, on } from './ws'
-import { startStatusPolling, stopStatusPolling, refreshStatus, setMessages, setLogs, addMessage, addLog, status } from './store'
+import { startStatusPolling, stopStatusPolling, refreshStatus, setMessages, setLogs, addMessage, addLog, currentStatus } from './store'
+import { runtimeFacts } from './pages/runtimeFacts'
 import { PAGE_MAP, pageFromHash } from './pages/index.js'
 import { canLeave, leavePromptOpen, resolveLeave } from './composables/useDirtyGuard'
 import { useTheme } from './useTheme'
@@ -22,6 +23,7 @@ const SIDEBAR_KEY = 'flandora-sidebar'
 const sidebarCollapsed = ref(localStorage.getItem(SIDEBAR_KEY) === 'collapsed')
 const { theme, toggleTheme } = useTheme()
 const page = computed(() => PAGE_MAP[tab.value])
+const bridge = computed(() => runtimeFacts(currentStatus.value).bridge)
 const wsLabel = computed(() => ({ connected: '实时连接正常', reconnecting: '正在重新连接', closed: '实时连接已断开' }[wsState.state] || '正在连接服务'))
 const wsClass = computed(() => ({ connected: 'connected', reconnecting: 'reconnecting', closed: 'disconnected' }[wsState.state] || 'connecting'))
 
@@ -183,7 +185,7 @@ onBeforeUnmount(() => {
         <div class="page-heading"><AppIcon :name="page.icon" :size="18" /><h1>{{ page.label }}</h1><span>{{ page.description }}</span></div>
         <div class="top-actions">
           <span class="conn-status" :class="wsClass" role="status"><span class="status-dot"></span>{{ wsLabel }}</span>
-          <span class="bridge-state" :class="{ online: status.running }">{{ status.running ? '服务运行中' : '服务未运行' }}</span>
+          <span class="bridge-state" :class="{ online: bridge === '运行中' }">服务{{ bridge }}</span>
           <button class="icon-btn" :aria-label="theme === 'dark' ? '切换为浅色主题' : '切换为深色主题'" :title="theme === 'dark' ? '浅色主题' : '深色主题'" @click="toggleTheme"><AppIcon :name="theme === 'dark' ? 'Sun' : 'Moon'" :size="18" /></button>
         </div>
       </header>

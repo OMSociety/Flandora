@@ -9,8 +9,10 @@ import { toast } from '../../store'
 
 const props = defineProps({
   cfg: { type: Object, required: true },
+  logDirty: Boolean,
   active: { type: Boolean, default: true },
 })
+const emit = defineEmits(['commit'])
 
 // 占用多少、盘上还剩哪些文件，只有服务端数得出来，所以整块从 /api/storage 读。
 const stats = ref(null)
@@ -115,19 +117,17 @@ async function rotateNow() {
 // ---------- 日志策略 ----------
 
 const { saving: logSaving, saved: logSaved, save: saveLogConfig } = useSettingsSave()
-const logDirty = computed(() => {
-  const logs = stats.value?.logs
-  if (!logs) return false
-  return Number(props.cfg.log_max_mb) !== Number(logs.max_mb)
-    || Number(props.cfg.log_backup_count) !== Number(logs.backup_count)
-})
 
 async function saveLogPolicy() {
   const maxMb = Number(props.cfg.log_max_mb)
   const backups = Number(props.cfg.log_backup_count)
   if (!(maxMb >= 1 && maxMb <= 1024)) { toast('日志单份上限取 1–1024 MB', 'error'); return }
   if (!(backups >= 1 && backups <= 20)) { toast('日志保留份数取 1–20', 'error'); return }
-  if (await saveLogConfig({ log_max_mb: maxMb, log_backup_count: backups })) await loadStorage()
+  const payload = { log_max_mb: maxMb, log_backup_count: backups }
+  if (await saveLogConfig(payload)) {
+    emit('commit', payload)
+    await loadStorage()
+  }
 }
 
 // ---------- 消息存档 ----------
@@ -249,7 +249,7 @@ async function archiveAction(action) {
           <AppIcon name="RotateCcw" :size="14" />现在轮转一次
         </button>
       </div>
-      <SectionFoot :saving="logSaving" :saved="logSaved" :disabled="!logDirty" label="保存日志策略" hint="保存后立刻生效" @save="saveLogPolicy" />
+      <SectionFoot :saving="logSaving" :saved="logSaved && !logDirty" :disabled="!logDirty" label="保存日志策略" hint="保存后立刻生效" @save="saveLogPolicy" />
     </section>
 
     <section class="card settings-section" aria-labelledby="storage-clean-heading">

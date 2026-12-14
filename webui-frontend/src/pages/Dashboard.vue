@@ -1,7 +1,8 @@
 <script setup>
-import { ref, onMounted, onBeforeUnmount, computed } from 'vue'
-import { get, post } from '../api'
-import { status, statusMeta, refreshStatus, toast } from '../store'
+import { ref, onMounted, onBeforeUnmount, computed, watch } from 'vue'
+import { get, post, request } from '../api'
+import { currentStatus as runtime, statusMeta, refreshStatus, toast } from '../store'
+import { runtimeFacts, loginLabel } from './runtimeFacts'
 import { on } from '../ws'
 import { formatUptime, fmt, hexHwnd, formatClock } from '../utils/format'
 import HourlyBarChart from '../components/HourlyBarChart.vue'
@@ -15,16 +16,47 @@ const winModal = ref(false)
 const windows = ref([])
 const winLoading = ref(false)
 const winAction = ref(null)
-const windowInfo = computed(() => status.window)
-const isAutoActive = computed(() => !status.window_locked)
+const isAutoActive = computed(() => runtime.value?.window_locked === false)
+const facts = computed(() => runtimeFacts(runtime.value))
+const desktop = ref(null)
+const login = computed(() => loginLabel(desktop.value))
+const statsError = ref(false)
+const winError = ref(false)
+const count = n => Number.isSafeInteger(n) ? fmt(n) : '—'
+let desktopRequest
+async function loadDesktop(reset = false) {
+  desktopRequest?.abort()
+  if (reset || document.hidden || !runtime.value) desktop.value = null
+  if (document.hidden || !runtime.value) return
+  const controller = desktopRequest = new AbortController()
+  const res = await request('/api/desktop/status', {
+    silent: true, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(7000)]),
+  })
+  if (!controller.signal.aborted) desktop.value = res.ok && res.data?.ok ? res.data : null
+}
+watch([() => !!runtime.value, () => runtime.value?.self?.wxid, () => runtime.value?.running], () => loadDesktop(true), { immediate: true })
+const healthHint = computed(() => {
+  const s = runtime.value
+  if (!s) return statusMeta.stale ? '暂时读不到服务状态，请检查托盘中的管理器。' : '正在读取服务状态…'
+  if (!s.running) return '启动服务后，再核对收件源和客户端连接。'
+  if (s.paused) return '暂停只改变在线状态，消息仍会接收和推送。'
+  if (desktop.value?.privilege?.blocked) return '微信窗口操作受限，请查看「微信画面」中的提示。'
+  if (desktop.value?.state === 'login') return '请在「微信画面」中确认登录。'
+  if (s.inbound.ready === false) return '本地收件源尚未就绪，请查看「接入向导」。'
+  if (s.ob.connected === false) return '尚无 OneBot 客户端连接，请核对「节点配置」。'
+  if (s.window === null) return '未检测到发送窗口，请核对「微信画面」。'
+  if (login.value !== '已登录' || !s.inbound.ready || !s.ob.connected || !s.window || s.paused !== false) return '部分状态待确认，请核对下方信息。'
+  if (desktop.value.wxid && s.self?.wxid && desktop.value.wxid !== s.self.wxid) return '微信与桥接账号不一致，请核对「接入向导」。'
+  return '已检测到发送窗口，实际投递请以收发记录为准。'
+})
 
 async function openWinModal() { winModal.value = true; await loadWindows() }
 async function loadWindows() {
   winLoading.value = true
   const res = await get('/api/windows')
   winLoading.value = false
-  if (res.ok && res.data) windows.value = res.data.windows || []
-  else toast('识别窗口失败，请稍后重试', 'error')
+  winError.value = !res.ok || res.data?.ok === false || !Array.isArray(res.data?.windows)
+  windows.value = winError.value ? [] : res.data.windows
 }
 async function flashWin(hwnd) {
   const res = await post('/api/windows/flash', { hwnd })
@@ -32,7 +64,7 @@ async function flashWin(hwnd) {
   else toast('窗口闪烁失败', 'error')
 }
 async function selectWin(hwnd) {
-  if (winAction.value === hwnd) return
+  if (!runtime.value || winAction.value !== null || winLoading.value || winError.value) return
   winAction.value = hwnd
   const res = await post('/api/windows/select', { hwnd })
   winAction.value = null
@@ -43,15 +75,10 @@ async function selectWin(hwnd) {
   } else toast('绑定失败：' + ((res.data && res.data.error) || '未知错误'), 'error')
 }
 
-const bridgeCard = computed(() => !status.running ? { text: '未运行', cls: 'gray' } : status.paused ? { text: '已暂停', cls: 'amber' } : { text: '运行中', cls: 'green' })
-const obCard = computed(() => status.ob?.connected ? { text: `${fmt(status.ob.clients)} 个客户端`, cls: 'green' } : { text: '未连接', cls: 'gray' })
-const inboundCard = computed(() => status.inbound?.ready ? { text: '本地库就绪', cls: 'green' } : { text: '等待数据', cls: 'gray' })
-const canStart = computed(() => !status.running && !busy.value)
-const canStop = computed(() => status.running && !busy.value)
-const canPause = computed(() => status.running && !status.paused && !busy.value)
-const canResume = computed(() => status.running && status.paused && !busy.value)
+const online = computed(() => runtime.value?.running && runtime.value.paused === false)
 const restartDialog = ref(false)
 const stopDialog = ref(false)
+watch(() => runtime.value?.running, () => { stopDialog.value = restartDialog.value = false })
 async function sendControl(action) {
   if (action === 'restart') { restartDialog.value = true; return }
   // 停止比暂停更重：客户端会断开、期间不推送。重启有确认框，停止也该有。
@@ -59,27 +86,31 @@ async function sendControl(action) {
   await applyControl(action)
 }
 async function applyControl(action) {
+  if (!runtime.value || busy.value) return
   busy.value = true
   const res = await post('/api/control', { action })
-  busy.value = false
   if (res.ok && res.data && res.data.ok !== false) toast('操作成功', 'success')
   else toast('操作失败' + (res.data?.error ? ': ' + res.data.error : ''), 'error')
-  refreshStatus(true)
+  await refreshStatus(true)
+  busy.value = false
 }
 async function loadStats() {
   const res = await get('/api/stats', true)
-  if (res.ok && res.data) stats.value = { today: res.data.today || {}, hourly: res.data.hourly || [], top_contacts: res.data.top_contacts || [] }
-  else toast('加载消息统计失败', 'error')
+  statsError.value = !res.ok || !res.data?.today || !Array.isArray(res.data.hourly) || !Array.isArray(res.data.top_contacts)
+  stats.value = statsError.value ? { today: {}, hourly: [], top_contacts: [] } : res.data
 }
 // 统计跟着事件走：桥接推来新消息就刷新，另每 30 秒兜底拉一次
 let statsTimer = null
 let offMessage = null
 onMounted(() => {
   loadStats()
-  offMessage = on('message', loadStats)
-  statsTimer = setInterval(loadStats, 30000)
+  offMessage = on('msg', loadStats)
+  document.addEventListener('visibilitychange', loadDesktop)
+  statsTimer = setInterval(() => { if (!document.hidden) { loadStats(); loadDesktop() } }, 30000)
 })
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', loadDesktop)
+  desktopRequest?.abort()
   if (offMessage) offMessage()
   if (statsTimer) clearInterval(statsTimer)
 })
@@ -89,33 +120,39 @@ onBeforeUnmount(() => {
   <div class="dashboard">
     <div v-if="statusMeta.stale" class="stale-banner">
       <AppIcon name="CircleAlert" :size="15" />
-      <span>数据截至 {{ statusMeta.updatedAt || '—' }}，之后连不上面板：先从托盘里确认管理器还在运行。</span>
+      <span>{{ statusMeta.updatedAt ? `最近更新于 ${statusMeta.updatedAt}，当前状态已过期。` : '暂时读不到桥接状态。' }}</span>
+      <button class="btn btn-outline btn-sm" @click="refreshStatus(true)">重试</button>
     </div>
     <section class="card service-panel" aria-labelledby="service-heading">
       <div class="service-main">
-        <div class="service-icon" :class="{ online: status.running }"><AppIcon :name="status.running ? 'Activity' : 'Zap'" :size="25" /></div>
-        <div class="service-copy"><div class="service-title"><h3 id="service-heading">桥接服务</h3><span class="badge" :class="status.running ? 'badge-green' : 'badge-gray'">{{ bridgeCard.text }}</span></div><p>{{ status.running ? `已持续运行 ${formatUptime(status.uptime_sec)}` : '启动服务后，微信消息将通过 OneBot 推送给已连接的客户端。' }}</p></div>
+        <div class="service-icon" :class="{ online }"><AppIcon :name="online ? 'Activity' : 'Zap'" :size="25" /></div>
+        <div class="service-copy">
+          <div class="service-title"><h3 id="service-heading">桥接服务</h3><span class="badge" :class="online ? 'badge-green' : 'badge-gray'">{{ facts.bridge }}</span></div>
+          <p class="health-hint">{{ healthHint }}</p>
+          <p v-if="runtime"><span v-if="runtime.running">已运行 {{ formatUptime(runtime.uptime_sec) }} · </span>PID {{ runtime.pid ?? '—' }} · 面板端口 {{ runtime.web_port ?? '—' }}</p>
+        </div>
       </div>
-      <div class="service-controls">
-        <button v-if="!status.running" class="btn" :disabled="!canStart" @click="sendControl('start')"><AppIcon name="Play" :size="15" />启动服务</button>
-        <template v-else><button class="btn btn-outline" :disabled="!canResume && !canPause" @click="sendControl(status.paused ? 'resume' : 'pause')"><AppIcon :name="status.paused ? 'Play' : 'Pause'" :size="15" />{{ status.paused ? '恢复' : '暂停' }}</button><button class="btn btn-outline-danger btn-sm" :disabled="!canStop" @click="sendControl('stop')"><AppIcon name="Square" :size="13" />停止</button></template>
+      <div v-if="runtime" class="service-controls">
+        <button v-if="!runtime.running" class="btn" :disabled="busy" @click="sendControl('start')"><AppIcon name="Play" :size="15" />启动服务</button>
+        <template v-else><button class="btn btn-outline" :disabled="busy || runtime.paused === null" @click="sendControl(runtime.paused ? 'resume' : 'pause')"><AppIcon :name="runtime.paused ? 'Play' : 'Pause'" :size="15" />{{ runtime.paused ? '恢复' : '暂停' }}</button><button class="btn btn-outline-danger btn-sm" :disabled="busy" @click="sendControl('stop')"><AppIcon name="Square" :size="13" />停止</button></template>
         <button class="icon-btn restart-btn" title="重启桥接" aria-label="重启桥接" :disabled="busy" @click="sendControl('restart')"><AppIcon name="RotateCcw" :size="16" /></button>
       </div>
     </section>
 
     <section class="status-grid" aria-label="链路状态">
-      <article class="card status-tile"><div class="tile-top"><span>微信收件源</span><AppIcon name="MessageCircle" :size="17" /></div><strong :class="inboundCard.cls">{{ inboundCard.text }}</strong><div class="tile-foot"><span class="mini-dot" :class="inboundCard.cls"></span>微信本地数据库</div></article>
-      <article class="card status-tile"><div class="tile-top"><span>OneBot 服务</span><AppIcon name="Zap" :size="17" /></div><strong :class="obCard.cls">{{ obCard.text }}</strong><div class="tile-foot">端口 <span class="mono">{{ status.ob?.port || '—' }}</span><span class="foot-sep">/</span>WebSocket</div></article>
-      <article class="card status-tile"><div class="tile-top"><span>发送通道</span><AppIcon name="Send" :size="17" /></div><strong>{{ status.send_method === 'uia' ? 'UI 自动化' : status.send_method || '未配置' }}</strong><button class="text-action" aria-label="识别与绑定微信窗口" @click="openWinModal">{{ windowInfo?.title || '识别微信窗口' }}<AppIcon name="ChevronRight" :size="13" /></button></article>
-      <article class="card status-tile"><div class="tile-top"><span>服务进程</span><AppIcon name="TerminalSquare" :size="17" /></div><strong class="mono">PID {{ status.pid ?? '—' }}</strong><div class="tile-foot">控制面板端口 <span class="mono">{{ status.web_port ?? '—' }}</span></div></article>
+      <article class="card status-tile"><div class="tile-top"><span>微信登录</span><AppIcon name="Monitor" :size="17" /></div><strong :class="{green: login === '已登录'}">{{ login }}</strong><a class="text-action" href="#/desktop">微信画面<AppIcon name="ChevronRight" :size="13" /></a></article>
+      <article class="card status-tile"><div class="tile-top"><span>本地收件源</span><AppIcon name="MessageCircle" :size="17" /></div><strong :class="{green: runtime?.inbound.ready}">{{ facts.inbound }}</strong><a class="text-action" href="#/wizard">接入与图片支持<AppIcon name="ChevronRight" :size="13" /></a></article>
+      <article class="card status-tile"><div class="tile-top"><span>OneBot 连接</span><AppIcon name="Zap" :size="17" /></div><strong :class="{green: runtime?.ob.connected}">{{ facts.ob }}</strong><a class="text-action" href="#/nodes">节点配置<AppIcon name="ChevronRight" :size="13" /></a></article>
+      <article class="card status-tile"><div class="tile-top"><span>发送窗口</span><AppIcon name="Send" :size="17" /></div><strong :class="{green: runtime?.window}">{{ facts.window }}</strong><button class="text-action" :disabled="!runtime" aria-label="识别与绑定微信窗口" @click="openWinModal">识别与绑定<AppIcon name="ChevronRight" :size="13" /></button></article>
     </section>
 
-    <div class="dashboard-grid">
+    <div v-if="statsError" class="stale-banner">无法读取消息统计。<button class="btn btn-outline btn-sm" @click="loadStats">重试统计</button></div>
+    <div v-else class="dashboard-grid">
       <div class="main-column">
         <section class="card activity-card">
-          <div class="section-head"><h3 class="card-title">今日消息</h3><span class="section-note">{{ fmt(stats.today.recv) }} 次接收</span></div>
-          <div class="metric-grid"><div><strong>{{ fmt(stats.today.recv) }}</strong><span><i class="metric-dot received"></i>接收消息</span></div><div><strong>{{ fmt(stats.today.pushed) }}</strong><span><i class="metric-dot pushed"></i>已推送事件</span></div><div><strong>{{ fmt(status.counters.sent) }}</strong><span><i class="metric-dot sent"></i>发送（本次运行）</span></div></div>
-          <div v-if="status.counters.dropped > 0" class="drop-note"><AppIcon name="CircleAlert" :size="14" />{{ fmt(status.counters.dropped) }} 条消息被丢弃</div>
+          <div class="section-head"><h3 class="card-title">今日消息</h3><span class="section-note">{{ count(stats.today.recv) }} 次接收</span></div>
+          <div class="metric-grid"><div><strong>{{ count(stats.today.recv) }}</strong><span><i class="metric-dot received"></i>接收消息</span></div><div><strong>{{ count(stats.today.pushed) }}</strong><span><i class="metric-dot pushed"></i>已存档事件</span></div><div><strong>{{ count(runtime?.counters.sent) }}</strong><span><i class="metric-dot sent"></i>发送（本次运行）</span></div></div>
+          <div v-if="runtime?.counters.dropped > 0" class="drop-note"><AppIcon name="CircleAlert" :size="14" />{{ fmt(runtime.counters.dropped) }} 条消息被丢弃</div>
         </section>
         <section class="card chart-card"><div class="section-head"><h3 class="card-title">24 小时消息量</h3><span class="section-note">按小时统计 · 发送为本次运行</span></div><HourlyBarChart :data="stats.hourly" /><div v-if="!stats.hourly?.length" class="chart-empty">还没有消息统计：启动桥接、收到几条消息后，这里按小时画柱状图</div></section>
       </div>
@@ -125,8 +162,8 @@ onBeforeUnmount(() => {
     </div>
 
     <Modal :open="winModal" title="识别微信窗口" @close="winModal = false">
-      <div class="auto-window"><div><strong>自动选择窗口</strong><p>由发送器自动识别微信窗口</p></div><button class="btn btn-sm" :class="isAutoActive ? '' : 'btn-outline'" :disabled="winAction === 0" @click="selectWin(0)">{{ isAutoActive ? '当前生效' : '设为自动' }}</button></div>
-      <div v-if="winLoading" class="empty">正在识别窗口…</div><div v-else-if="!windows.length" class="empty">未找到微信窗口</div>
+      <div class="auto-window"><div><strong>自动选择窗口</strong><p>由发送器自动识别微信窗口</p></div><button class="btn btn-sm" :class="isAutoActive ? '' : 'btn-outline'" :disabled="!runtime || winAction !== null || winLoading || winError || isAutoActive" @click="selectWin(0)">{{ isAutoActive ? '当前生效' : '设为自动' }}</button></div>
+      <div v-if="winLoading" class="empty">正在识别窗口…</div><div v-else-if="winError || !runtime" class="empty">暂时无法识别微信窗口<button class="btn btn-outline btn-sm" @click="loadWindows">重试</button></div><div v-else-if="!windows.length" class="empty">未找到微信窗口</div>
       <div v-else class="win-list"><div v-for="w in windows" :key="w.hwnd" class="win-row"><div class="win-info"><strong>{{ w.title || '微信' }}<span v-if="w.current" class="badge badge-green">当前绑定</span></strong><p>{{ w.process || 'Weixin.exe' }} · PID {{ w.pid ?? '—' }}</p><span class="mono">句柄 {{ hexHwnd(w.hwnd) }} · {{ w.iconic ? '最小化' : '正常' }} · 启动 {{ formatClock(w.start_time) }}</span></div><div class="win-actions"><button class="btn btn-ghost btn-sm" @click="flashWin(w.hwnd)"><AppIcon name="Zap" :size="13" />闪烁</button><button class="btn btn-sm" :disabled="winAction === w.hwnd" @click="selectWin(w.hwnd)">绑定</button></div></div></div>
       <p class="hint modal-hint">多开微信时请绑定机器人账号所在的窗口。微信重启后窗口句柄会变化，需要重新绑定。</p>
     </Modal>
@@ -181,13 +218,8 @@ onBeforeUnmount(() => {
 .tile-top .app-icon { color:var(--faint); }
 .status-tile > strong { display:flex; align-items:center; min-height:26px; margin-top:12px; color:var(--text-strong); font-size:18px; font-weight:600; line-height:1.35; letter-spacing:-.01em; }
 .status-tile > strong.green { color:var(--success); }
-.status-tile > strong.gray { color:var(--text-strong); }
-.status-tile > strong.amber { color:var(--warning); }
-.tile-foot, .text-action { display:flex; align-items:center; gap:5px; min-height:24px; margin-top:auto; padding-top:12px; font-size:11px; line-height:1.5; color:var(--muted); }
-.foot-sep { margin-inline:3px; color:var(--border-strong); }
-.mini-dot { width:5px; height:5px; border-radius:50%; background:var(--muted); }
-.mini-dot.green { background:var(--primary); }
-.text-action { padding:0; border:0; background:none; cursor:pointer; text-align:left; }
+.service-copy .health-hint { font-size:12px; line-height:1.6; color:var(--text); }
+.text-action { display:flex; align-items:center; gap:5px; min-height:24px; margin-top:auto; padding:8px 0 0; font-size:11px; line-height:1.5; color:var(--muted); border:0; background:none; cursor:pointer; text-align:left; text-decoration:none; }
 .text-action:hover { color:var(--primary-deep); }
 .dashboard-grid { display:grid; grid-template-columns:minmax(0,1.75fr) minmax(260px,1fr); gap:16px; align-items:start; }
 .main-column, .side-column { display:flex; flex-direction:column; gap:16px; min-width:0; }
@@ -232,7 +264,7 @@ onBeforeUnmount(() => {
   .status-tile { min-height:0; padding:14px; }
   .status-tile > strong { min-height:22px; margin-top:10px; font-size:16px; }
   .tile-top { font-size:10px; }
-  .tile-foot, .text-action { padding-top:10px; font-size:10px; }
+  .text-action { padding-top:10px; font-size:10px; }
   .side-column { display:flex; }
   .metric-grid > div { padding-inline:10px; }
   .metric-grid strong { font-size:24px; }

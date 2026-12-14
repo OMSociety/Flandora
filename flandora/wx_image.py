@@ -28,7 +28,9 @@ from __future__ import annotations
 import ctypes
 import logging
 import struct
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 from .wx_crypto import aes_cbc_decrypt  # noqa: F401  (保持 AES 走同一套 CNG 实现)
 
@@ -49,6 +51,20 @@ _MAGICS = (
 
 class ImageDecodeError(Exception):
     """这个文件不是可解的 V2 图片，或密钥不对。"""
+
+
+def write_cache(out: Path, data: bytes) -> str:
+    """同目录写完并关闭后再替换，避免并发取件读到半张图片。"""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(dir=out.parent, delete=False)
+    pending = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(data)
+        pending.replace(out)
+    finally:
+        pending.unlink(missing_ok=True)
+    return str(out)
 
 
 @dataclass(frozen=True)

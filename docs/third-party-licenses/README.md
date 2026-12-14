@@ -60,7 +60,7 @@
 
 ## 随包工具
 
-表情缓存里的 `wxgf` 是 HEVC 帧，解码交给 `tools\ffmpeg\` 里的 FFmpeg（它是独立的
+普通图片和表情缓存中 `wxgf` 容器里的 HEVC 帧交给 `tools\ffmpeg\` 里的 FFmpeg 解码（它是独立的
 exe 与动态库，不被嵌进任何 Flandora 可执行文件）。
 
 | 组件 | 版本 | 许可证 | 许可文件 |

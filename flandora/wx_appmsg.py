@@ -24,6 +24,10 @@ MAX_DESC_CHARS = 300
 MAX_RECORD_LINES = 30
 MAX_RECORD_LINE_CHARS = 300
 
+# 按需展开要保留整条内容，超过资源预算时必须明确拒绝，不能把摘要当原文。
+MAX_FORWARD_BYTES = 4 * 1024 * 1024
+MAX_FORWARD_ITEMS = 1000
+
 #: appmsg 子类型 → 卡片标签。没登记的归「卡片」。
 APP_LABELS = {
     3: "音乐",
@@ -156,19 +160,38 @@ def _is_placeholder_url(url: str) -> bool:
     return host == "support.weixin.qq.com" or parts.path.startswith("/mp/waerrpage")
 
 
-def _record_items(raw: str) -> list[tuple[str, str]]:
+def parse_forward_items(sub_type: int, body: str) -> list[tuple[str, str]]:
+    """只展开聊天记录卡片的第一层；笔记也带 recorditem，不能按节点名猜类型。"""
+    if sub_type not in (0, 19) or not body:
+        return []
+    if len(body.encode("utf-8")) > MAX_FORWARD_BYTES:
+        raise ValueError("合并转发原文过大")
+    root = _safe_root(body)
+    app = root.find("appmsg") if root is not None else None
+    if app is None or (_t(app, "type") or str(sub_type)) != "19":
+        return []
+    return _record_items(_t(app, "recorditem"), full=True)
+
+
+def _record_items(raw: str, *, full: bool = False) -> list[tuple[str, str]]:
     """聊天记录 / 群公告的 ``recorditem``（CDATA 里还有一层 XML）展开成 (发言人, 内容)。"""
     root = _safe_root(raw)
     if root is None:
         return []
     rows: list[tuple[str, str]] = []
-    for item in root.findall(".//dataitem"):
+    # 子记录里的 dataitem 不属于当前转发。常规卡片仍按摘要规则展示。
+    items = root.iterfind(".//dataitem")
+    if full:
+        items = root.iterfind("dataitem" if root.tag == "datalist" else "datalist/dataitem")
+    for index, item in enumerate(items, 1):
+        if full and index > MAX_FORWARD_ITEMS:
+            raise ValueError("合并转发条数超限")
         if item.get("htmlid") == "WeNoteHtmlFile":
             continue  # 微信给富文本另存的一份 .htm 渲染，不是内容
         kind = item.get("datatype") or ""
         who = _t(item, "sourcename")
         if kind == "1":
-            body = _t(item, "datadesc")
+            body = item.findtext("datadesc", "")
         elif kind == "2":
             body = "[图片]"
         elif kind == "3":
@@ -185,7 +208,10 @@ def _record_items(raw: str) -> list[tuple[str, str]]:
             body = "[聊天记录] " + _t(item, "datatitle")
         else:
             body = (_t(item, "datadesc") or _t(item, "datatitle") or "[消息]").strip()
-        body = _clip(" ".join(body.split()), MAX_RECORD_LINE_CHARS)
+        if not full:
+            body = _clip(" ".join(body.split()), MAX_RECORD_LINE_CHARS)
+        elif kind != "1":
+            body = body.strip()
         if body:
             rows.append((who, body))
     return rows

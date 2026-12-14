@@ -29,9 +29,12 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import closing
+from pathlib import Path
+from typing import LiteralString
 from urllib.parse import quote
 
-from . import wechat_account, wx_appmsg, wx_crypto, wx_image, wx_voice
+from . import wechat_account, wx_appmsg, wx_crypto, wx_image, wx_voice, wxgf
 from .domain.content import EMOJI_PLACEHOLDER, IMAGE_PLACEHOLDER
 
 log = logging.getLogger("flandora")
@@ -121,7 +124,7 @@ class WxStoreError(Exception):
     """本地库不可用（账号未登录、口令不对、库结构不认识）。"""
 
 
-def _decompress(raw):
+def _decompress(raw, *, max_bytes: int | None = None):
     if raw[:4] != ZSTD_MAGIC:
         return raw
     try:
@@ -131,20 +134,28 @@ def _decompress(raw):
             "消息内容是 zstd 压缩的，需要 zstandard 依赖（pip install zstandard）"
         ) from e
     try:
+        if max_bytes is not None:
+            # 单次 decompress 的 max_output_size 对帧头自带长度的消息不生效。
+            with zstandard.ZstdDecompressor().stream_reader(raw, read_across_frames=True) as reader:
+                return reader.read(max_bytes + 1)
         return zstandard.ZstdDecompressor().decompress(raw)
     except Exception as e:  # noqa: BLE001
         log.debug("zstd 解压失败（%d 字节）: %s", len(raw), e)
         return None
 
 
-def _text_of(raw):
+def _text_of(raw, *, max_bytes: int | None = None):
     """把 message_content 还原成文本：解压 → UTF-8 → 去掉开头的发送者前缀。"""
     if raw is None:
         return None
     data = raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode("utf-8", "replace")
-    data = _decompress(bytes(data))
+    if max_bytes is not None and len(data) > max_bytes:
+        raise ValueError("合并转发原文过大")
+    data = _decompress(bytes(data), max_bytes=max_bytes)
     if data is None:
         return None
+    if max_bytes is not None and len(data) > max_bytes:
+        raise ValueError("合并转发原文过大")
     text = data.decode("utf-8", "replace")
     return _TALKER_RE.sub("", text, count=1)
 
@@ -718,39 +729,47 @@ class WxStore:
 
     # ---------- 消息 ----------
 
-    def messages(self, username: str, after_local_id: int = 0, limit: int = 50):
-        """取某会话里 local_id 大于游标的消息，按 local_id 升序。"""
-        table = self.table_for(username)
-        con = self._con("message_0.db")
-        try:
-            has = con.execute(
+    @staticmethod
+    def _has_message_table(con: sqlite3.Connection, table: str) -> bool:
+        return (
+            con.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
             ).fetchone()
-            if not has:
+            is not None
+        )
+
+    def _read_messages(self, username: str, clause: LiteralString, params: tuple) -> list[dict]:
+        """查询条件由调用方固定，游标、行数和服务端号只走参数绑定。"""
+        table = self.table_for(username)
+        with closing(self._con("message_0.db")) as con:
+            if not self._has_message_table(con, table):
                 return []
-            names = {r[0]: r[1] for r in con.execute("SELECT rowid, user_name FROM Name2Id")}
+            # 按 rowid 只查命中消息的发言人；映射暂缺也不能丢消息。
             rows = con.execute(
-                f"SELECT local_id, server_id, local_type, real_sender_id, create_time, message_content "
-                f'FROM "{table}" WHERE local_id > ? ORDER BY local_id ASC LIMIT ?',
-                (after_local_id, limit),
-            ).fetchall()
-            out = []
-            for local_id, server_id, local_type, sender_id, create_time, content in rows:
-                sender = names.get(sender_id, "")
-                out.append(
-                    payload_of(
-                        local_id=local_id,
-                        server_id=server_id,
-                        local_type=local_type,
-                        sender=sender,
-                        create_time=create_time,
-                        body=_text_of(content),
-                        my_wxid=self.my_wxid,
-                    )
+                "SELECT m.local_id, m.server_id, m.local_type, n.user_name, m.create_time, m.message_content "
+                f'FROM "{table}" m LEFT JOIN Name2Id n ON n.rowid = m.real_sender_id {clause}',
+                params,
+            )
+            return [
+                payload_of(
+                    local_id=local_id,
+                    server_id=server_id,
+                    local_type=local_type,
+                    sender=sender or "",
+                    create_time=create_time,
+                    body=_text_of(content),
+                    my_wxid=self.my_wxid,
                 )
-            return out
-        finally:
-            con.close()
+                for local_id, server_id, local_type, sender, create_time, content in rows
+            ]
+
+    def messages(self, username: str, after_local_id: int = 0, limit: int = 50):
+        """取某会话里 local_id 大于游标的消息，按 local_id 升序。"""
+        return self._read_messages(
+            username,
+            "WHERE m.local_id > ? ORDER BY m.local_id ASC LIMIT ?",
+            (after_local_id, limit),
+        )
 
     def message_by_server(self, username: str, server_id: str):
         """按服务端号取一条消息（引用回查用），取不到返回 ``None``。
@@ -762,75 +781,51 @@ class WxStore:
         sid = str(server_id or "").strip()
         if not sid:
             return None
-        table = self.table_for(username)
-        con = self._con("message_0.db")
         try:
-            has = con.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
-            ).fetchone()
-            if not has:
-                return None
-            row = con.execute(
-                f"SELECT local_id, server_id, local_type, real_sender_id, create_time, message_content "
-                f'FROM "{table}" WHERE CAST(server_id AS TEXT) = ? LIMIT 1',
-                (sid,),
-            ).fetchone()
-            if row is None:
-                return None
-            local_id, server, local_type, sender_id, create_time, content = row
-            names = {r[0]: r[1] for r in con.execute("SELECT rowid, user_name FROM Name2Id")}
-            return payload_of(
-                local_id=local_id,
-                server_id=server,
-                local_type=local_type,
-                sender=names.get(sender_id, ""),
-                create_time=create_time,
-                body=_text_of(content),
-                my_wxid=self.my_wxid,
+            rows = self._read_messages(
+                username, "WHERE CAST(m.server_id AS TEXT) = ? LIMIT 1", (sid,)
             )
+            return rows[0] if rows else None
         except sqlite3.Error as e:
             log.debug("按服务端号回查消息失败：%s", e)
             return None
-        finally:
-            con.close()
 
-    def recent_messages(self, username: str, limit: int = 20):
+    def forward_items(self, username: str, local_id: int) -> list[tuple[str, str]]:
+        """按会话和行号取合并转发原文，不能从已经裁剪过的卡片摘要还原。"""
+        if not username or not 0 < local_id < 1 << 63:
+            return []
+        table = self.table_for(username)
+        with closing(self._con("message_0.db")) as con:
+            if not self._has_message_table(con, table):
+                return []
+            cap = wx_appmsg.MAX_FORWARD_BYTES
+            row = con.execute(
+                f'SELECT local_type, substr(CAST(message_content AS BLOB), 1, ?) FROM "{table}" '
+                "WHERE local_id = ? AND local_type IN (?, ?)",
+                (cap + 1, local_id, BASE_APPMSG, BASE_APPMSG | (APP_MERGED << 32)),
+            ).fetchone()
+        if not row:
+            return []
+        return wx_appmsg.parse_forward_items(row[0] >> 32, _text_of(row[1], max_bytes=cap) or "")
+
+    def recent_messages(
+        self, username: str, limit: int = 20, *, before_local_id: int | None = None
+    ):
         """取某会话最近的 limit 条消息，按 local_id 升序返回。
 
         与 :meth:`messages` 的区别是取「最新的一段」而不是「最早的一段」，
-        供 bridge 重启后回填上下文使用。
+        指定 before_local_id 时只取游标行之前的数据，不含游标行。
         """
-        table = self.table_for(username)
-        con = self._con("message_0.db")
-        try:
-            has = con.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
-            ).fetchone()
-            if not has:
-                return []
-            names = {r[0]: r[1] for r in con.execute("SELECT rowid, user_name FROM Name2Id")}
-            rows = con.execute(
-                f"SELECT local_id, server_id, local_type, real_sender_id, create_time, message_content "
-                f'FROM "{table}" ORDER BY local_id DESC LIMIT ?',
-                (limit,),
-            ).fetchall()
-            out = []
-            for local_id, server_id, local_type, sender_id, create_time, content in reversed(rows):
-                sender = names.get(sender_id, "")
-                out.append(
-                    payload_of(
-                        local_id=local_id,
-                        server_id=server_id,
-                        local_type=local_type,
-                        sender=sender,
-                        create_time=create_time,
-                        body=_text_of(content),
-                        my_wxid=self.my_wxid,
-                    )
-                )
-            return out
-        finally:
-            con.close()
+        if before_local_id is None:
+            rows = self._read_messages(username, "ORDER BY m.local_id DESC LIMIT ?", (limit,))
+        else:
+            rows = self._read_messages(
+                username,
+                "WHERE m.local_id < ? ORDER BY m.local_id DESC LIMIT ?",
+                (before_local_id, limit),
+            )
+        rows.reverse()
+        return rows
 
     def image_path(self, msg_md5: str):
         """图片消息的 md5 对应的本地文件名（仅用于定位 .dat，文件本体是加密的）。"""
@@ -953,51 +948,30 @@ class WxStore:
         """
         return bool(self.image_key)
 
-    def _plain_image(self, main: str):
-        """主文件取不到像素时，去旁边找一份能直接看的明文副本。
-
-        微信把同一张图存了好几份：``<md5>_h.dat`` 是高清原图（明文 JPEG/PNG），
-        ``<md5>_t.dat`` 是缩略图，预览还可能落在 cache 树的
-        ``Message/<会话目录>/Bubble/<md5>_b.dat``。这些副本用同一把密钥就能解，
-        主文件（``wxgf`` 这类容器）反而需要专门的解码器。
-
-        返回 ``(路径, 解码结果)``；一份都解不出来时返回 None。
-        """
-        for cand in self._image_variants(main):
-            try:
-                img = wx_image.decode_file(cand, self.image_key, self._ensure_xor_key())
-            except (wx_image.ImageDecodeError, WxStoreError) as e:
-                log.debug("副本 %s 解不开：%s", os.path.basename(cand), e)
-                continue
-            if img.ext in self._PLAIN_IMAGE_EXTS:
-                return cand, img
-        return None
-
-    def _high_quality(self, main: str):
-        """主文件旁边的 ``_h.dat``（原图）解得出来就返回 ``(路径, 解码结果)``，否则 None。"""
-        stem = main[: -len(".dat")] if main.lower().endswith(".dat") else main
-        high = f"{stem}_h.dat"
-        if not os.path.isfile(high):
-            return None
-        try:
-            img = wx_image.decode_file(high, self.image_key, self._ensure_xor_key())
-        except (wx_image.ImageDecodeError, WxStoreError) as e:
-            log.debug("原图 %s 解不开：%s", os.path.basename(high), e)
-            return None
-        return (high, img) if img.ext in self._PLAIN_IMAGE_EXTS else None
-
-    def _image_variants(self, main: str) -> list[str]:
-        """主文件旁边可能存在的明文副本，按画质从高到低排。"""
-        stem = main[: -len(".dat")] if main.lower().endswith(".dat") else main
-        out: list[str] = []
-        high = f"{stem}_h.dat"
-        if os.path.isfile(high):
-            out.append(high)
-        out.extend(self._cache_previews(stem))
+    def _image_variants(self, src: str):
+        """按高清、主图、气泡预览、缩略图取件；前两者可用时无需遍历预览目录。"""
+        # 按资源 md5 查找时也可能只命中 _h.dat 或 _t.dat。
+        stem = re.sub(r"(?:_[ht])?\.dat$", "", src, flags=re.IGNORECASE)
+        for path in (f"{stem}_h.dat", f"{stem}.dat"):
+            if os.path.isfile(path):
+                yield path
+        yield from self._cache_previews(stem)
         thumb = f"{stem}_t.dat"
         if os.path.isfile(thumb):
-            out.append(thumb)
-        return out
+            yield thumb
+
+    def _cache_image(self, path: str, img: wx_image.DecodedImage) -> str:
+        """缓存按账号和源文件区分。只在完整写入后发布，避免并发取到半张图。"""
+        ext = img.ext
+        if img.ext == "wxgf":
+            # 微信可能在同一路径补齐码流。解码器未报错也不能证明此前的帧完整。
+            digest = hashlib.blake2s(img.data, digest_size=12).hexdigest()
+            ext = f"{digest}.png"
+        out = Path(self._image_dir) / f"{os.path.basename(path)}.{ext}"
+        if out.is_file() and out.stat().st_size:
+            return str(out)
+        data = wxgf.still_png(img.data) if img.ext == "wxgf" else img.data
+        return wx_image.write_cache(out, data)
 
     def _cache_previews(self, stem: str) -> list[str]:
         """cache 树里的预览图。
@@ -1106,12 +1080,8 @@ class WxStore:
     def extract_image(self, msg_md5: str, local_id: int = 0, *, talker: str = "") -> str | None:
         """把一条图片消息还原成可读文件，返回落地路径；失败返回 None。
 
-        解出来的图片放在工作目录的 `images/` 下，按 md5 命名并缓存：同一张图
-        只解一次。密钥缺失时返回 None 而不是抛错——图片解不出来不该让整条消息
-        处理失败，上层会退回占位符。
-
-        主文件是 ``wxgf``（微信私有的 HEVC 容器）时像素取不到，改用旁边的明文
-        副本，见 :meth:`_plain_image`。
+        每次重新检查是否有更高清的副本。单帧 wxgf 解成 PNG 后复用缓存，
+        某一份不可读时继续尝试同图的其他副本。
         """
         if not self.image_ready():
             return None
@@ -1128,31 +1098,15 @@ class WxStore:
                 e,
             )
             return None
-        # 主文件通常是中图（约原图十分之一）；`_h.dat` 在就是原图，优先用它
-        high = self._high_quality(src)
-        if high is not None:
-            src, img = high
-        else:
+        for path in self._image_variants(src):
             try:
-                xor_key = self._ensure_xor_key()
-                img = wx_image.decode_file(src, self.image_key, xor_key)
-            except (wx_image.ImageDecodeError, WxStoreError) as e:
-                log.warning("图片解码失败（md5=%s）：%s", msg_md5, e)
-                return None
-        if img.ext not in self._PLAIN_IMAGE_EXTS:
-            container = img.ext
-            found = self._plain_image(src)
-            if found is None:
-                log.warning("图片主文件是 %s、旁边没有可读副本（md5=%s）", container, msg_md5)
-                return None
-            src, img = found
-            log.info("图片主文件是 %s，改用旁边的明文副本 %s", container, os.path.basename(src))
-        os.makedirs(self._image_dir, exist_ok=True)
-        out = os.path.join(self._image_dir, f"{os.path.basename(src)}.{img.ext}")
-        if not os.path.isfile(out):
-            with open(out, "wb") as fh:
-                fh.write(img.data)
-        return out
+                img = wx_image.decode_file(path, self.image_key, self._ensure_xor_key())
+                if img.ext in self._PLAIN_IMAGE_EXTS or img.ext == "wxgf":
+                    return self._cache_image(path, img)
+            except (wx_image.ImageDecodeError, wxgf.DecodeError, WxStoreError, OSError) as exc:
+                log.warning("图片 %s 取件失败，尝试其他副本：%s", os.path.basename(path), exc)
+        log.warning("没有可用的图片副本（md5=%s）", msg_md5)
+        return None
 
 
 def open_store(

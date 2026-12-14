@@ -1,5 +1,7 @@
 """富消息（公众号、B 站、小程序、文件、聊天记录……）解析。"""
 
+import pytest
+
 from flandora import wx_appmsg, wx_store
 
 
@@ -71,6 +73,48 @@ def test_file_card_shows_name_and_size():
 def test_chat_record_expands_to_speaker_lines():
     card = wx_appmsg.parse_appmsg(19, RECORD)
     assert card.lines == ("甲: 你好", "乙: [图片]", "乙: [文件] a.pdf")
+    assert wx_appmsg.parse_forward_items(19, RECORD) == [
+        ("甲", "你好"),
+        ("乙", "[图片]"),
+        ("乙", "[文件] a.pdf"),
+    ]
+
+
+def test_forward_items_keep_original_text_but_card_stays_compact():
+    body = "\n开头  两个空格\n" + "长" * 320 + "\n结尾\n"
+    item = (
+        f'<dataitem datatype="1"><sourcename>甲</sourcename><datadesc>{body}</datadesc></dataitem>'
+    )
+    xml = _app(
+        "<type>19</type><recorditem><![CDATA[<recordinfo><datalist>"
+        + item * 31
+        + "</datalist></recordinfo>]]></recorditem>"
+    )
+    assert wx_appmsg.parse_forward_items(0, xml) == [("甲", body)] * 31
+    summary = wx_appmsg.parse_appmsg(19, xml).lines
+    assert len(summary) == 31 and summary[-1] == "……另有 1 条"
+    assert summary[0] == "甲: " + ("开头 两个空格 " + "长" * 320)[:300] + "…"
+
+
+def test_forward_does_not_flatten_nested_records_or_expose_note_markup():
+    xml = _app(
+        "<type>19</type><recorditem><![CDATA[<recordinfo><datalist>"
+        '<dataitem datatype="17"><datatitle>子记录</datatitle><datalist>'
+        '<dataitem datatype="1"><datadesc>子记录正文</datadesc></dataitem></datalist></dataitem>'
+        '<dataitem datatype="1" htmlid="WeNoteHtmlFile"><datadesc>html</datadesc></dataitem>'
+        "</datalist></recordinfo>]]></recorditem>"
+    )
+    assert wx_appmsg.parse_forward_items(19, xml) == [("", "[聊天记录] 子记录")]
+    assert not wx_appmsg.parse_forward_items(19, xml.replace("<type>19", "<type>24"))
+    assert not wx_appmsg.parse_forward_items(
+        19, xml.replace("<recordinfo>", "<!DOCTYPE x><recordinfo>")
+    )
+
+
+def test_forward_refuses_too_many_items_instead_of_returning_a_partial_list(monkeypatch):
+    monkeypatch.setattr(wx_appmsg, "MAX_FORWARD_ITEMS", 2)
+    with pytest.raises(ValueError, match="条数"):
+        wx_appmsg.parse_forward_items(19, RECORD)
 
 
 def test_xml_with_entities_is_refused():

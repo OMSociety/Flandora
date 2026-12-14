@@ -1,21 +1,22 @@
-"""图片取件：主文件是 wxgf 时改用旁边的明文副本。
+"""用合成的账号目录验证普通图片清晰度优先级、解码缓存与失败回退。"""
 
-微信把一张图存好几份：主文件可能是 HEVC 容器（`wxgf`），高清原图 `_h`、cache 里的
-预览 `_b`、缩略图 `_t` 才是普通图片。这里造一棵假账号目录，验证挑副本的优先顺序、
-以及没有副本时退回占位符（返回 None）。
-"""
-
+import io
 import logging
 import os
 import sqlite3
 import struct
+import subprocess
 import sys
+from pathlib import Path
+
+import pytest
+from PIL import Image
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from flandora import wx_store  # noqa: E402
+from flandora import wx_store, wxgf  # noqa: E402
 
 AES_KEY = b"0123456789abcdef"  # 16 字节 ASCII，与真实密钥同形
 XOR_KEY = 0x87
@@ -135,7 +136,84 @@ def _extracted_bytes(path: str | None) -> bytes:
         return fh.read()
 
 
-def test_wxgf_main_falls_back_to_the_high_quality_copy(tmp_path):
+def _still(width=7, height=5, extra=0):
+    head = b"wxgf\x13\x00\x02" + struct.pack(">HHH", width, height, extra)
+    return head + b"\x00\x00\x00\x40" + bytes(64) + b"\x00\x00\x00\x01\x40\x01sample"
+
+
+@pytest.fixture
+def decoder(monkeypatch):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs["input"]))
+        return subprocess.CompletedProcess(command, 0, run.output, b"")
+
+    image = Image.new("RGB", (8, 6), "blue")
+    image.putpixel((0, 0), (255, 0, 0))
+    buf = io.BytesIO()
+    image.save(buf, "PNG")
+    run.output = buf.getvalue()
+    run.calls = calls
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(wxgf, "ffmpeg_path", lambda: Path(__file__))
+    return run
+
+
+@pytest.mark.parametrize("size", [(8, 6), (7, 5)])
+def test_still_wins_over_preview_and_is_cached_until_original_arrives(tmp_path, decoder, size):
+    root = _account(tmp_path)
+    _write(_main_path(root), _make_dat(_still(*size)))
+    _write(_preview_path(root), _make_dat(PREVIEW))
+    store = _store(root)
+    out = store.extract_image(MD5)
+    assert out and out.endswith(".png")
+    with Image.open(out) as im:
+        assert im.size == size and im.getpixel((0, 0)) == (255, 0, 0)
+    assert store.extract_image(MD5) == out
+    _write(_sibling(root, "_h.dat"), _make_dat(JPEG))
+    assert _extracted_bytes(store.extract_image(MD5)) == JPEG
+    ((cmd, stream),) = decoder.calls
+    assert stream == b"\x00\x00\x00\x01\x40\x01sample"
+    assert cmd[cmd.index("-frames:v") + 1] == "1"
+    assert cmd.index("-max_pixels") < cmd.index("-i")
+    assert cmd[cmd.index("-err_detect") + 1] == "explode"
+
+
+def test_completed_stream_does_not_reuse_a_partial_frame(tmp_path, decoder):
+    root = _account(tmp_path)
+    store = _store(root)
+    _write(_main_path(root), _make_dat(_still()[:-2]))
+    partial = store.extract_image(MD5)
+    _write(_main_path(root), _make_dat(_still()))
+    complete = store.extract_image(MD5)
+    assert partial and complete and partial != complete
+    assert len(decoder.calls) == 2
+
+
+@pytest.mark.parametrize("payload", [_still(0), _still(60000, 60000), _still(extra=1), b"broken"])
+def test_unusable_main_uses_preview_without_starting_decoder(tmp_path, decoder, payload):
+    root = _account(tmp_path)
+    _write(_main_path(root), _make_dat(payload))
+    _write(_preview_path(root), _make_dat(PREVIEW))
+    assert _extracted_bytes(_store(root).extract_image(MD5)) == PREVIEW
+    assert not decoder.calls
+
+
+@pytest.mark.parametrize("failure", ["wrong_size", "truncated", "missing_exe"])
+def test_bad_decode_falls_back_without_poisoning_cache(tmp_path, decoder, failure, monkeypatch):
+    root = _account(tmp_path)
+    _write(_main_path(root), _make_dat(_still(4 if failure == "wrong_size" else 7)))
+    _write(_preview_path(root), _make_dat(PREVIEW))
+    if failure == "truncated":
+        decoder.output = decoder.output[:-20]
+    elif failure == "missing_exe":
+        monkeypatch.setattr(wxgf, "ffmpeg_path", lambda: tmp_path / "missing.exe")
+    assert _extracted_bytes(_store(root).extract_image(MD5)) == PREVIEW
+    assert not list((tmp_path / "images").glob("*.png"))
+
+
+def test_high_quality_copy_wins_over_wxgf(tmp_path):
     root = _account(tmp_path)
     _write(_main_path(root), _make_dat(WXGF))
     _write(_sibling(root, "_h.dat"), _make_dat(JPEG))

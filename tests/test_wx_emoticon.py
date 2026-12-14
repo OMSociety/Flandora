@@ -15,7 +15,7 @@ from PIL import Image
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from flandora import wx_emoticon  # noqa: E402
+from flandora import wx_emoticon, wxgf  # noqa: E402
 
 WXID = "wxid_c77x9dap1anl22"
 MD5 = "ca2b1e3ba6f378481c9753f55428d6dd"
@@ -57,20 +57,20 @@ def _wxgf(width: int, height: int, extra: int, kind: int, version: int = 2) -> b
     head += struct.pack(">H", width) + struct.pack(">H", height) + struct.pack(">H", extra)
     kind_at = 15 if version == 0 else 16
     head += b"\x00" * (kind_at - len(head)) + bytes([kind])
-    return bytes(head) + wx_emoticon.HEVC_START + b"\x40\x01\x0c\x01"
+    return bytes(head) + wxgf.HEVC_START + b"\x40\x01\x0c\x01"
 
 
 def test_parse_wxgf_reads_the_header_fields():
-    info = wx_emoticon.parse_wxgf(_wxgf(240, 240, 6, 0x81))
+    info = wxgf.parse(_wxgf(240, 240, 6, 0x81))
     assert info["width"] == 240
     assert info["height"] == 240
     assert info["frames"] == 7
     assert info["kind"] == 0x81
-    assert info["hevc"].startswith(wx_emoticon.HEVC_START)
+    assert info["hevc"].startswith(wxgf.HEVC_START)
 
 
 def test_parse_wxgf_uses_the_version_0_type_offset():
-    info = wx_emoticon.parse_wxgf(_wxgf(120, 90, 0, 0x40, version=0))
+    info = wxgf.parse(_wxgf(120, 90, 0, 0x40, version=0))
     assert info["kind"] == 0x40
     assert info["frames"] == 1
 
@@ -79,7 +79,7 @@ def test_parse_wxgf_refuses_an_unknown_layout():
     data = bytearray(_wxgf(240, 240, 0, 0x40))
     data[6] = 9
     with pytest.raises(wx_emoticon.EmoticonError):
-        wx_emoticon.parse_wxgf(bytes(data))
+        wx_emoticon.to_image_bytes(bytes(data))
 
 
 def test_to_image_bytes_passes_a_png_through():
@@ -167,10 +167,34 @@ def test_image_for_passes_a_plaintext_cache_through(tmp_path, monkeypatch):
     path = wx_emoticon.image_for(MD5, cache_dir=str(out))
     assert path == str(out / f"{MD5}.png")
     assert Path(path).read_bytes().startswith(b"\x89PNG")
+    # 首次创建的缓存也应当可复用，即使微信侧的源文件已不在。
+    monkeypatch.setattr(wx_emoticon, "find_cache", lambda name, root=None: None)
+    assert wx_emoticon.image_for(MD5, cache_dir=str(out)) == path
+
+
+def test_image_for_reports_publish_failure_without_exposing_partial_file(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.write_bytes(b"GIF89a" + bytes(32))
+    out = tmp_path / "out"
+    out.mkdir()
+    marker = out / wx_emoticon.CACHE_MARKER
+    marker.write_text(str(wx_emoticon.CACHE_REVISION))
+    monkeypatch.setattr(wx_emoticon, "find_cache", lambda name, root=None: source)
+    monkeypatch.setattr(wx_emoticon.wx_image_key, "current_wxid", lambda root=None: WXID)
+
+    def busy(pending, target):
+        assert pending.parent == out and pending.read_bytes() == source.read_bytes()
+        assert target == out / f"{MD5}.gif" and not target.exists()
+        raise PermissionError("busy")
+
+    monkeypatch.setattr(Path, "replace", busy)
+    with pytest.raises(wx_emoticon.EmoticonError, match="缓存"):
+        wx_emoticon.image_for(MD5, cache_dir=str(out))
+    assert list(out.iterdir()) == [marker]
 
 
 def test_decode_hevc_says_which_file_is_missing(monkeypatch, tmp_path):
-    monkeypatch.setattr(wx_emoticon, "ffmpeg_path", lambda: tmp_path / "nope" / "ffmpeg.exe")
+    monkeypatch.setattr(wxgf, "ffmpeg_path", lambda: tmp_path / "nope" / "ffmpeg.exe")
     with pytest.raises(wx_emoticon.EmoticonError, match="tools.{1,2}ffmpeg"):
         wx_emoticon.decode_hevc(b"\x00" * 64)
 
@@ -178,9 +202,9 @@ def test_decode_hevc_says_which_file_is_missing(monkeypatch, tmp_path):
 def test_decode_hevc_reports_the_decoder_error(monkeypatch, tmp_path):
     exe = tmp_path / "ffmpeg.exe"
     exe.write_bytes(b"stub")
-    monkeypatch.setattr(wx_emoticon, "ffmpeg_path", lambda: exe)
+    monkeypatch.setattr(wxgf, "ffmpeg_path", lambda: exe)
     monkeypatch.setattr(
-        wx_emoticon.subprocess,
+        wxgf.subprocess,
         "run",
         lambda *a, **k: subprocess.CompletedProcess(a[0], 1, b"", b"bad stream\n"),
     )
@@ -196,9 +220,9 @@ def test_decode_hevc_splits_png_frames_from_one_pipe(monkeypatch, tmp_path):
     second = io.BytesIO()
     Image.new("RGB", (8, 6), (30, 20, 10)).save(second, format="PNG")
     payload = first.getvalue() + second.getvalue()
-    monkeypatch.setattr(wx_emoticon, "ffmpeg_path", lambda: exe)
+    monkeypatch.setattr(wxgf, "ffmpeg_path", lambda: exe)
     monkeypatch.setattr(
-        wx_emoticon.subprocess,
+        wxgf.subprocess,
         "run",
         lambda *a, **k: subprocess.CompletedProcess(a[0], 0, payload, b""),
     )
@@ -214,8 +238,8 @@ def test_decode_hevc_reports_a_timeout(monkeypatch, tmp_path):
     def fake_run(*args, **kwargs):
         raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout"))
 
-    monkeypatch.setattr(wx_emoticon, "ffmpeg_path", lambda: exe)
-    monkeypatch.setattr(wx_emoticon.subprocess, "run", fake_run)
+    monkeypatch.setattr(wxgf, "ffmpeg_path", lambda: exe)
+    monkeypatch.setattr(wxgf.subprocess, "run", fake_run)
     with pytest.raises(wx_emoticon.EmoticonError, match="秒"):
         wx_emoticon.decode_hevc(b"\x00" * 64)
 
@@ -230,8 +254,8 @@ def test_decode_gif_asks_ffmpeg_for_a_gif_with_the_source_timing(monkeypatch, tm
         seen.append(command)
         return subprocess.CompletedProcess(command, 0, b"GIF89a" + b"\x00" * 16, b"")
 
-    monkeypatch.setattr(wx_emoticon, "ffmpeg_path", lambda: exe)
-    monkeypatch.setattr(wx_emoticon.subprocess, "run", fake_run)
+    monkeypatch.setattr(wxgf, "ffmpeg_path", lambda: exe)
+    monkeypatch.setattr(wxgf.subprocess, "run", fake_run)
     blob = wx_emoticon.decode_gif(b"\x00" * 64)
     assert blob.startswith(b"GIF89a")
     assert seen[0][-7:] == [
@@ -249,9 +273,9 @@ def test_decode_gif_asks_ffmpeg_for_a_gif_with_the_source_timing(monkeypatch, tm
 def test_decode_gif_says_when_ffmpeg_output_is_not_a_gif(monkeypatch, tmp_path):
     exe = tmp_path / "ffmpeg.exe"
     exe.write_bytes(b"stub")
-    monkeypatch.setattr(wx_emoticon, "ffmpeg_path", lambda: exe)
+    monkeypatch.setattr(wxgf, "ffmpeg_path", lambda: exe)
     monkeypatch.setattr(
-        wx_emoticon.subprocess,
+        wxgf.subprocess,
         "run",
         lambda *a, **k: subprocess.CompletedProcess(a[0], 0, b"\x89PNG", b""),
     )

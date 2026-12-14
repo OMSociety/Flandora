@@ -19,30 +19,23 @@ import io
 import logging
 import os
 import re
-import struct
-import subprocess
-import sys
 import threading
 from pathlib import Path
 
 from PIL import Image
 
-from . import wechat_account, wx_image_key
+from . import wechat_account, wx_image, wx_image_key, wxgf
 from .wx_crypto import aes_cbc_decrypt
 
 log = logging.getLogger("flandora")
 
 SUFFIX = "EMOTICON"
 RE_DECIMAL = re.compile(rb"(?<!\d)\d{8,12}(?!\d)")
-HEVC_START = b"\x00\x00\x00\x01\x40\x01"
 MAGICS = (b"\x89PNG", b"GIF8", b"\xff\xd8", b"RIFF", b"wxgf")
 CACHE_SUBDIR = "cache"
 CACHE_KINDS = ("Emoticon", "HttpResource")
 BUSINESS_SUBDIR = os.path.join("business", "emoticon")
 
-# 解一帧表情的 HEVC 走这一步；随包的 ffmpeg 是 LGPL 构建，只做解码与图片输出
-FFMPEG_RELATIVE = os.path.join("tools", "ffmpeg", "ffmpeg.exe")
-DECODE_TIMEOUT = 20.0
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 # 多帧合成 GIF 的调色板参数：stats_mode=diff 让调色板侧重帧间差异，
@@ -58,6 +51,7 @@ _SCAN_THREAD: threading.Thread | None = None
 # 解码结果缓存的格式版本：合成方式改变后旧结果不能再用，靠这个标记整批作废
 CACHE_REVISION = 2
 CACHE_MARKER = ".revision"
+_CACHE_LOCK = threading.Lock()
 CACHED_NAME = re.compile(r"^[0-9a-f]{32}\.(?:gif|png|jpg|webp)$")
 
 
@@ -235,40 +229,6 @@ def start_seed_scan(sample: Path, wxid: str) -> bool:
     return True
 
 
-def parse_wxgf(plain: bytes) -> dict:
-    """拆 wxgf 头：画布宽高、帧数、类型与 HEVC 起点。"""
-    if not plain.startswith(b"wxgf") or len(plain) < 20:
-        raise EmoticonError("不是 wxgf 容器")
-    version = plain[6]
-    if version not in (0, 2):
-        raise EmoticonError(f"未知的 wxgf 布局版本 {version}")
-    width = struct.unpack_from(">H", plain, 7)[0]
-    height = struct.unpack_from(">H", plain, 9)[0]
-    extra = struct.unpack_from(">H", plain, 11)[0]
-    kind_at = 15 if version == 0 else 16
-    kind = plain[kind_at]
-    start = plain.find(HEVC_START)
-    if start < 0:
-        raise EmoticonError("wxgf 里没有 HEVC 数据")
-    return {
-        "width": width,
-        "height": height,
-        "frames": extra + 1,
-        "kind": kind,
-        "hevc": plain[start:],
-    }
-
-
-def ffmpeg_path() -> Path:
-    """随包 ffmpeg 的位置：冻结后在 exe 同级的 tools\\ffmpeg，源码时在仓库根。"""
-    root = (
-        Path(sys.executable).resolve().parent
-        if getattr(sys, "frozen", False)
-        else Path(__file__).resolve().parent.parent
-    )
-    return root / "tools" / "ffmpeg" / "ffmpeg.exe"
-
-
 def _png_frames(blob: bytes) -> list:
     """按 PNG 签名切出 ffmpeg 吐回来的帧序列。"""
     starts = [i for i in range(len(blob)) if blob.startswith(PNG_MAGIC, i)]
@@ -282,35 +242,10 @@ def _png_frames(blob: bytes) -> list:
 
 
 def _run_ffmpeg(hevc: bytes, args: list[str]) -> bytes:
-    """把 HEVC 裸码流喂给随包的 ffmpeg，返回它在标准输出里给出的字节。"""
-    exe = ffmpeg_path()
-    if not exe.is_file():
-        raise EmoticonError(
-            f"缺 {FFMPEG_RELATIVE}（表情解码要用它）：重新解压发布包即可，或者把它放回这个位置"
-        )
-    command = [
-        str(exe),
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "hevc",
-        "-i",
-        "pipe:0",
-        *args,
-    ]
     try:
-        done = subprocess.run(
-            command, input=hevc, capture_output=True, timeout=DECODE_TIMEOUT, check=False
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise EmoticonError(f"HEVC 解码超过 {DECODE_TIMEOUT:g} 秒还没结束") from exc
-    except OSError as exc:
-        raise EmoticonError(f"起不了 ffmpeg：{exc}") from exc
-    if done.returncode != 0:
-        reason = done.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise EmoticonError(f"HEVC 解码失败：{reason[-1] if reason else done.returncode}")
-    return done.stdout
+        return wxgf.run_ffmpeg(hevc, args)
+    except wxgf.DecodeError as exc:
+        raise EmoticonError(str(exc)) from exc
 
 
 def decode_hevc(hevc: bytes) -> list:
@@ -345,7 +280,10 @@ def to_image_bytes(plain: bytes) -> tuple[bytes, str]:
         return plain, ext
     if plain.startswith(b"RIFF"):
         return plain, "webp"
-    info = parse_wxgf(plain)
+    try:
+        info = wxgf.parse(plain)
+    except wxgf.DecodeError as exc:
+        raise EmoticonError(str(exc)) from exc
     if info["frames"] > 1:
         return decode_gif(info["hevc"]), "gif"
     frames = decode_hevc(info["hevc"])
@@ -364,27 +302,20 @@ def retire_stale_cache(target_dir: Path) -> None:
     只删本模块按 md5 命名的那些文件，目录里的其他东西不碰。
     """
     marker = target_dir / CACHE_MARKER
-    if not target_dir.is_dir():
-        return
     try:
         current = marker.read_text(encoding="ascii").strip()
-    except OSError:
+    except (FileNotFoundError, UnicodeDecodeError):
         current = ""
     if current == str(CACHE_REVISION):
         return
     removed = 0
-    try:
-        for item in target_dir.iterdir():
-            if item.is_file() and CACHED_NAME.match(item.name):
-                try:
-                    item.unlink()
-                    removed += 1
-                except OSError:
-                    continue
-        marker.write_text(f"{CACHE_REVISION}\n", encoding="ascii")
-    except OSError as exc:
-        log.warning("[表情] 清理旧版本解码缓存失败：%s", exc)
-        return
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for item in target_dir.iterdir():
+        if item.is_file() and CACHED_NAME.fullmatch(item.name):
+            item.unlink(missing_ok=True)
+            removed += 1
+    # 旧文件未清完时不能标记为当前版本，否则下次会复用旧结果。
+    marker.write_text(f"{CACHE_REVISION}\n", encoding="ascii")
     if removed:
         log.info("[表情] 解码方式有变，已清掉 %d 个旧的表情缓存", removed)
 
@@ -405,26 +336,30 @@ def image_for(
     from . import config
 
     name = (md5 or "").lower()
-    if len(name) != 32:
+    if not re.fullmatch(r"[0-9a-f]{32}", name):
         raise EmoticonError("消息里没有可用的表情 md5")
-    wxid = wx_image_key.current_wxid(root)
     target_dir = Path(cache_dir or os.path.join(config.data_dir(), "emoticon"))
-    retire_stale_cache(target_dir)
-    for ext in ("gif", "png", "jpg", "webp"):
-        cached = target_dir / f"{name}.{ext}"
-        if cached.is_file() and cached.stat().st_size > 0:
-            return str(cached)
-    source = find_cache(name, root)
-    if source is None:
-        raise EmoticonError("本地没有这个表情的缓存文件")
-    raw = source.read_bytes()
-    if looks_like_image(raw):
-        # 小表情（缩略图一类）在缓存里就是明文图片，没有加密外壳
-        data, ext = to_image_bytes(raw)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        out = target_dir / f"{name}.{ext}"
-        out.write_bytes(data)
-        return str(out)
+    try:
+        # 多个收件线程可能同时首次取件；仅串行初始化，不锁住解码或等待。
+        with _CACHE_LOCK:
+            retire_stale_cache(target_dir)
+        for ext in ("gif", "png", "jpg", "webp"):
+            cached = target_dir / f"{name}.{ext}"
+            if cached.is_file() and cached.stat().st_size > 0:
+                return str(cached)
+        source = find_cache(name, root)
+        if source is None:
+            raise EmoticonError("本地没有这个表情的缓存文件")
+        plain = source.read_bytes()
+        if not looks_like_image(plain):
+            plain = _decrypt_cached(plain, source, wx_image_key.current_wxid(root), wait)
+        data, ext = to_image_bytes(plain)
+        return wx_image.write_cache(target_dir / f"{name}.{ext}", data)
+    except OSError as exc:
+        raise EmoticonError(f"表情缓存读写失败：{exc}") from exc
+
+
+def _decrypt_cached(raw: bytes, source: Path, wxid: str, wait: float) -> bytes:
     seed = cached_seed(wxid)
     if seed is None:
         # 扫内存要几秒，放到后台；这条消息按 `wait` 等一会儿，等不到就先按占位文本上报
@@ -436,9 +371,4 @@ def image_for(
                 raise EmoticonError(f"等了 {wait:g} 秒还没扫到表情密钥")
         else:
             raise EmoticonError("表情密钥还在扫描")
-    plain = decrypt(raw, derive_key(seed, wxid))
-    data, ext = to_image_bytes(plain)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    out = target_dir / f"{name}.{ext}"
-    out.write_bytes(data)
-    return str(out)
+    return decrypt(raw, derive_key(seed, wxid))

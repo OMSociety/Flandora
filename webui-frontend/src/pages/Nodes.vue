@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { get } from '../api'
 import { currentStatus, refreshStatus, toast } from '../store'
 import { runtimeFacts } from './runtimeFacts'
@@ -28,8 +28,11 @@ const pendingRemove = ref(null)
 const loaded = ref(false)
 const loading = ref(false)
 const loadError = ref('')
+const revision = ref('')
+const conflict = ref(null)
+const discardOpen = ref(false)
 const { saving, saved, save: putSettings } = useSettingsSave()
-const { markDirty, clearDirty } = useDirtyGuard()
+const { markDirty, clearDirty, beginSave, finishSave } = useDirtyGuard()
 
 const self = computed(() => currentStatus.value?.self || {})
 const bridge = computed(() => runtimeFacts(currentStatus.value).bridge)
@@ -55,10 +58,13 @@ const rows = computed(() => {
     .map((node, index) => ({ node, index }))
     .filter(({ node }) => node.type === activeType.value)
     .map(({ node, index }) => {
-      const match = live[index] && live[index].type === node.type && live[index].name === node.name ? live[index] : null
+      const candidate = live[index]
+      const target = nodeTarget(node)
+      const match = candidate && candidate.type === node.type && candidate.name === node.name
+        && candidate.target === target && candidate.enabled === (node.enabled !== false) ? candidate : null
       const info = match ? stateInfo(match.state, node.enabled) : stateInfo('', node.enabled)
       return {
-        node, index, match, target: nodeTarget(node),
+        node, index, match, target,
         stateLabel: stale.value ? '待保存' : match?.state ? info.label : '待确认',
         tone: stale.value ? 'warn' : info.tone,
         connections: Number.isSafeInteger(match?.connections) && match.connections >= 0 ? match.connections : null,
@@ -71,8 +77,18 @@ function snapshotGeneral() {
   return Object.fromEntries(GENERAL_KEYS.map((key) => [key, general[key]]))
 }
 
-async function load() {
-  if (loading.value) return
+// 比较只列出常规字段与入口摘要，不把整份配置放进提示框。
+function summary(config, nodes) {
+  return [
+    `附件目录：${config.client_attachments || '未填写'}`,
+    `默认监听：${config.ob_server_host}:${config.ob_server_port}`,
+    `消息格式：${config.ob_message_format}，心跳：${config.ob_heartbeat_seconds} 秒`,
+    ...nodes.map(node => `${node.name} · ${typeMeta(node.type).tab} · ${nodeTarget(node)} · ${node.enabled === false ? '停用' : '启用'}`),
+  ]
+}
+
+async function load(discard = false) {
+  if (loading.value || saving.value) return false
   loading.value = true
   loadError.value = ''
   const res = await get('/api/config', true)
@@ -83,16 +99,36 @@ async function load() {
       || !Array.isArray(nodes) || nodes.some((node) => !node || typeof node !== 'object' || Array.isArray(node))) {
     loadError.value = data?.error || (res.ok ? '返回的节点配置格式不正确' : res.status ? `HTTP ${res.status}` : '无法连接桥接服务')
     toast('加载节点配置失败：' + loadError.value, 'error')
-    return
+    return false
   }
+  if (!res.etag) {
+    loadError.value = '未收到配置修订号，无法安全保存。请重新读取。'
+    return false
+  }
+  // 打开的编辑和删除弹窗按原索引操作，不能在背后替换列表。
+  if (!discard && (dirty.value || editing.value !== null || pendingRemove.value !== null)) {
+    conflict.value = res.etag !== revision.value ? summary({ ...DEFAULTS, ...data }, nodes) : null
+    return !conflict.value
+  }
+  conflict.value = null
+  revision.value = res.etag
   GENERAL_KEYS.forEach((key) => { general[key] = data[key] ?? DEFAULTS[key] })
   draft.value = nodes
   baseline.value = { general: snapshotGeneral(), networks: JSON.parse(JSON.stringify(draft.value)) }
   loaded.value = true
+  return true
+}
+
+function onVisibilityChange() {
+  if (!document.hidden && !discardOpen.value) load()
+}
+function discardAndReload() {
+  discardOpen.value = false
+  load(true)
 }
 
 async function save() {
-  if (!dirty.value || saving.value || loading.value || loadError.value) return
+  if (!dirty.value || saving.value || loading.value || loadError.value || conflict.value || !revision.value) return
   const port = Number(general.ob_server_port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     toast('请在通用设置中填写监听端口，范围为 1–65535', 'error')
@@ -112,10 +148,18 @@ async function save() {
     client_attachments: general.client_attachments,
     ob_networks: draft.value,
   }
-  if (await putSettings(payload)) {
-    baseline.value = { general: snapshotGeneral(), networks: JSON.parse(JSON.stringify(draft.value)) }
-    await load()
-    await refreshStatus(true)
+  beginSave()
+  let verified = false
+  try {
+    const ok = await putSettings(payload, { revision: revision.value, onConflict: () => load() })
+    if (ok) {
+      // 写入已确认。若回读失败，锁定表单供重试，不再把已提交的内容称为可放弃的草稿。
+      baseline.value = { general: snapshotGeneral(), networks: JSON.parse(JSON.stringify(draft.value)) }
+      verified = await load()
+      refreshStatus(true)
+    }
+  } finally {
+    finishSave(verified)
   }
 }
 
@@ -151,7 +195,11 @@ function confirmRemove() {
   pendingRemove.value = null
 }
 
-onMounted(load)
+onMounted(() => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  load()
+})
+onBeforeUnmount(() => document.removeEventListener('visibilitychange', onVisibilityChange))
 
 function onTabKey(e) {
   if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
@@ -173,10 +221,23 @@ function onTabKey(e) {
       <h3>无法读取节点配置</h3>
       <p>{{ loadError }}</p>
       <p class="hint">暂时无法编辑。请确认桥接服务正在运行后重试。</p>
-      <button class="btn btn-outline" @click="load"><AppIcon name="RefreshCw" :size="15" />重新读取</button>
+      <button class="btn btn-outline" @click="load()"><AppIcon name="RefreshCw" :size="15" />重新读取</button>
     </div>
 
-    <div v-else class="nodes-layout" :inert="saving || loading" :aria-busy="saving || loading">
+    <div v-else-if="conflict" class="banner conflict" role="alert">
+      <p>配置已在其他位置修改。草稿仍在，请比较后重新读取，再手动合并改动。</p>
+      <details>
+        <summary>比较配置</summary>
+        <div class="grid-2">
+          <div><strong>本页草稿</strong><p v-for="(line, i) in summary(general, draft)" :key="i">{{ line }}</p></div>
+          <div><strong>最新配置</strong><p v-for="(line, i) in conflict" :key="i">{{ line }}</p></div>
+        </div>
+        <p>仅列出常规字段和入口地址、启用状态。其他设置的变更也会阻止本次保存。</p>
+      </details>
+      <button class="btn btn-outline" :disabled="loading" @click="discardOpen = true">重新读取</button>
+    </div>
+
+    <div v-if="loaded" class="nodes-layout" :inert="saving || loading || !!loadError" :aria-busy="saving || loading">
       <aside class="nodes-side">
         <section class="card account-card" aria-labelledby="account-heading">
           <h3 id="account-heading" class="card-title"><AppIcon name="Activity" :size="17" />本机账号</h3>
@@ -209,7 +270,7 @@ function onTabKey(e) {
             <button v-if="activeType !== 'general'" class="btn btn-outline" @click="addNode(activeType)">
               <AppIcon name="Plus" :size="15" />新建 {{ activeMeta.tab }}
             </button>
-            <button class="btn save-btn" :disabled="!dirty || saving || loading" @click="save">
+            <button class="btn save-btn" :disabled="!dirty || saving || loading || !!conflict || !!loadError" @click="save">
               <AppIcon :name="saving || loading ? 'LoaderCircle' : saved && !dirty ? 'Check' : 'CheckCheck'" :size="16" />
               {{ saving ? '正在保存…' : loading ? '正在核对…' : saved && !dirty ? '已保存' : '保存' }}
             </button>
@@ -299,6 +360,10 @@ function onTabKey(e) {
 
     <NodeDialog :open="editing !== null" :node="editingNode" @dirty="dialogDirty = $event" @close="editing = null; editingNode = null" @save="applyEdit" />
     <ConfirmDialog
+      :open="discardOpen" title="放弃本页草稿？" message="重新读取会用最新配置替换本页所有改动。请先记下需要保留的值。"
+      danger confirm-text="放弃草稿并读取" @cancel="discardOpen = false" @confirm="discardAndReload"
+    />
+    <ConfirmDialog
       :open="pendingRemove !== null"
       title="删除入口"
       :message="pendingRemove !== null ? `删除「${draft[pendingRemove]?.name}」？${draft.length === 1 ? `这是最后一个独立入口。保存后桥接将按通用设置监听 ${endpoint}。如需停止监听，请停用该入口。` : '在节点配置页保存后生效。'}` : ''"
@@ -312,6 +377,10 @@ function onTabKey(e) {
 
 <style scoped>
 .nodes-page { display:flex; flex-direction:column; gap:16px; }
+.conflict { flex-direction:column; overflow-wrap:anywhere; }
+.conflict details { width:100%; }
+.conflict summary { cursor:pointer; font-weight:600; }
+.conflict .grid-2 { margin:8px 0; color:var(--text); }
 .nodes-layout { display:grid; grid-template-columns:262px minmax(0, 1fr); gap:16px; align-items:start; }
 .nodes-side { display:flex; flex-direction:column; gap:16px; position:sticky; top:0; }
 .account-card { padding:18px; box-shadow:none; }

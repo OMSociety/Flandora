@@ -7,6 +7,7 @@
 import io
 import json
 import os
+import subprocess
 import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -14,7 +15,9 @@ MCP_ROOT = os.path.join(REPO_ROOT, "mcp", "python")
 if MCP_ROOT not in sys.path:
     sys.path.insert(0, MCP_ROOT)
 
-from flandora_mcp import server
+from flandora_mcp import __version__, server
+
+from flandora import action_catalog
 
 
 def make_config(mode="docs", endpoint="", token="", timeout_ms=30000):
@@ -43,6 +46,7 @@ def test_initialize_reports_mode_and_version():
     result = response["result"]
     assert result["protocolVersion"] == server.PROTOCOL_VERSION
     assert result["serverInfo"]["name"] == "flandora-mcp"
+    assert result["serverInfo"]["version"] == __version__
     assert "docs 模式" in result["instructions"]
 
 
@@ -101,10 +105,21 @@ def test_get_action_accepts_alias():
     response = rpc(
         make_config(),
         "tools/call",
-        {"name": "get_action", "arguments": {"name": "send_private_msg"}},
+        {"name": "get_action", "arguments": {"name": "get_friend_info"}},
     )
     payload = json.loads(response["result"]["content"][0]["text"])
-    assert payload["name"] == "send_private_msg"
+    assert payload["name"] == "get_friend_info"
+    assert "get_stranger_info" in payload["summary"]
+    assert payload["params"] == server.catalog.get("get_stranger_info")["params"]
+
+
+def test_get_action_exposes_complete_catalog_including_param_defaults():
+    for spec in action_catalog.catalog_dict()["actions"]:
+        response = rpc(
+            make_config(), "tools/call", {"name": "get_action", "arguments": {"name": spec["name"]}}
+        )
+        payload = json.loads(response["result"]["content"][0]["text"])
+        assert payload == spec, spec["name"]
 
 
 def test_get_action_unknown_is_error():
@@ -198,6 +213,53 @@ def test_stdio_transport_answers_line_by_line():
     assert lines[0]["id"] == 1 and "serverInfo" in lines[0]["result"]
     assert lines[1]["id"] == 2 and lines[1]["result"]["tools"]
     assert lines[2]["error"]["code"] == -32700
+
+
+def test_stdio_uses_utf8_pipes_even_on_gbk_hosts():
+    requests = (
+        '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'
+        '{"jsonrpc":"2.0","id":2,"method":"tools/call",'
+        '"params":{"name":"search_actions","arguments":{"query":"消息"}}}\n'
+    )
+    env = {k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "PATH")}
+    env.update(PYTHONIOENCODING="gbk", PYTHONUTF8="0", PYTHONPATH=MCP_ROOT)
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "flandora_mcp.server"],
+        input=requests.encode("utf-8"),
+        capture_output=True,
+        timeout=10,
+        check=True,
+        env=env,
+    )
+    hello, reply = map(json.loads, result.stdout.decode("utf-8").splitlines())
+    assert "docs 模式" in hello["result"]["instructions"]
+    data = json.loads(reply["result"]["content"][0]["text"])
+    assert data["query"] == "消息" and data["total"] > 0
+
+
+def test_stdio_isolates_unexpected_failure_and_keeps_serving(monkeypatch):
+    def fail(*args):
+        raise RuntimeError("内部信息")
+
+    monkeypatch.setattr(server, "call_tool", fail)
+    stdin = io.StringIO('{"id":1,"method":"tools/call"}\n{"id":2,"method":"ping"}\n')
+    stdout = io.StringIO()
+    server.serve(make_config(), stdin, stdout)
+    error, ping = map(json.loads, stdout.getvalue().splitlines())
+    assert error["id"] == 1 and error["error"]["code"] == -32603
+    assert "内部信息" not in stdout.getvalue()
+    assert ping["id"] == 2 and ping["result"] == {}
+
+
+def test_stdio_invalid_utf8_and_unserializable_result_do_not_end_the_stream(monkeypatch):
+    monkeypatch.setattr(server, "call_tool", lambda *args: object())
+    stdin = io.BytesIO(b'\xff\n{"id":2,"method":"tools/call"}\n{"id":3,"method":"ping"}\n')
+    stdout = io.StringIO()
+    server.serve(make_config(), stdin, stdout)
+    invalid, error, ping = map(json.loads, stdout.getvalue().splitlines())
+    assert invalid["error"]["code"] == -32700
+    assert error["id"] == 2 and error["error"]["code"] == -32603
+    assert ping["id"] == 3 and ping["result"] == {}
 
 
 def test_mode_validation(monkeypatch):

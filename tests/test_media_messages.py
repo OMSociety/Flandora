@@ -160,7 +160,7 @@ class _NoStore:
 
 
 @pytest.fixture
-def pushed(monkeypatch):
+def pushed(monkeypatch, isolated_ids):
     events = []
     monkeypatch.setattr(bridge_core, "push_event", lambda e: events.append(e) or 1)
     monkeypatch.setattr(config, "OB_MESSAGE_FORMAT", "array")

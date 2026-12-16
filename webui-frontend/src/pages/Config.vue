@@ -28,12 +28,15 @@ const cfg = reactive({})
 const baseline = ref({})
 const loaded = ref(false)
 const loading = ref(false)
-const writing = provideSettingsLock()
+const { markDirty, clearDirty, beginSave, finishSave } = useDirtyGuard()
+const writing = provideSettingsLock(() => finishSave(false))
+watch(writing, value => { if (value) beginSave() }, { flush: 'sync' })
 const loadError = ref('')
 const advancedDirty = ref(false)
 const accessDirty = ref([])
-const { markDirty, clearDirty } = useDirtyGuard()
-const changed = (key) => cfg[key] !== baseline.value[key]
+// PUT 只确认写入成功，不返回规范值。核对失败后重试仍须知道哪些字段已提交。
+const committed = ref([])
+const changed = (key) => !committed.value.includes(key) && cfg[key] !== baseline.value[key]
 const listenDirty = computed(() => changed('web_port') || changed('web_bind_host'))
 const logDirty = computed(() => changed('log_max_mb') || changed('log_backup_count'))
 const pending = computed(() => [
@@ -45,7 +48,8 @@ const pending = computed(() => [
 watch(() => pending.value.length > 0, (dirty) => (dirty ? markDirty() : clearDirty()))
 
 function commit(fields) {
-  baseline.value = { ...baseline.value, ...fields }
+  committed.value = Object.keys(fields)
+  load()
 }
 
 function applyConfig(obj) {
@@ -55,6 +59,7 @@ function applyConfig(obj) {
     if (!loaded.value || !changed(key)) cfg[key] = next[key]
   }
   baseline.value = next
+  committed.value = []
 }
 
 async function load() {
@@ -63,7 +68,9 @@ async function load() {
   loadError.value = ''
   const res = await get('/api/config', true)
   loading.value = false
-  if (res.ok && res.data?.ok !== false && typeof res.data?.webui_password_set === 'boolean') {
+  const verified = res.ok && res.data?.ok !== false && typeof res.data?.webui_password_set === 'boolean'
+    && committed.value.every(key => Object.hasOwn(res.data, key))
+  if (verified) {
     applyConfig(res.data)
     loaded.value = true
   } else {
@@ -71,6 +78,7 @@ async function load() {
     loadError.value = res.data?.error || (res.ok ? '返回的配置格式不正确' : res.status ? `HTTP ${res.status}` : '无法连接桥接服务')
     toast('加载配置失败：' + loadError.value, 'error')
   }
+  finishSave(verified)
 }
 function selectSection(id) {
   activeSection.value = id
@@ -81,8 +89,9 @@ function sectionFromHash() {
   return SECTIONS.some((s) => s.id === raw) ? raw : ''
 }
 function syncSectionFromHash() {
+  if (window.location.hash.split('?')[0] !== '#/config') return
   const id = sectionFromHash()
-  if (id) activeSection.value = id
+  activeSection.value = id || 'access'
 }
 onMounted(() => {
   syncSectionFromHash()
@@ -108,7 +117,7 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', syncSectionFromHa
     <div v-if="loaded" class="settings-layout" :inert="writing || loading || !!loadError" :aria-busy="writing || loading">
       <SettingsNav :items="SECTIONS" :active="activeSection" @select="selectSection" />
       <div class="settings-content">
-        <AccessSection v-show="activeSection === 'access'" :cfg="cfg" :baseline="baseline" :listen-dirty="listenDirty" :active="activeSection === 'access'" @dirty="accessDirty = $event" @commit="commit" @reload="load" />
+        <AccessSection v-show="activeSection === 'access'" :cfg="cfg" :baseline="baseline" :listen-dirty="listenDirty" :active="activeSection === 'access'" @dirty="accessDirty = $event" @commit="commit" @reload="load" @restore-failed="finishSave(false)" />
         <StorageSection v-show="activeSection === 'storage'" :cfg="cfg" :log-dirty="logDirty" :active="activeSection === 'storage'" @commit="commit" />
         <AdvancedSection v-show="activeSection === 'advanced'" :cfg="baseline" :active="activeSection === 'advanced'" @dirty="advancedDirty = $event" @reload="load" />
         <AboutSection v-show="activeSection === 'about'" :active="activeSection === 'about'" />

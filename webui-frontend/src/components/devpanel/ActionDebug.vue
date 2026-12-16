@@ -235,7 +235,8 @@ onMounted(() => {
               :disabled="running"
               class="textarea mono"
               rows="5"
-              :placeholder="`JSON 消息段数组或 CQ 码字符串，例如 [{&quot;type&quot;:&quot;text&quot;,&quot;data&quot;:{&quot;text&quot;:&quot;你好&quot;}}]`"
+              :aria-describedby="`message-hint-${p.name}`"
+              placeholder='[{"type":"text","data":{"text":"你好"}}]'
             ></textarea>
             <label v-else-if="p.type === 'bool'" class="check-label">
               <input v-model="values[p.name]" type="checkbox" :disabled="running" />{{ p.desc || p.name }}
@@ -248,6 +249,9 @@ onMounted(() => {
               class="input"
               :type="p.type === 'int' ? 'number' : 'text'"
             />
+            <p v-if="p.type === 'message'" :id="`message-hint-${p.name}`" class="hint">
+              请输入 JSON 消息段数组，或用英文双引号括起 CQ 码字符串，例如 <code>"你好[CQ:face,id=14]"</code>。
+            </p>
             <p v-if="p.type !== 'bool' && p.desc" class="hint">{{ p.desc }}</p>
           </div>
         </div>

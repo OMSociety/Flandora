@@ -18,6 +18,7 @@ import ctypes
 import logging
 import os
 import re
+import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -96,6 +97,19 @@ def candidate_roots() -> List[str]:
     return roots
 
 
+def _has_login_record(root: str) -> bool:
+    """只核对目录中的标记文件类型；不可读不等于没有记录。"""
+    login_root = os.path.join(root, LOGIN_SUBDIR)
+    for name in os.listdir(login_root):
+        try:
+            marker = os.stat(os.path.join(login_root, name, KEY_INFO))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if stat.S_ISREG(marker.st_mode):
+            return True
+    return False
+
+
 def default_root() -> str:
     """微信数据根目录：先看系统「文档」，再看微信自己记的存储位置。
 
@@ -103,10 +117,17 @@ def default_root() -> str:
     那时「文档」下什么都没有；它把改后的位置写进 ``%APPDATA%`` 下自己的配置里。
     两者都认，用户不必手填 ``wechat_files_root``。
     """
-    for root in candidate_roots():
-        if os.path.isdir(root):
+    roots = candidate_roots()
+    for root in dict.fromkeys(roots):
+        try:
+            if _has_login_record(root):
+                return root
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            log.warning("无法读取候选目录，保留原选择，请检查目录权限：%s", type(exc).__name__)
             return root
-    return candidate_roots()[0]
+    return roots[0]
 
 
 # ============ 账号识别 ============

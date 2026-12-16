@@ -23,6 +23,7 @@ log = logging.getLogger("flandora")
 router = APIRouter()
 
 ROUTES: dict[str, dict[str, str]] = {
+    "/api/update/notes": {"GET": "call", "POST": "call"},
     "/api/update/status": {"GET": "call"},
     "/api/update/check": {"POST": "call"},
     "/api/update/download": {"POST": "defer"},
@@ -52,16 +53,27 @@ def _begin_action():
     return None
 
 
+def _same_install(job: dict, result: dict) -> bool:
+    return job.get("token") == result["token"] and job.get("version") == result["version"]
+
+
+def _failure_detail(job: dict, result: dict | None) -> str:
+    if result and result["phase"] in {"failed", "rolled_back"} and _same_install(job, result):
+        return result["message"].strip()
+    return ""
+
+
 def _current_job() -> dict:
     """新进程从安装脚本的结果恢复；本进程进行中的任务优先于旧结果。"""
     from ... import updater
 
     job = RUNTIME.update_job.copy()
     result = updater.read_result()
-    if result:
-        handoff = (
-            job.get("phase") in {"installing", "restarting"} and job.get("token") == result["token"]
-        )
+    if result and job.get("phase") == "failed":
+        # 脚本退出与结果文件可读的时间不一定相同，轮询时允许补齐本次失败详情。
+        job["message"] = _failure_detail(job, result) or job.get("message", "")
+    elif result:
+        handoff = job.get("phase") in {"installing", "restarting"} and _same_install(job, result)
         if not job or handoff:
             phase = result["phase"]
             if phase == "restarting" and job.get("phase") not in {"installing", "restarting"}:
@@ -81,6 +93,31 @@ def _current_job() -> dict:
     if not job:
         return _idle_job()
     return {**_idle_job(), **job, "token": job.get("token", "")}
+
+
+def _notes(*, acknowledge: bool = False):
+    from ... import release_notes, updater
+
+    try:
+        state = release_notes.status(acknowledge=acknowledge)
+    except (OSError, ValueError, updater.UpdateError) as exc:
+        log.warning("[更新日志] 无法读写阅读进度：%s", exc)
+        return JSONResponse({"ok": False, "error": "无法读写更新日志的阅读进度"}, 409)
+    if acknowledge and state["waiting"]:
+        return JSONResponse({"ok": False, "error": "更新尚未完成"}, 409)
+    return {"ok": True, **state}
+
+
+@router.get("/api/update/notes")
+def api_release_notes():
+    return _notes()
+
+
+@router.post("/api/update/notes")
+def api_read_release_notes(body: dict):
+    if body.get("version") != __version__:
+        return JSONResponse({"ok": False, "error": "版本不一致，请刷新面板"}, 409)
+    return _notes(acknowledge=True)
 
 
 @router.get("/api/update/status")
@@ -256,7 +293,7 @@ def api_update_install():
             return JSONResponse(
                 {
                     "ok": False,
-                    "error": "程序目录不可写（常见于 Program Files）：请以管理员身份运行脚本",
+                    "error": "程序目录不可写，请从发行版页面下载安装包并手动更新。",
                 },
                 400,
             )
@@ -322,9 +359,12 @@ def api_update_install():
         }
     except (updater.UpdateError, OSError) as e:
         job = RUNTIME.update_job
-        job.update(phase="failed", message=str(e))
+        detail = (
+            _failure_detail(job, updater.read_result()) if job.get("phase") == "installing" else ""
+        )
+        job.update(phase="failed", message=detail or str(e))
         RUNTIME.update_job = job
-        return JSONResponse({"ok": False, "error": str(e), "job": job}, 502)
+        return JSONResponse({"ok": False, "error": job["message"], "job": job}, 502)
     finally:
         if not handed_off:
             RUNTIME.update_lock.release()

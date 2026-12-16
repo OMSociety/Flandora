@@ -30,6 +30,22 @@ def test_get_action_returns_the_spec():
     assert action["implemented"] is True
 
 
+def test_nested_mutations_do_not_change_cached_snapshot():
+    name = "get_group_msg_history"
+    expected = action_catalog.catalog_dict()
+    for actions in (
+        sdk_actions.catalog()["actions"],
+        list_actions(),
+        implemented_actions(),
+        [get_action(name)],
+    ):
+        action = next(a for a in actions if a["name"] == name)
+        action["params"][0]["required"] = False
+        action["params"].pop()
+        assert sdk_actions.catalog()["actions"] == expected["actions"]
+        assert get_action(name) == next(a for a in expected["actions"] if a["name"] == name)
+
+
 def test_get_action_rejects_unknown_name():
     from flandora_sdk import ActionNotFound
 

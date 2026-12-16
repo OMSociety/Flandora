@@ -1,6 +1,6 @@
 ; Flandora 安装脚本（Inno Setup）
 ;
-; 由 build.py 调用 ISCC.exe 编译，载荷取自 dist\Flandora-v<版本>\（与
+; 由 build.py 调用 ISCC.exe 编译，载荷取自构建暂存目录（与
 ; portable zip 同一份内容）。装到 %LOCALAPPDATA%，全程不需要管理员。
 ;
 ; 两处与运行期约定的耦合，改动时要一起改：
@@ -8,8 +8,7 @@
 ;      CurrentVersion\Run 里名为 Flandora 的字符串，指向 {app}\Flandora.exe。
 ;      网页面板「安全与服务 → 开机启动」读写的就是同一条值（flandora/autostart.py），
 ;      两边的勾选状态因此永远一致。卸载时由 uninsdeletevalue 清掉。
-;   2. data\ 下的文件一律 uninsneveruninstall，卸载时是否删除由
-;      InitializeUninstall() 里的对话框决定（默认保留）。
+;   2. data\ 不在安装清单内；用户明确选择删除且卸载完成才处理（默认保留）。
 ;
 ; 装卸期间的两个约定：Setup 用 AppMutex 盯住管理器与桥接的互斥量，有实例在跑时
 ; 提示先退出，不去杀进程；静默安装跳过这项检查。
@@ -17,6 +16,10 @@
 ; 版本号与载荷目录由 tools/sync_version.py 写进 version.iss（唯一来源是
 ; flandora/__init__.py 的 __version__），本文件不写这两个值。
 #include "version.iss"
+#ifdef StagePayloadDir
+  #undef PayloadDir
+  #define PayloadDir StagePayloadDir
+#endif
 
 #define AppName "Flandora"
 #define AppPublisher "OMSociety"
@@ -91,13 +94,15 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ManagerExe}"; Tasks: deskto
 Filename: "{app}\{#ManagerExe}"; Description: "立即运行 {#AppName}"; Flags: postinstall nowait skipifsilent; BeforeInstall: PrepareManagerLaunch
 
 [UninstallDelete]
-Type: dirifempty; Name: "{app}\data"
 Type: dirifempty; Name: "{app}\docs\third-party-licenses"
 Type: dirifempty; Name: "{app}\docs"
 Type: dirifempty; Name: "{app}\tools"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+var
+  DeleteData: Boolean;
+
 function SetLaunchEnvironment(Name, Value: String): Integer;
   external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
@@ -113,16 +118,28 @@ var
   DataDir: String;
 begin
   Result := True;
+  DeleteData := False;
   DataDir := ExpandConstant('{app}\data');
-  if DirExists(DataDir) then
+  if not UninstallSilent and DirExists(DataDir) then
   begin
-    { 用 SuppressibleMsgBox 而不是 MsgBox：后者在 /VERYSILENT 下照样弹框，
-      会把无人值守的卸载卡死。静默时按第四个参数取值，默认保留。 }
-    if SuppressibleMsgBox('是否同时删除配置与已保存的微信口令？' + #13#10 + #13#10
+    DeleteData := SuppressibleMsgBox('是否同时删除全部运行数据？' + #13#10 + #13#10
               + '「是」删除 ' + DataDir + '，里面有 config.json、微信数据库口令、'
-              + '图片密钥和日志。' + #13#10
+              + '图片密钥、消息存档和日志。' + #13#10
               + '「否」保留它们，以后重新安装可以接着用。',
-              mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
-      DelTree(DataDir, True, True, True);
+              mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
+begin
+  { 初始化时用户仍可取消卸载；只在确认卸载并完成文件移除后执行选择。 }
+  if (CurUninstallStep = usPostUninstall) and DeleteData then
+  begin
+    DataDir := ExpandConstant('{app}\data');
+    if not DelTree(DataDir, True, True, True) or DirExists(DataDir) or FileExists(DataDir) then
+      MsgBox('未能确认运行数据已全部删除，请检查并手动处理：' + #13#10 + DataDir,
+             mbError, MB_OK);
   end;
 end;

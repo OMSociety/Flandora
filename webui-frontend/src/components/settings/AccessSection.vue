@@ -14,7 +14,7 @@ const props = defineProps({
   listenDirty: Boolean,
   active: { type: Boolean, default: true },
 })
-const emit = defineEmits(['reload', 'commit', 'dirty'])
+const emit = defineEmits(['reload', 'commit', 'dirty', 'restore-failed'])
 
 // 证书文件是否真的在盘上、当前监听在哪，只有服务端自己知道，配置接口答不了，所以读 /api/status。
 const webui = ref({})
@@ -120,18 +120,21 @@ async function saveTls() {
 
 // ---------- 开机启动 ----------
 
-const autostart = ref({ enabled: false, command: '', reason: '' })
+const autostart = ref({ enabled: false, command: '', candidate_command: '', reason: '' })
 const autostartBusy = ref(false)
 const autostartError = ref('')
+const staleCommand = computed(() => autostart.value.enabled && !autostart.value.matches)
 
 async function loadAutostart() {
+  if (autostartBusy.value) return
+  autostartBusy.value = true
   const res = await get('/api/autostart', true)
-  if (res.ok && res.data) {
-    autostart.value = {
-      enabled: !!res.data.enabled,
-      command: res.data.command || '',
-      reason: res.data.reason || '',
-    }
+  autostartBusy.value = false
+  if (res.ok && res.data?.ok === true && typeof res.data.enabled === 'boolean') {
+    autostart.value = res.data
+    autostartError.value = ''
+  } else {
+    autostartError.value = '无法确认开机启动状态，请重新打开此分区。'
   }
 }
 
@@ -141,12 +144,17 @@ async function toggleAutostart(event) {
   autostartBusy.value = true
   const res = await post('/api/autostart', { enabled: want })
   autostartBusy.value = false
-  if (!res.ok || !res.data || res.data.ok === false) {
-    event.target.checked = !want
+  if (!res.ok || res.data?.ok !== true || typeof res.data.enabled !== 'boolean') {
+    event.target.checked = autostart.value.enabled
     autostartError.value = '设置失败：' + (res.data?.error || `HTTP ${res.status}`)
     return
   }
-  await loadAutostart()
+  autostart.value = res.data
+  event.target.checked = res.data.enabled
+  if (want !== res.data.enabled || staleCommand.value) {
+    autostartError.value = '开机启动登记与预期不符，请核对启动命令。'
+    return
+  }
   toast(want ? '已设置开机自启' : '已取消开机自启', 'success')
 }
 
@@ -157,7 +165,7 @@ const restoreSensitive = ref(false)
 const backupMsg = ref('')
 const restoreMsg = ref('')
 const pending = ref(null)
-const restoreDialog = ref(false)
+const readingBackup = ref(false)
 const filePicker = ref(null)
 
 function stamp() {
@@ -188,47 +196,58 @@ function pickBackup() { filePicker.value?.click() }
 async function onBackupChosen(event) {
   const file = event.target.files && event.target.files[0]
   event.target.value = ''
-  if (!file) return
+  if (!file || writing.value || readingBackup.value || pending.value) return
+  readingBackup.value = true
   restoreMsg.value = ''
   let parsed
   try {
     parsed = JSON.parse(await file.text())
-  } catch (err) {
+  } catch {
     restoreMsg.value = '文件格式无效，请选择 JSON 文件。'
     return
+  } finally {
+    readingBackup.value = false
   }
-  if (!parsed || typeof parsed.config !== 'object' || Array.isArray(parsed.config) || !Object.keys(parsed.config).length) {
-    restoreMsg.value = '请选择 Flandora 配置备份。'
+  if (!props.active) return
+  const config = parsed?.config
+  if (!config || typeof config !== 'object' || Array.isArray(config) || !Object.keys(config).length) {
+    restoreMsg.value = '备份中的 config 必须是非空对象，请重新选择 Flandora 配置备份。'
     return
   }
-  pending.value = parsed
-  restoreDialog.value = true
+  pending.value = { config, include_sensitive: restoreSensitive.value ? 1 : 0 }
 }
 
 async function applyRestore() {
-  restoreDialog.value = false
-  if (!pending.value || writing.value) return
+  const body = pending.value
+  pending.value = null
+  if (!body) return
+  if (writing.value) {
+    restoreMsg.value = '正在保存配置，请稍后重新选择备份。'
+    return
+  }
   writing.value = true
   let res
   try {
-    res = await post('/api/config/restore', {
-      config: pending.value.config,
-      include_sensitive: restoreSensitive.value ? 1 : 0,
-    })
+    res = await post('/api/config/restore', body, true)
   } finally {
     writing.value = false
-    pending.value = null
   }
-  if (!res.ok || !res.data || res.data.ok === false) {
-    restoreMsg.value = '恢复失败：' + (res.data?.error || `HTTP ${res.status}`)
+  const data = res.data
+  const ignored = Array.isArray(data?.ignored_keys) ? data.ignored_keys : []
+  const ignoredMsg = ignored.length ? ` 已忽略：${ignored.join('、')}。` : ''
+  if (!res.ok || data?.ok !== true || !Array.isArray(data.restored) || !data.restored.length
+      || !Array.isArray(data.restart_required) || typeof data.backup_name !== 'string' || !data.backup_name.trim()) {
+    restoreMsg.value = (data?.error ? `恢复失败：${data.error}` : '无法确认恢复和备份结果，请先核对当前配置。') + ignoredMsg
+    toast('未能确认配置恢复成功，请查看恢复结果。', 'error')
+    emit('restore-failed')
     return
   }
-  const restored = res.data.restored || []
-  const needRestart = res.data.restart_required || []
-  restoreMsg.value = `已恢复 ${restored.length} 项配置，原配置已备份至 ${res.data.backup_name}。`
-    + (res.data.password_restored ? '面板密码已恢复，请重新登录。' : '')
-  toast('配置已恢复', 'success')
-  if (needRestart.length) restartFrom.value = 'restore'
+  restoreMsg.value = `已恢复 ${data.restored.length} 项配置，原配置已备份至 ${data.backup_name}。`
+    + ignoredMsg + (data.password_restored ? '面板密码已恢复，请重新登录。' : '')
+  if (ignored.length) toast(`已忽略 ${ignored.length} 项配置，请查看恢复结果。`, 'warning')
+  else toast('配置已恢复', 'success')
+  if (data.restart_required.length) restartFrom.value = 'restore'
+  else if (restartFrom.value === 'restore') restartFrom.value = ''
   emit('reload')
   await loadStatus()
 }
@@ -242,14 +261,15 @@ async function applyRestore() {
         <AppIcon name="Zap" :size="19" />
       </div>
       <label class="check-label">
-        <input type="checkbox" :checked="autostart.enabled" :disabled="autostartBusy || !autostart.command" @change="toggleAutostart" />
+        <input type="checkbox" :checked="autostart.enabled" :disabled="autostartBusy || (!autostart.enabled && !autostart.candidate_command)" @change="toggleAutostart" />
         登录 Windows 后自动启动 Flandora
       </label>
-      <details v-if="autostart.command" class="autostart-command">
+      <details v-if="autostart.command || autostart.candidate_command" :open="staleCommand" class="autostart-command">
         <summary>启动命令</summary>
-        <code class="mono">{{ autostart.command }}</code>
+        <p v-if="autostart.enabled">已登记：<code class="mono">{{ autostart.command }}</code></p>
+        <p v-if="autostart.candidate_command && !autostart.matches">当前候选：<code class="mono">{{ autostart.candidate_command }}</code></p>
       </details>
-      <p v-else-if="autostart.reason" class="hint hint-below">{{ autostart.reason }}</p>
+      <p v-if="autostart.reason || staleCommand" class="hint hint-below" role="status">{{ autostart.reason || '已登记的命令与当前管理器不一致。' }}<template v-if="staleCommand && !autostart.candidate_command">仍可取消旧登记。</template></p>
       <p v-if="autostartError" class="autostart-error">{{ autostartError }}</p>
     </section>
 
@@ -328,9 +348,9 @@ async function applyRestore() {
       </div>
       <div class="backup-block">
         <label class="check-label"><input type="checkbox" v-model="restoreSensitive" /> 同时恢复令牌与密码</label>
-        <button type="button" class="btn btn-outline btn-sm" @click="pickBackup"><AppIcon name="Upload" :size="14" />从备份恢复</button>
+        <button type="button" class="btn btn-outline btn-sm" :disabled="readingBackup || !!pending || writing" @click="pickBackup"><AppIcon name="Upload" :size="14" />{{ readingBackup ? '正在读取…' : '从备份恢复' }}</button>
         <input ref="filePicker" class="file-input" type="file" accept=".json,application/json" @change="onBackupChosen" />
-        <p v-if="restoreMsg" class="backup-msg">{{ restoreMsg }}</p>
+        <p v-if="restoreMsg" role="status" class="backup-msg">{{ restoreMsg }}</p>
       </div>
       <p v-if="restartFrom === 'restore'" class="restart-row" role="status">部分配置需要重启。{{ restartHint }}</p>
     </section>
@@ -345,11 +365,11 @@ async function applyRestore() {
       @confirm="clearPasswordAndBind"
     />
     <ConfirmDialog
-      :open="restoreDialog"
+      :open="!!pending"
       title="恢复配置"
       message="系统将先备份当前配置，再覆盖备份中包含的设置。其他设置不变。"
       confirm-text="恢复"
-      @cancel="restoreDialog = false; pending = null"
+      @cancel="pending = null"
       @confirm="applyRestore"
     />
   </div>

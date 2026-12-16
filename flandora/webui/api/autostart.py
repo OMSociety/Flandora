@@ -36,9 +36,7 @@ def api_autostart_get():
 @router.post("/api/autostart")
 def api_autostart_set(payload: dict):
     enabled = bool((payload or {}).get("enabled"))
-    if enabled and not autostart.status()["command"]:
-        # 找不到管理器入口时拒绝，而不是写一条开机执行空气的注册表值
-        return JSONResponse({"ok": False, "error": autostart.status()["reason"]}, 400)
+    # 只有启用时需要校验候选入口；取消旧登记不依赖当前目录的管理器。
     ok, message = autostart.enable() if enabled else autostart.disable()
     if not ok:
         log.error(f"[面板] 设置开机自启失败: {message}")

@@ -10,6 +10,48 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-16
+
+### 新增
+
+- 升级后首次打开面板时显示本次更新内容。跨版本升级时可一并查看中间版本的变更，也可在「系统设置 → 关于」随时查看历史更新日志。
+
+### 变更
+
+- 面板标明仅按窗口尺寸推测的登录状态。诊断信息分列发送器绑定与预览窗口，并显示 Windows 构建号、可读取的微信版本和最近取帧结果。
+- 一次发送确认多条消息时，`message_id` 可回查整次确认内容，`message_ids` 按顺序列出各条编号。只确认一条时仍返回一个编号。
+- 自动刷新只在后台截图。向导展开登录画面时，在登录完成和点击成功后刷新。手动刷新可能短暂切换桌面；旧面板缺少操作目标时需刷新页面。
+
+### 修复
+
+- 隔离桌面的预览与发送器统一选择唯一可见、未最小化的微信主窗口，避免误选隐藏窗口或图片查看器。微信进程退出后，残留的桌面句柄不再被当作运行中的微信。
+- 手动刷新或更换窗口后重新尝试后台截图。取帧时核对窗口和位图读取行数，备用抓屏结束后恢复原输入桌面，拒绝使用目标已变化或读取不完整的画面。
+- 发送前复核会话、提及对象与草稿。遇到草稿冲突时保留原稿并停止后续发送；重复正文无法唯一对应时不猜测引用目标。
+- 保留与本人同名的来信、正文开头的空格和媒体标记，修正私聊引用的作者及跨日收发统计。
+- 清理存档只接受整数天数。恢复配置前先单独备份，清理更新暂存时保留恢复材料，构建时保全旧版目录中的数据。
+- 收件线程或 OneBot 入口尚未退出时阻止重复启动。面板区分当前监听地址与待生效设置，保存节点时检查并发改动。
+- 修正 OneBot 分入口消息格式、热更新和慢连接阻塞，修复 Python SDK 并发调用的响应错配及 MCP 中文通信和中断处理。
+
+### Added
+
+- The panel shows what's new the first time you open it after an upgrade, including changes in any skipped versions. The full release history is available under System Settings → About.
+
+### Changed
+
+- The panel labels login status inferred from window size. Diagnostics distinguish the sender binding from the preview window and show the Windows build, the WeChat version when available, and the latest capture result.
+- When a request confirms multiple messages, `message_id` retrieves the full confirmed content and `message_ids` lists the individual IDs in order. A single confirmed message still returns one ID.
+- Automatic refresh uses background capture only. With the login preview open, the wizard refreshes after login and successful clicks. Manual refresh may briefly switch desktops. Older panels missing the action target must reload the page.
+
+### Fixed
+
+- The isolated desktop preview and sender now select the only visible, non-minimized WeChat main window, avoiding hidden windows and the image viewer. An open desktop handle no longer counts as a running WeChat process after it exits.
+- A manual refresh or window change retries background capture. Capture checks the target and bitmap scan line count, restores the original input desktop after screen capture, and rejects frames if the target changes or the read is incomplete.
+- Sending rechecks the conversation, mentions and draft. A draft conflict preserves the draft and stops subsequent sends. Repeated text with no unique match does not trigger a guessed reply mapping.
+- Incoming messages from namesakes, leading whitespace and literal media markers are preserved. Private reply attribution and send and receive counts across midnight are corrected.
+- Archive cleanup accepts only whole days. Configuration restores create separate backups first, update cleanup retains recovery files, and builds preserve data in previous version directories.
+- Startup is blocked while the previous receiver thread or OneBot endpoint is still stopping. The panel distinguishes the active listener from pending settings and checks for concurrent changes when saving nodes.
+- Fixed per-endpoint OneBot message formats, live updates and blocking by slow connections, response mismatches in concurrent Python SDK calls, and Chinese text and interruption handling in MCP.
+
 ## [1.3.0] - 2026-12-15
 
 ### 新增

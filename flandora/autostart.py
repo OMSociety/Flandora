@@ -48,10 +48,10 @@ def manager_command() -> str | None:
     """
     root = install_dir()
     exe = root / MANAGER_EXE
-    if exe.exists():
+    if exe.is_file():
         return f'"{exe}"'
     main_py = root / "manager" / "main.py"
-    if not main_py.exists():
+    if not main_py.is_file():
         return None
     return f'"{_windowed_python()}" "{main_py}"'
 
@@ -69,14 +69,20 @@ def read() -> str | None:
 
 
 def status() -> dict:
-    """给面板用的状态：开关、它会执行什么、为什么不能用。"""
-    command = manager_command()
+    """便携目录可能移动：已登记命令和在当前位置启用时写入的命令分别报告。"""
+    command = read()
+    candidate = manager_command()
+    matches = command is not None and command == candidate
     reason = ""
-    if command is None:
+    if candidate is None:
         reason = f"找不到管理器入口（{MANAGER_EXE} 或 manager/main.py），先确认安装完整"
+    elif command and not matches:
+        reason = "已登记的命令与当前管理器不一致。请先取消开机自启，再重新勾选以使用当前位置。"
     return {
-        "enabled": read() is not None,
+        "enabled": command is not None,
         "command": command or "",
+        "candidate_command": candidate or "",
+        "matches": matches,
         "reason": reason,
     }
 

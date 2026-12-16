@@ -124,8 +124,8 @@ def test_history_restores_segments_without_claiming_live_replies(rows):
 
 
 def test_bound_send_is_the_history_row_reply_and_cursor(rows):
-    sent = ob_ids.allocate_message_id(ROOM)
-    assert ob_ids.bind_pending_outgoing(ROOM, "9001", time.time()) == sent
+    sent = ob_ids.allocate_message_id(ROOM, text="问候")
+    assert ob_ids.bind_pending_outgoing(ROOM, "9001", time.time(), text="问候") == sent
     rows.extend(
         [
             {"local_id": 40, "text": "更早"},
@@ -147,11 +147,15 @@ def test_history_does_not_claim_or_create_pending_sends(rows):
     assert ob_ids.message_ids().lookup(original)["outgoing"]
     assert ob_ids.message_by_server("9001") is None
     assert ob_ids.bind_pending_outgoing(ROOM, "other", time.time()) is None
-    sent = ob_ids.allocate_message_id(ROOM)
-    assert ob_ids.bind_pending_outgoing(ROOM, "9001", time.time()) == sent
+    sent = ob_ids.allocate_message_id(ROOM, text="问候")
+    assert ob_ids.bind_pending_outgoing(ROOM, "9001", time.time(), text="问候") == sent
     rows.append({"local_id": 42, "quote": {"server_id": "9001"}, "text": "答复"})
     first, reply = history()["messages"]
-    assert first["message_id"] == reply["message"][0]["data"]["id"] == original
+    assert first["message_id"] == reply["message"][0]["data"]["id"] == sent
+    assert history(count=1)["messages"][0] == reply
+    rows.insert(0, {"local_id": 40, "text": "更早"})
+    for cursor in (sent, original):
+        assert history(before_message_id=cursor)["messages"][0]["raw_message"] == "更早"
 
 
 @pytest.mark.parametrize(

@@ -58,24 +58,107 @@ class _Auto:
     def ControlFromHandle(self, hwnd):  # noqa: N802
         state = self.states[min(len(self.controls), len(self.states) - 1)]
         control = _Control(state, self.enter_button)
+        control.NativeWindowHandle = hwnd
+        control.ProcessId = 31
         self.controls.append(control)
         return control
 
 
+def _window(hwnd=4242, **changes):
+    return {
+        "hwnd": hwnd,
+        "pid": 31,
+        "process": "weixin.exe",
+        "start_time": 123.0,
+        "title": "微信",
+        "class_name": "Qt51514QWindowIcon",
+        "visible": True,
+        "iconic": False,
+        "rect": (0, 0, 800, 600),
+        **changes,
+    }
+
+
 def _sender(monkeypatch, auto):
     sender = object.__new__(UiaSender)
+    sender._managed_target = None
     sender._auto = auto
     sender.isolated_desktop = "FlandoraSandbox"
     sender._window = None
     sender._hwnd = 0
     monkeypatch.setattr(
         uia_sender.win32_windows,
-        "enum_wechat_windows",
-        lambda desktop: [{"hwnd": 4242, "rect": (0, 0, 800, 600)}],
+        "isolated_windows",
+        lambda desktop: [_window()],
     )
     monkeypatch.setattr(uia_sender.time, "sleep", lambda _s: None)
     monkeypatch.setattr(UiaSender, "_window_state", staticmethod(lambda control: control.state))
     return sender
+
+
+def test_hidden_main_window_cannot_shadow_smaller_visible_window(monkeypatch):
+    sender = _sender(monkeypatch, _Auto(["chat"]))
+    visible = _window(5353, title="Weixin", class_name="Qt5152QWindowIcon", rect=(0, 0, 356, 359))
+    windows = [_window(visible=False), visible]
+    monkeypatch.setattr(uia_sender.win32_windows, "isolated_windows", lambda desktop: windows)
+
+    assert sender._find_window_isolated()
+    assert sender._hwnd == 5353
+    assert uia_sender.win32_windows.select_isolated(windows) == (visible, "selected", 2)
+
+
+def test_two_visible_main_windows_cannot_be_resolved_by_area(monkeypatch):
+    sender = _sender(monkeypatch, _Auto(["chat"]))
+    windows = [_window(), _window(5353, title="WeChat", rect=(0, 0, 356, 359))]
+    monkeypatch.setattr(uia_sender.win32_windows, "isolated_windows", lambda desktop: windows)
+
+    assert not sender._find_window_isolated()
+    assert not sender._auto.controls
+    assert uia_sender.win32_windows.select_isolated(windows) == (None, "ambiguous", 2)
+
+
+@pytest.mark.parametrize(
+    "windows, reason, count",
+    [
+        ([], "absent", 0),
+        ([_window(visible=False)], "hidden", 1),
+        ([_window(iconic=True)], "minimized", 1),
+        ([_window(title="图片和视频"), _window(class_name="OtherQWindowIcon")], "unrecognized", 0),
+        ([_window(process="other.exe")], "unrecognized", 0),
+        ([_window(start_time=0)], "unknown", 0),
+    ],
+)
+def test_unusable_windows_have_no_operable_target(windows, reason, count):
+    assert uia_sender.win32_windows.select_isolated(windows) == (None, reason, count)
+
+
+def test_reused_handle_and_pid_do_not_preserve_binding(monkeypatch):
+    sender = _sender(monkeypatch, _Auto(["chat"]))
+    assert sender._find_window_isolated()
+    assert sender.current_window_info() == {"hwnd": 4242, "pid": 31, "title": "微信"}
+    monkeypatch.setattr(
+        uia_sender.win32_windows, "isolated_windows", lambda desktop: [_window(start_time=456.0)]
+    )
+    assert sender.current_window_info() is None
+    assert not sender._window_alive()
+
+
+def test_unverifiable_window_ownership_stops_before_click(monkeypatch):
+    sender = _sender(monkeypatch, _Auto(["chat"]))
+    assert sender._find_window_isolated()
+    sender._session_summary = lambda contact: "previous"
+    sender._send_button = lambda: _Button()
+    sender._click_position = lambda button, target: (1, 1)
+    sender._draft = lambda contact: "staged"
+    sender._post_click_at = lambda *args: pytest.fail("窗口归属不明时不得投递点击")
+
+    def denied(desktop):
+        raise PermissionError("无法读取进程信息")
+
+    monkeypatch.setattr(uia_sender.win32_windows, "isolated_windows", denied)
+    assert not sender._dispatch("test", "staged", lambda text: text == "staged")
+    assert sender._hwnd == 0
+    assert "已取消发送" in sender.last_error()
 
 
 def test_login_screen_waits_until_the_window_becomes_chat(monkeypatch):
@@ -89,7 +172,7 @@ def test_login_screen_waits_until_the_window_becomes_chat(monkeypatch):
 def test_login_screen_with_enter_wechat_is_clicked(monkeypatch):
     """自动登录停在「进入微信」上：投一次左键点击，随后窗口变 chat。"""
     clicked: list[tuple[int, int, int]] = []
-    sender = _sender(monkeypatch, _Auto(["login", "login", "chat"], _Button()))
+    sender = _sender(monkeypatch, _Auto(["login", "login", "login", "chat"], _Button()))
     monkeypatch.setattr(uia_sender.win32_windows, "join_thread_to_desktop", lambda name: True)
     monkeypatch.setattr(uia_sender, "ensure_com", lambda: None)
     monkeypatch.setattr(
@@ -121,13 +204,13 @@ def test_client_point_takes_the_centre_of_the_button():
 def test_the_handle_taken_after_entering_is_the_one_bound(monkeypatch):
     """点过「进入微信」微信会换窗口：绑新句柄，旧句柄配新控件会一直校验失败。"""
     clicked: list[tuple[int, int, int]] = []
-    sender = _sender(monkeypatch, _Auto(["login", "login", "chat"], _Button()))
+    sender = _sender(monkeypatch, _Auto(["login", "login", "login", "chat"], _Button()))
 
     def _enum(desktop):
         # 点过之后微信换了一个窗口，旧句柄不再存在
-        return [{"hwnd": 5353 if clicked else 4242, "rect": (0, 0, 800, 600)}]
+        return [_window(5353 if clicked else 4242)]
 
-    monkeypatch.setattr(uia_sender.win32_windows, "enum_wechat_windows", _enum)
+    monkeypatch.setattr(uia_sender.win32_windows, "isolated_windows", _enum)
     monkeypatch.setattr(uia_sender.win32_windows, "join_thread_to_desktop", lambda name: True)
     monkeypatch.setattr(uia_sender, "ensure_com", lambda: None)
     monkeypatch.setattr(
@@ -194,6 +277,7 @@ def test_failure_while_locating_the_window_keeps_the_sender_constructible(monkey
 @pytest.mark.parametrize("alive", [True, False])
 def test_window_readiness_requires_accessible_controls(monkeypatch, alive):
     sender = object.__new__(UiaSender)
+    sender.isolated_desktop = ""
     sender._auto = object()
     sender._window = SimpleNamespace(NativeWindowHandle=42)
     sender._hwnd = 42

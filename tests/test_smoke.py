@@ -8,11 +8,12 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 
-from flandora import autostart
+from flandora import autostart, stop_request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 for entry in (REPO_ROOT, REPO_ROOT / "manager", REPO_ROOT / "tools"):
@@ -88,8 +89,11 @@ def test_identity_flags_a_dirty_build(tmp_path):
 
 @pytest.fixture
 def autostart_status(monkeypatch):
-    status = {"enabled": True, "command": "", "reason": ""}
-    monkeypatch.setattr(autostart, "status", lambda: status)
+    status = {"command": ""}
+    monkeypatch.setattr(autostart, "read", lambda: status["command"])
+    monkeypatch.setattr(
+        autostart, "manager_command", lambda: status.get("expected", status["command"])
+    )
     return status
 
 
@@ -146,13 +150,39 @@ def test_autostart_requires_an_executable_file(tmp_path, autostart_status, direc
 
 
 def test_autostart_does_not_check_disabled_command(tmp_path, autostart_status):
-    autostart_status.update(enabled=False, command=f'"{tmp_path / "missing.exe"}"', reason="未配置")
+    autostart_status.update(command=None, expected=f'"{tmp_path / "missing.exe"}"')
 
     lines, problems = smoke.autostart_report()
 
     assert problems == []
     assert "自启项：未设置" in lines
-    assert "说明：未配置" in lines
+
+
+@pytest.mark.parametrize("candidate", [True, False])
+def test_autostart_reads_old_registration_even_when_manager_missing(
+    monkeypatch, tmp_path, candidate
+):
+    old = tmp_path / "old" / "Flandora.exe"
+    current = tmp_path / "Flandora.exe"
+    if candidate:
+        current.touch()
+    monkeypatch.setattr(autostart, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(autostart, "read", lambda: f'"{old}"')
+    lines, problems = smoke.autostart_report()
+    assert f'指向："{old}"' in lines
+    assert any(str(old) in problem for problem in problems)
+    assert any(("不一致" if candidate else "找不到") in problem for problem in problems)
+
+
+def test_autostart_compares_selected_payload_not_source_manager(tmp_path, autostart_status):
+    manager = tmp_path / "Flandora.exe"
+    manager.touch()
+    autostart_status.update(command=f'"{manager}"', expected='"source.exe"')
+    assert not smoke.autostart_report(tmp_path)[1]
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "Flandora.exe").touch()
+    assert any("不一致" in problem for problem in smoke.autostart_report(other)[1])
 
 
 @pytest.mark.parametrize(
@@ -163,3 +193,64 @@ def test_autostart_reports_unrecognised_command(autostart_status, command):
     autostart_status["command"] = command
 
     assert smoke.autostart_report()[1] == [f"自启项命令格式无法识别：{command}"]
+
+
+@pytest.fixture
+def live_payload(tmp_path, monkeypatch):
+    payload = _payload(tmp_path)
+    (payload / "Flandora-Bridge.exe").touch()
+    (payload / "data" / "config.json").write_text(
+        '{"ob_server_port":8312,"web_port":4321}', encoding="utf-8"
+    )
+    source = tmp_path / "source.json"
+    source.write_text('{"ob_server_port":8222,"web_port":4111}', encoding="utf-8")
+    monkeypatch.setattr(smoke.paths, "CONFIG_FILE", source)
+    monkeypatch.setattr(stop_request, "request", lambda: pytest.fail("没有基线不能发信号"))
+    return payload
+
+
+def test_port_summary_is_informational_and_uses_payload_config(live_payload, monkeypatch, capsys):
+    monkeypatch.setattr(smoke, "git_head", lambda: "abc")
+    monkeypatch.setattr(smoke, "identity_problems", lambda *_: [])
+    monkeypatch.setattr(smoke, "build_check", lambda: ("done", True))
+    monkeypatch.setattr(autostart, "read", lambda: None)
+    monkeypatch.setattr(smoke.bridge, "port_is_listening", lambda port: False)
+    assert smoke.main(["--payload", str(live_payload)]) == 0
+    output = capsys.readouterr().out
+    assert "[INFO] 运行态端口" in output
+    assert "8312" in output and "4321" in output and "8222" not in output
+
+
+@pytest.mark.parametrize("pids", [(None, None), (None, 8), (7, 8), (8, 8)])
+def test_stop_requires_matching_process_and_baseline(live_payload, monkeypatch, pids):
+    monkeypatch.setattr(
+        smoke.bridge, "port_is_listening", lambda port: pids[(8312, 4321).index(port)] is not None
+    )
+    monkeypatch.setattr(
+        smoke.bridge, "find_listening_pid", lambda port: pids[(8312, 4321).index(port)]
+    )
+    other = live_payload / "other" / "Flandora-Bridge.exe"
+    monkeypatch.setattr(smoke, "_watch_process", lambda pid: nullcontext((other, lambda: False)))
+    ok, detail = smoke.stop_and_wait(live_payload, timeout=0)
+    assert not ok and "未验证" in detail
+
+
+@pytest.mark.parametrize("released,exited", [(True, False), (False, True), (True, True)])
+def test_stop_checks_exit_independently_of_ports(live_payload, monkeypatch, released, exited):
+    requested = []
+    monkeypatch.setattr(stop_request, "request", lambda: requested.append(True) or True)
+    monkeypatch.setattr(
+        smoke.bridge, "port_is_listening", lambda port: not requested or not released
+    )
+    monkeypatch.setattr(smoke.bridge, "find_listening_pid", lambda port: 7)
+    image = live_payload / "Flandora-Bridge.exe"
+    monkeypatch.setattr(
+        smoke,
+        "_watch_process",
+        lambda pid: nullcontext((image, lambda: bool(requested and exited))),
+    )
+    ok, detail = smoke.stop_and_wait(live_payload, timeout=0)
+    assert requested == [True]
+    assert ok == (released and exited)
+    assert ("端口已释放" if released else "端口未释放") in detail
+    assert ("进程已退出" if exited else "进程未退出") in detail

@@ -28,7 +28,7 @@ python -m flandora_mcp.server --selftest
 }
 ```
 
-装成命令行后也可以直接写 `"command": "flandora-mcp"`。
+装成命令行后也可以直接写 `"command": "flandora-mcp"`。客户端与服务通过标准输入输出收发 UTF-8 JSON-RPC，每行一条；Windows 上无需另设 Python 的默认编码。
 
 ## 三种模式
 
@@ -45,7 +45,7 @@ python -m flandora_mcp.server --selftest
 | 工具 | 说明 |
 | --- | --- |
 | `list_actions` | 列动作，可按分类过滤、只看已实现 |
-| `get_action` | 查单个动作的完整定义（含未实现的 `wip` 原因） |
+| `get_action` | 查单个动作的定义，包括参数、必填性、默认值和未实现的 `wip` 原因 |
 | `search_actions` | 按关键词搜动作 |
 | `list_categories` | 列分类与每类动作数 |
 | `query_action` | 调只读动作，需要 `read`/`write` 模式 |
@@ -65,5 +65,6 @@ python -m flandora_mcp.server --selftest
 ## 边界
 
 - 动作目录来自构建期快照（`flandora_mcp/_catalog.json`），与桥接的动作表由 CI 校验一致；客户端看到的就是服务端真实实现，不会多也不会少。
-- 桥接拒绝动作（未实现、参数错、群名未映射）会作为工具错误返回并带 `retcode`，模型能看到原因；只有连不上才是传输层错误。
+- 桥接报告动作失败（如未实现、参数错）会作为工具错误返回并带 `retcode`。连不上、超时或响应中断也是本次工具调用错误，服务仍可处理下一条请求。
+- 只读查询可在恢复连接后按需重试。发送结果不明时先核对会话，不要自动重发；成功响应中若有 `failed_segments`，按 `failed_details` 核对未确认或跳过的消息段。
 - 这套服务只走 HTTP；桥接没开 `http_server` 入口时无法调用，`docs` 模式仍可用。

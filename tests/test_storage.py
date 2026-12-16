@@ -7,13 +7,17 @@
 * 消息存档的清理只由人显式触发，而且删完文件不会自己变小（要再 VACUUM）。
 """
 
+import json
 import os
+import sqlite3
 import time
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 from fastapi.responses import JSONResponse, Response
 
-from flandora import config, ob_store, storage
+from flandora import config, ob_ids, ob_store, storage, updater
 from flandora.runtime import RUNTIME, events
 from flandora.webui.api import config as config_api
 from flandora.webui.api import storage as storage_api
@@ -120,6 +124,79 @@ def test_overview_survives_without_any_cache(workspace):
     assert got["logs"]["bytes"] == 0
 
 
+def _tree(root):
+    return {p.relative_to(root): p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+
+
+@pytest.mark.parametrize(
+    ("content", "status"), [(None, "missing"), (b"", "uninitialized"), (b"broken", "error")]
+)
+def test_overview_never_initializes_or_repairs_databases(workspace, content, status):
+    ob_store.reset_singletons()
+    (workspace / "messages.db").unlink()
+    if content is not None:
+        for name in ("messages.db", "msg_ids.db"):
+            (workspace / name).write_bytes(content)
+    before = _tree(workspace)
+    got = storage_api.api_storage()
+    assert _tree(workspace) == before
+    assert got["messages"]["status"] == got["msg_ids"]["status"] == status
+    assert ob_store._store is None
+
+
+def test_overview_never_creates_wal_sidecars(workspace):
+    ob_store.reset_singletons()
+    with closing(sqlite3.connect(workspace / "messages.db")) as con:
+        assert con.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    before = _tree(workspace)
+    storage.overview()
+    assert _tree(workspace) == before
+
+
+def test_overview_counts_only_business_mappings_and_keeps_them_on_clear(workspace):
+    path = workspace / "msg_ids.db"
+    ids = ob_ids.MessageIds(str(path))
+    try:
+        ids.ensure("peer", 7)
+    finally:
+        ids.close()
+    before = path.read_bytes()
+    got = storage.overview()
+    assert got["messages"]["status"] == "ready" and got["messages"]["rows"] == 0
+    assert got["msg_ids"]["rows"] == 1 and got["msg_ids"]["bytes"] == len(before)
+    assert got["other_bytes"] == 0
+    storage.messages_clear()
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("external", [True, False])
+def test_overview_accounts_for_cache_only_within_its_root(workspace, external):
+    base = workspace.parent if external else workspace
+    config.WX_WORK_DIR = str(base / "wx_cache") if external else ""
+    _account_dir(base)
+    _write(workspace / "other", "x" * 10)
+    got = storage.overview()
+    assert got["other_bytes"] == 10
+    assert got["images"]["bytes"] == 24 and got["wx_cache"]["bytes"] == 72
+    assert got["wx_cache"]["external"] is external
+    assert got["external_bytes"] == (96 if external else 0)
+    assert got["total_bytes"] == got["messages"]["bytes"] + 10 + (0 if external else 96)
+
+
+@pytest.mark.parametrize("root", [".", "..", "updates", "updates/backup-1.2.3-abc"])
+def test_cache_never_counts_or_cleans_update_files(workspace, root):
+    config.WX_WORK_DIR = str((workspace / root).resolve())
+    _write(workspace / "updates/backup-1.2.3-abc/peer/images/test.png", "keep")
+    before = _tree(workspace)
+    got = storage.overview()
+    assert got["images"]["bytes"] == got["wx_cache"]["bytes"] == 0
+    assert got["updates"]["bytes"] == 4
+    for target in ("wx_cache", "images"):
+        response = storage_api.api_storage_clean({"target": target})
+        assert response.status_code == 409
+    assert _tree(workspace) == before
+
+
 # ---------- 图片缓存 ----------
 
 
@@ -133,6 +210,29 @@ def test_clean_images_only_touches_images(workspace):
     assert not os.path.exists(os.path.join(root, "images", "a.dat.png"))
     # 解密副本还在：清图片缓存不该影响收件
     assert os.path.isfile(os.path.join(root, "session.db"))
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_clean_images_counts_only_deleted_files(monkeypatch, workspace, blocked):
+    nested = workspace / "wx_cache" / "peer" / "images" / "nested"
+    _write(nested / "a", "first")
+    _write(nested / "b", "other")
+    remove = os.remove
+
+    def remove_file(path):
+        if blocked and Path(path) == nested / "a":
+            raise PermissionError("占用")
+        remove(path)
+
+    monkeypatch.setattr(os, "remove", remove_file)
+    got = storage_api.api_storage_clean({"target": "images"})
+    assert got["ok"] is not blocked
+    assert got["removed_files"] == 2 - blocked and got["freed_bytes"] == 10 - 5 * blocked
+    assert got["failed_files"] == int(blocked)
+    if blocked:
+        assert got["partial"] and got["warning"] and (nested / "a").is_file()
+    else:
+        assert not nested.exists()
 
 
 # ---------- 微信数据缓存 ----------
@@ -164,20 +264,26 @@ def test_clean_wx_cache_without_a_running_source(workspace):
     assert out["redecrypt_error"] == ""
 
 
-def test_clean_wx_cache_reports_a_failed_redecrypt(workspace):
+@pytest.mark.parametrize("failure", ["exception", "unchanged", "empty"])
+def test_clean_wx_cache_reports_a_failed_redecrypt(workspace, failure):
     _account_dir(workspace)
 
     class _Broken:
-        _decrypted = set()
+        _decrypted = {"session.db"} if failure == "unchanged" else set()
 
         def refresh(self, force=False):
-            raise RuntimeError("口令与账号对不上")
+            if failure == "exception":
+                raise RuntimeError("口令与账号对不上")
+            return failure != "unchanged"
 
     RUNTIME.store = _Broken()
 
-    out = storage.clean_wx_cache()
+    out = storage_api.api_storage_clean({"target": "wx_cache"})
 
-    assert "口令与账号对不上" in out["redecrypt_error"]
+    assert out["ok"] is False and out["partial"] is True
+    assert out["removed_files"] == 2 and out["freed_bytes"] == 72
+    assert out["redecrypt_error"] and "重建" in out["warning"]
+    assert "口令与账号对不上" not in str(out)
 
 
 # ---------- 更新暂存 ----------
@@ -204,6 +310,75 @@ def test_clean_updates_refuses_while_update_owns_files(workspace):
         RUNTIME.update_lock.release()
     assert "正在进行" in out["error"]
     assert os.path.isfile(archive)
+
+
+def _update_result(root, phase):
+    data = {"phase": phase, "pid": 42, "version": "1.2.3", "token": "abc"}
+    _write(root / "result.json", json.dumps(data))
+
+
+@pytest.mark.parametrize("phase", ["failed", "rolled_back", "success", "restarting"])
+def test_clean_updates_keeps_recovery_and_unrecognized_files(workspace, phase, monkeypatch):
+    monkeypatch.setattr(updater, "_process_alive", lambda pid: False)
+    root = workspace / "updates"
+    _update_result(root, phase)
+    _write(root / "backup-1.2.3-abc" / "nested" / "Flandora-v1.2.3.zip")
+    _write(root / "apply-abc.log")
+    _write(root / "notes.txt")
+    _write(root / "staging-unrelated" / "manual.zip")
+    kept = _tree(root)
+    for name in (
+        "Flandora-v1.2.3.zip",
+        "pending.json",
+        "Flandora-v1.2.4.zip.part",
+        "staging-1.2.3-0123abcd/app/a",
+        "staging-1.2.3-0123abcd/app/b",
+    ):
+        _write(root / name, "123")
+    stats = storage.updates_stats()
+    out = storage.clean_updates()
+    assert _tree(root) == kept
+    assert out["removed_files"] == stats["cleanable_files"] == 5
+    assert out["freed_bytes"] == stats["cleanable_bytes"] == 15
+    assert storage.updates_stats()["cleanable_files"] == 0
+    assert storage.clean_updates()["removed_files"] == 0
+    assert _tree(root) == kept
+
+
+@pytest.mark.parametrize("phase", ["restarting", "installing", "unknown", "corrupt", "unreadable"])
+def test_clean_updates_refuses_active_or_uncertain_transaction(workspace, monkeypatch, phase):
+    root = workspace / "updates"
+    _write(root / "Flandora-v1.2.3.zip")
+    _update_result(root, "restarting" if phase == "unreadable" else phase)
+    monkeypatch.setattr(updater, "_process_alive", lambda pid: True)
+    if phase == "corrupt":
+        _write(root / "result.json", "{")
+    if phase == "unreadable":
+
+        def deny(*args, **kwargs):
+            raise PermissionError("暂不可读")
+
+        monkeypatch.setattr(updater, "open", deny, raising=False)
+    before = _tree(root)
+    response = storage_api.api_storage_clean({"target": "updates"})
+    assert _tree(root) == before
+    assert response.status_code == 409 and json.loads(response.body)["error"]
+    assert not RUNTIME.update_lock.locked()
+
+
+def test_clean_updates_stop_if_script_status_cannot_be_checked(workspace, monkeypatch):
+    root = workspace / "updates"
+    _write(root / "pending.json")
+    _update_result(root, "restarting")
+
+    def unknown(pid):
+        raise OSError("无法查询脚本状态")
+
+    monkeypatch.setattr(updater, "_process_alive", unknown)
+    before = _tree(root)
+    response = storage_api.api_storage_clean({"target": "updates"})
+    assert response.status_code == 409
+    assert _tree(root) == before and not RUNTIME.update_lock.locked()
 
 
 # ---------- 日志 ----------
@@ -346,27 +521,41 @@ def test_clean_endpoint_runs_a_known_target(workspace):
     assert got["removed_files"] == 2
 
 
-def test_messages_endpoint_validates_days(workspace):
-    rest = storage_api.api_storage_messages({"action": "prune", "days": 0})
+@pytest.mark.parametrize("days", [0, 3651, 1.5, 1.0, True, False, "1", "七天", None])
+def test_messages_endpoint_validates_days_before_writing(workspace, days):
+    now = int(time.time())
+    _seed(ob_store.message_store(), [now - hours * 3600 for hours in (10, 30, 48)])
+    ob_store.reset_singletons()
+    before = _tree(workspace)
+    rest = storage_api.api_storage_messages({"action": "prune", "days": days})
     assert isinstance(rest, JSONResponse) and rest.status_code == 400
+    with pytest.raises(ValueError):
+        storage.messages_prune(days)
+    assert ob_store._store is None and _tree(workspace) == before
+    assert [row["message_id"] for row in ob_store.message_store().recent()] == [3, 2, 1]
 
-    rest = storage_api.api_storage_messages({"action": "prune", "days": "七天"})
-    assert isinstance(rest, JSONResponse) and rest.status_code == 400
+
+def test_messages_endpoint_rejects_unknown_action(workspace):
 
     rest = storage_api.api_storage_messages({"action": "压缩"})
     assert isinstance(rest, JSONResponse) and rest.status_code == 400
 
 
-def test_messages_endpoint_prunes(workspace):
+@pytest.mark.parametrize("days", [1, 3650])
+def test_messages_endpoint_prunes(workspace, days, monkeypatch):
     store = ob_store.message_store()
-    now = int(time.time())
-    _seed(store, [now - 30 * 86400, now])
+    now = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: now + 0.5)
+    cutoff = now - days * 86400
+    _seed(store, [cutoff - 1, cutoff, cutoff + 1])
 
-    got = storage_api.api_storage_messages({"action": "prune", "days": 1})
+    got = storage_api.api_storage_messages({"action": "prune", "days": days})
 
-    assert got["ok"] is True
+    assert got["ok"] is True and got["days"] == days
     assert got["removed_rows"] == 1
-    assert got["rows"] == 1
+    assert got["rows"] == 2
+    ob_store.reset_singletons()
+    assert [row["message_id"] for row in ob_store.message_store().recent()] == [3, 2]
 
 
 # ---------- 日志策略 ----------

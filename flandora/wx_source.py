@@ -138,6 +138,8 @@ class WxLocalSource:
         self.stale_seconds = max(stale, self.backfill_seconds) if stale else 0
         self.poll_seconds = max(0.2, float(poll_seconds or 0.5))
         self.cursors = {}
+        # 初见时固定 (末行号, 时间分界)，跨批或读取重试时不平移窗口。
+        self._initial_ranges: dict[str, tuple[int, int]] = {}
         self.names = {}
         # 本进程开始收件的时刻：启动之后新出现的会话靠它划分「历史」与「刚到的」
         self.started_at = int(time.time())
@@ -170,6 +172,7 @@ class WxLocalSource:
                 fresh = [m for m in msgs if (m["create_time"] or 0) >= cutoff]
                 if fresh:
                     cursor = min(int(m["local_id"]) for m in fresh) - 1
+                    self._initial_ranges[username] = (latest, cutoff)
                     replayed += len(fresh)
                     if len(fresh) == len(msgs) == PRIME_LIMIT:
                         log.warning(
@@ -186,7 +189,7 @@ class WxLocalSource:
             log.info(f"本地库收件：已就位，{len(self.cursors)} 个会话从当前位置开始")
         sent = self._backfill_outgoing()
         if sent:
-            log.info(f"本地库出站号：补报 {sent} 条已发消息，绑号按发出时刻就近认领")
+            log.info(f"本地库出站号：补报 {sent} 条已发消息，只认领同会话内唯一匹配的文字")
 
     # ---------- 轮询 ----------
 
@@ -201,13 +204,18 @@ class WxLocalSource:
             self.prime()
         self.store.refresh()
         self._adopt_new_image_key()
+        # 轮询以整轮列表交付；任一会话的异常逸出，先前会话的进度也不能提交。
+        cursors = self.cursors.copy()
+        outgoing = []
         out = []
-        stale_cutoff = int(time.time()) - self.stale_seconds if self.stale_seconds else 0
+        now = int(time.time())
+        stale_cutoff = now - self.stale_seconds if self.stale_seconds else 0
+        cutoff = now - self.backfill_seconds if self.backfill_seconds else self.started_at
         for s in self.store.sessions():
             username = s["username"]
             if self.ignore_official and is_official_username(username):
                 continue
-            cursor = self.cursors.get(username)
+            cursor = cursors.get(username)
             if cursor is None:
                 # 会话是本进程跑起来之后才出现的。启动时那份名单里没有它，显示名要现取
                 # 一次，否则群里只会显示 123456@chatroom 这类原始 ID，桥接也学不到群名。
@@ -215,8 +223,13 @@ class WxLocalSource:
                     self.names.update(self.store.display_names())
                 except Exception as e:  # noqa: BLE001 - 名字只影响展示，读不到不该挡住收件
                     log.debug("新会话 %s 的显示名读取失败：%s", username, e)
-                cursor = self._boundary_cursor(username, int(s["last_local_id"] or 0))
-                self.cursors[username] = cursor
+                boundary = self._initial_ranges.setdefault(
+                    username, (int(s["last_local_id"] or 0), cutoff)
+                )
+                cursor = self._boundary_cursor(username, *boundary)
+                if cursor is None:
+                    continue
+                cursors[username] = cursor
                 log.info(
                     f"本地库收件：新会话 {self.names.get(username) or username}，"
                     f"从 local_id {cursor} 之后开始读"
@@ -227,12 +240,15 @@ class WxLocalSource:
                 log.debug("读取 %s 的消息失败：%s", username, e)
                 continue
             stale = []
+            initial_end, initial_cutoff = self._initial_ranges.get(username, (0, 0))
             for m in msgs:
-                self.cursors[username] = max(self.cursors[username], m["local_id"])
+                cursors[username] = max(cursors[username], m["local_id"])
                 if m["outgoing"]:
-                    self._report_outgoing(username, m)
+                    outgoing.append((username, m))
                     continue
                 sent_at = m["create_time"] or 0
+                if m["local_id"] <= initial_end and sent_at < initial_cutoff:
+                    continue
                 if stale_cutoff and sent_at and sent_at < stale_cutoff:
                     stale.append(sent_at)
                     continue
@@ -243,17 +259,26 @@ class WxLocalSource:
                     f"发送时间早于 {self.stale_seconds} 秒的消息（多为离线期间同步进来的，"
                     f"最老 {int(time.time()) - min(stale)} 秒前），不推送"
                 )
+        self.cursors = cursors
+        self._initial_ranges = {
+            name: boundary
+            for name, boundary in self._initial_ranges.items()
+            if cursors.get(name, -1) < boundary[0]
+        }
+        for username, msg in outgoing:
+            self._report_outgoing(username, msg)
         return out
 
     def _report_outgoing(self, username: str, msg) -> None:
-        """把自己发出的一条消息的服务端号与发出时刻报给上层。绑号失败不影响收件。"""
+        """只用明确的文字原文认领服务端号，不能拿媒体占位文字匹配。"""
         if self.on_outgoing is None:
             return
         server_id = str(msg.get("server_id") or "")
         if not server_id:
             return
         try:
-            self.on_outgoing(username, server_id, float(msg.get("create_time") or 0))
+            text = str(msg.get("text") or "") if msg.get("kind") == "text" else ""
+            self.on_outgoing(username, server_id, float(msg.get("create_time") or 0), text)
         except Exception as e:  # noqa: BLE001 - 绑号只影响引用回查，不该挡住收件
             log.debug("出站服务端号上报失败（%s）：%s", username, e)
 
@@ -261,9 +286,8 @@ class WxLocalSource:
         """启动时补报已经发出去的消息。
 
         轮询只看游标之后的新行，重启前发出的消息永远等不到上报，客户端引用它们时回查
-        不到原文。这里按会话回看尾部若干条，把带服务端号的出站行报一遍——绑号按发出
-        时刻就近认领（见 ``ob_ids.bind_pending_outgoing``），已经绑过的号由上层按服务端
-        号先查一次挡掉。
+        不到原文。这里按会话回看尾部若干条，把带服务端号的出站行报一遍。上层用会话、
+        发出时刻与原文核对，已绑定或无法唯一认领的消息不改绑。
         """
         if self.on_outgoing is None:
             return 0
@@ -282,8 +306,8 @@ class WxLocalSource:
                 reported += 1
         return reported
 
-    def _boundary_cursor(self, username: str, latest: int) -> int:
-        """新会话的起读游标：分界之前最后一条的 local_id（没有就是 0）。
+    def _boundary_cursor(self, username: str, latest: int, cutoff: int) -> int | None:
+        """新会话从窗口内最小行号开始读；无法确定时保留分界，下一轮重试。
 
         分界与 :meth:`prime` 同一口径——不开回填是「本进程启动的时刻」，开了回填是
         「最近 backfill_seconds 秒」。分界之前的算历史，不重放；分界之后的照常推，
@@ -295,18 +319,17 @@ class WxLocalSource:
         """
         if latest <= 0:
             return 0
-        if self.backfill_seconds > 0:
-            cutoff = int(time.time()) - self.backfill_seconds
-        else:
-            cutoff = self.started_at
         start = max(0, latest - PRIME_LIMIT)
         try:
-            msgs = self.store.messages(username, start, limit=PRIME_LIMIT + 1)
+            msgs = self.store.messages(username, start, limit=PRIME_LIMIT)
         except WxStoreError as e:
             log.debug("读取新会话 %s 的历史失败：%s", username, e)
-            return latest
-        history = [m["local_id"] for m in msgs if (m["create_time"] or 0) < cutoff]
-        return max(history) if history else start
+            return None
+        initial = [m for m in msgs if m["local_id"] <= latest]
+        fresh = [m["local_id"] for m in initial if (m["create_time"] or 0) >= cutoff]
+        if fresh:
+            return min(fresh) - 1
+        return max((m["local_id"] for m in initial), default=start)
 
     def _to_data(self, session, msg):
         username = session["username"]
@@ -495,8 +518,8 @@ def _image_key_watcher(current_wxid: str):
 def build_source(key_file: str = None, on_outgoing=None) -> WxLocalSource:
     """按配置开一个收件源。
 
-    ``on_outgoing(talker, server_id, sent_at)`` 是可选回调：轮询到自己发出的消息时，
-    把它的服务端号与发出时刻交给上层绑到 message_id 上（客户端引用机器人自己的消息时
+    ``on_outgoing(talker, server_id, sent_at, text)`` 是可选回调：轮询到自己发出的消息时，
+    把服务端号、发出时刻与文字交给上层匹配 message_id（客户端引用机器人自己的消息时
     要用）；启动时还会按会话尾部补报一遍，重启之前发出的消息也绑得上。
     """
     root = config.WECHAT_FILES_ROOT or wechat_account.default_root()

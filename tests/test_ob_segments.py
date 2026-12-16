@@ -1,8 +1,8 @@
 """消息段与 CQ 码编解码。
 
 CQ 码是 OneBot v11 的可选字符串形态：文本与 ``[CQ:type,k=v]`` 混排，值和文本都要
-转义 ``& [ ] ,`` 四个字符。这里断言的重点是**不丢内容**：不认识的 CQ 码、残缺的
-参数、没闭合的方括号都必须原样留在文本里，客户端发来的半句话不能凭空消失。
+转义 ``& [ ] ,`` 四个字符。语法完整的未知段保留类型与参数，无法解析的 CQ 码则
+保留为文本，客户端发来的半句话不能凭空消失。
 """
 
 import os
@@ -14,6 +14,7 @@ if REPO_ROOT not in sys.path:
 
 import pytest  # noqa: E402
 
+from flandora import ob_protocol  # noqa: E402
 from flandora import ob_segments as S  # noqa: E402
 
 
@@ -64,7 +65,9 @@ def test_roundtrip_through_cq():
 def test_unknown_cq_type_survives_roundtrip():
     """不认识的段类型照样保留：类型名与参数都原样往返，不吞内容。"""
     text = "看[CQ:unknown_seg,x=1]这个"
-    assert S.segments_to_cq(S.parse_cq(text)) == text
+    parsed = S.parse_cq(text)
+    assert parsed[1] == {"type": "unknown_seg", "data": {"x": "1"}}
+    assert S.segments_to_cq(parsed) == text
 
 
 def test_broken_cq_stays_literal():
@@ -97,6 +100,20 @@ def test_normalize_accepts_missing_data_object():
 def test_auto_escape_treats_string_as_plain_text():
     segs = S.normalize_message("[CQ:image,file=x.png]", auto_escape=True)
     assert segs == [S.text_segment("[CQ:image,file=x.png]")]
+
+
+@pytest.mark.parametrize("fmt", ["array", "string"])
+def test_global_archive_format_preserves_structured_broadcast(fmt, monkeypatch, isolated_store):
+    sent = []
+    monkeypatch.setattr(ob_protocol.config, "OB_MESSAGE_FORMAT", fmt)
+    monkeypatch.setattr(ob_protocol, "push_event_broadcast", lambda event: sent.append(event) or 1)
+    segments = [{"type": "at", "data": {"qq": 123}}]
+    cq = S.segments_to_cq(segments)
+    event = {"message_id": 1, "post_type": "message", "message": segments, "raw_message": cq}
+    assert ob_protocol.push_event(event) == 1
+    stored = ob_protocol.ob_store.message_store().get(1)
+    assert stored["message"] == (cq if fmt == "string" else segments)
+    assert sent[0]["message"][0]["data"]["qq"] == 123
 
 
 @pytest.mark.parametrize(

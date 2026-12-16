@@ -7,7 +7,11 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
+import pytest
+
+from flandora import wx_source
 from flandora.wx_source import PRIME_LIMIT, WxLocalSource
 
 
@@ -195,21 +199,21 @@ def test_self_sent_messages_are_reported_not_pushed():
     """自己发出的消息不推送（防自回环），但要把服务端号交给上层绑号。"""
     store = _StubStore([{"username": "wxid_a", "is_group": False, "last_local_id": 0}])
     seen = []
-    src = _source(store, on_outgoing=lambda talker, sid, when: seen.append((talker, sid, when)))
+    src = _source(store, on_outgoing=lambda *args: seen.append(args))
     src.prime()
 
     now = int(time.time())
     store.add_message("wxid_a", 1, now, "我发的", outgoing=True, server_id="srv-1")
     assert src.poll() == []
-    assert seen == [("wxid_a", "srv-1", float(now))]
+    assert seen == [("wxid_a", "srv-1", float(now), "我发的")]
 
     # 本地库还没回读到服务端号的行：只跳推送，不报空号
     store.add_message("wxid_a", 2, now, "还没回读到", outgoing=True)
     assert src.poll() == []
-    assert seen == [("wxid_a", "srv-1", float(now))]
+    assert seen == [("wxid_a", "srv-1", float(now), "我发的")]
 
     # 绑号抛异常不该挡住收件
-    def boom(talker, sid, when):
+    def boom(talker, sid, when, text):
         raise RuntimeError("bind failed")
 
     src.on_outgoing = boom
@@ -217,7 +221,17 @@ def test_self_sent_messages_are_reported_not_pushed():
     assert src.poll() == []
     store.add_message("wxid_a", 4, now, "收到一条", server_id="srv-3")
     assert [m["content"] for m in src.poll()] == ["收到一条"]
-    assert seen == [("wxid_a", "srv-1", float(now))]
+    assert seen == [("wxid_a", "srv-1", float(now), "我发的")]
+
+
+@pytest.mark.parametrize("kind", ["file", "image", None])
+def test_outgoing_placeholder_never_used_to_match_sent_text(kind):
+    seen = []
+    src = _source(_StubStore(), on_outgoing=lambda *args: seen.append(args))
+    src._report_outgoing(
+        "peer", {"server_id": "sid", "create_time": 5, "kind": kind, "text": "[图片]"}
+    )
+    assert seen == [("peer", "sid", 5, "")]
 
 
 def test_new_session_refreshes_display_names():
@@ -239,10 +253,10 @@ def test_startup_reports_already_sent_messages():
     store.add_message("wxid_a", 1, now - 60, "重启前发的", outgoing=True, server_id="srv-old")
     store.add_message("wxid_a", 2, now - 30, "重启前收到的", server_id="srv-in")
     seen = []
-    src = _source(store, on_outgoing=lambda talker, sid, when: seen.append((talker, sid, when)))
+    src = _source(store, on_outgoing=lambda *args: seen.append(args))
     src.prime()
 
-    assert seen == [("wxid_a", "srv-old", float(now - 60))]
+    assert seen == [("wxid_a", "srv-old", float(now - 60), "重启前发的")]
     # 补报不改变收件：启动前的那条照旧算历史，不重放
     assert src.poll() == []
 
@@ -342,7 +356,7 @@ def test_stale_gate_does_not_hide_own_outgoing_binding():
     src = WxLocalSource(
         store,
         stale_seconds=600,
-        on_outgoing=lambda talker, sid, when: seen.append(sid),
+        on_outgoing=lambda talker, sid, when, text: seen.append(sid),
     )
     src.started_at = now
     src.prime()
@@ -350,3 +364,88 @@ def test_stale_gate_does_not_hide_own_outgoing_binding():
     store.add_message("wxid_a", 1, now - 7200, "我很早发的", outgoing=True, server_id="srv-x")
     assert src.poll() == []
     assert seen == ["srv-x"]
+
+
+@pytest.mark.parametrize("error", [OSError, wx_source.WxStoreError])
+def test_poll_commits_only_returned_batches(error, monkeypatch):
+    store = _StubStore()
+    for chat in ("a", "b"):
+        store.add_session(chat, 0)
+    sent = []
+    src = _source(store, on_outgoing=lambda *args: sent.append(args[1]))
+    src.prime()
+    store.add_message("a", 1, src.started_at, "自己发出", outgoing=True, server_id="out")
+    for i in range(2, 403):
+        store.add_message("a", i, src.started_at, str(i))
+    read = store.messages
+
+    def faulty(username, *args, **kwargs):
+        if username == "b":
+            raise error("本轮读取失败")
+        return read(username, *args, **kwargs)
+
+    monkeypatch.setattr(store, "messages", faulty)
+    if error is OSError:
+        with pytest.raises(error):
+            src.poll()
+        assert src.cursors["a"] == 0 and not sent
+        rows = []
+    else:
+        rows = src.poll()
+        assert len(rows) == wx_source.MAX_BATCH - 1
+    monkeypatch.setattr(store, "messages", read)
+    for _ in range(4):
+        rows.extend(src.poll())
+    assert [r["localId"] for r in rows] == list(range(2, 403))
+    assert sent == ["out"]
+
+
+def test_boundary_failure_retries_the_original_window(monkeypatch):
+    now = 10000
+    monkeypatch.setattr(wx_source, "time", SimpleNamespace(time=lambda: now))
+    store = _StubStore()
+    store.add_session("a", 0)
+    src = _source(store, backfill_seconds=600)
+    src.prime()
+    store.add_session("b", 2)
+    store.add_message("a", 1, now, "a1")
+    store.add_message("b", 1, now - 601, "历史")
+    store.add_message("b", 2, now - 600, "b1")
+    read = store.messages
+
+    def faulty(username, *args, **kwargs):
+        if username == "b":
+            raise wx_source.WxStoreError("分界读取失败")
+        return read(username, *args, **kwargs)
+
+    monkeypatch.setattr(store, "messages", faulty)
+    assert [row["content"] for row in src.poll()] == ["a1"]
+    assert "b" not in src.cursors
+    monkeypatch.setattr(store, "messages", read)
+    now += 10
+    store.add_message("b", 3, now, "b2")
+    assert [row["content"] for row in src.poll()] == ["b1", "b2"]
+    assert src.poll() == []
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_backfill_checks_time_per_row_across_batches(existing, monkeypatch):
+    now = 10000
+    monkeypatch.setattr(wx_source, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(wx_source, "MAX_BATCH", 1)
+    store = _StubStore()
+    src = _source(store, backfill_seconds=600)
+    if not existing:
+        src.prime()
+    store.add_session("a", 3)
+    for i, ts in enumerate((9999, 9000, 9400), 1):
+        store.add_message("a", i, ts, str(i))
+    if existing:
+        src.prime()
+    rows = src.poll()
+    now += 10
+    # 初始化之后的新行不再受回填分界约束；本用例未开年龄闸。
+    store.add_message("a", 4, 9000, "4")
+    for _ in range(4):
+        rows.extend(src.poll())
+    assert [row["localId"] for row in rows] == [1, 3, 4]

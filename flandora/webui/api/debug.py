@@ -51,7 +51,7 @@ async def api_debug_invoke(payload: dict):
     action = str(data.get("action") or "").strip()
     if not action:
         return JSONResponse({"ok": False, "error": "action 不能为空"}, 400)
-    params = data.get("params") or {}
+    params = data.get("params", {})
     if not isinstance(params, dict):
         return JSONResponse({"ok": False, "error": "params 必须是对象"}, 400)
 

@@ -73,10 +73,12 @@ _COLUMNS = (
 )
 
 
-def _local_hour_start(ts: float) -> int:
-    """本地时区下 ``ts`` 所在那一小时的起点（Unix 秒）。"""
-    lt = time.localtime(ts)
-    return int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, 0, 0, 0, 0, -1)))
+def archive_stats(con: sqlite3.Connection) -> dict:
+    """统计可复用已有连接，也可用独立的只读连接，避免初始化空库。"""
+    rows, oldest, newest = con.execute(
+        "SELECT COUNT(*), MIN(time), MAX(time) FROM messages"
+    ).fetchone()
+    return {"rows": rows, "oldest": int(oldest or 0), "newest": int(newest or 0)}
 
 
 class MessageStore:
@@ -213,14 +215,7 @@ class MessageStore:
     def stats(self) -> dict:
         """行数与时间跨度（秒）。老库可能为空，这时两端都是 0。"""
         with self._lock:
-            row = self._con.execute(
-                "SELECT COUNT(*) AS n, MIN(time) AS oldest, MAX(time) AS newest FROM messages"
-            ).fetchone()
-        return {
-            "rows": int(row["n"] or 0),
-            "oldest": int(row["oldest"] or 0),
-            "newest": int(row["newest"] or 0),
-        }
+            return archive_stats(self._con)
 
     # ---------- 面板统计（按 time 聚合，读的是长期事实） ----------
 
@@ -238,18 +233,15 @@ class MessageStore:
             ).fetchone()
         return {"events": int(row["events"] or 0), "messages": int(row["messages"] or 0)}
 
-    def hourly_messages_since(self, since: float) -> dict:
-        """``since`` 之后按小时分桶的消息条数，键是那一小时的起点（本地时区，Unix 秒）。"""
+    def hourly_messages(self, hours: range) -> dict[int, int]:
+        """以给定窗口的起点为基准聚合收件，键为各区间起始的 Unix 秒。"""
         with self._lock:
             rows = self._con.execute(
-                "SELECT time FROM messages WHERE time >= ? AND post_type = 'message'",
-                (int(since),),
+                "SELECT (time - ?) / ? AS bucket, COUNT(*) AS n FROM messages"
+                " WHERE time >= ? AND time < ? AND post_type = 'message' GROUP BY bucket",
+                (hours.start, hours.step, hours.start, hours.stop),
             ).fetchall()
-        buckets: dict[int, int] = {}
-        for row in rows:
-            start = _local_hour_start(row["time"])
-            buckets[start] = buckets.get(start, 0) + 1
-        return buckets
+        return {hours[row["bucket"]]: row["n"] for row in rows}
 
     def active_chats_since(self, since: float, limit: int = 10) -> list:
         """``since`` 之后发消息最多的会话，多的在前。

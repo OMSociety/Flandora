@@ -1,8 +1,7 @@
 """网络组：OneBot 入口运行态、实时日志缓冲、消息统计。
 
-三个端点都是只读视图：入口状态问 ``ob_network``，日志读核心侧事件总线的缓冲
-（``runtime.events``），统计读消息存档（``ob_store``）——重启不清零，也不受内存
-缓冲条数上限的影响。都不触发任何采集或清理。
+入口状态问 ``ob_network``，日志与本次运行的发送统计读 ``runtime.events``，
+收件与已存档事件统计读 ``ob_store``。
 """
 
 import time
@@ -38,35 +37,32 @@ def api_logs(limit: int = 200):
 def api_stats():
     """仪表盘统计：今日条数、最近 24 小时曲线、活跃会话。
 
-    「今日」与曲线的接收侧读消息存档——重启不清零，也不受内存缓冲 300 条上限的
-    影响。发送方向不入存档（它是客户端发来的动作，不是推送事件），只有本次运行的
-    计数可用，所以曲线里的发送柱只覆盖本次运行。
+    发件另有存档，计入今日已存档事件。发送柱只读本进程的计数缓冲，
+    与累计发送数一起在进程重启时归零。
     """
     now = time.time()
+    hours = events.stats_hours(now)
+    outbound = events.EVENTS.hourly_sent(hours)
     local = time.localtime(now)
     today_start = int(time.mktime((local.tm_year, local.tm_mon, local.tm_mday, 0, 0, 0, 0, 0, -1)))
     store = ob_store.message_store()
 
     counts = store.counts_since(today_start)
 
-    # 最近 24 小时按小时分桶：接收来自存档，发送来自本次运行的消息缓冲
-    inbound = {}
-    for start, n in store.hourly_messages_since(now - 86400).items():
-        inbound[time.strftime("%H", time.localtime(start))] = n
-    outbound = {}
-    for m in events.EVENTS.messages_copy():
-        if m.get("dir") != "out" or now - m.get("ts", 0) > 86400:
-            continue
-        label = time.strftime("%H", time.localtime(m["ts"]))
-        outbound[label] = outbound.get(label, 0) + 1
-
-    hourly = []
-    for i in range(23, -1, -1):
-        h = time.strftime("%H", time.localtime(now - i * 3600))
-        hourly.append({"hour": h, "in": inbound.get(h, 0), "out": outbound.get(h, 0)})
+    inbound = store.hourly_messages(hours)
+    hourly = [
+        {
+            "start": start,
+            "end": start + hours.step,
+            "hour": time.strftime("%H", time.localtime(start)),
+            "in": inbound.get(start, 0),
+            "out": outbound.get(start, 0),
+        }
+        for start in hours
+    ]
 
     top_contacts = []
-    for item in store.active_chats_since(now - 86400, limit=10):
+    for item in store.active_chats_since(hours.start, limit=10):
         oid = int(item.get("id") or 0)
         name = str(item.get("name") or "") or ob_ids.lookup_name(oid) or str(oid)
         top_contacts.append({"contact": name, "count": int(item.get("count") or 0)})

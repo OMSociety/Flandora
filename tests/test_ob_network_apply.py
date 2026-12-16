@@ -1,15 +1,16 @@
 """保存网络入口后立刻生效：新增的起、删掉的停、改过的重建、没动的不动。
 
 入口改动要当场生效：面板上那条「待保存」写的就是「文件里有、运行态里没有」。
-这组用例用真端口把 apply 的四种情况各跑一遍，最后再走一次「保存配置 →
-没有」。这组用例用真端口把 apply 的四种情况各跑一遍，最后再走一次「保存配置 →
-运行态跟着变」的完整链路。
+用回环端口验证四种入口变更和配置保存链路，用门闩控制多次保存与停止的交叠。
 """
 
 import asyncio
 import socket
+import threading
 
-from flandora import config, ob_network
+import pytest
+
+from flandora import config, ob_network, ob_server
 
 
 def _free_port() -> int:
@@ -85,6 +86,176 @@ def test_apply_before_start_only_records_the_config():
 
     assert mgr.apply([_node(2, "extra")]) is None
     assert [n["name"] for n in mgr.status()] == ["extra"]
+
+
+@pytest.mark.parametrize("stop_during_change", [False, True])
+def test_overlapping_changes_drain_before_stop(monkeypatch, stop_during_change):
+    async def main():
+        closing, release = asyncio.Event(), asyncio.Event()
+        live = set()
+        started = []
+        mgr = ob_network.NetworkManager()
+
+        class Client:
+            async def close(self, **kwargs):
+                closing.set()
+                await release.wait()
+
+        async def serve(node):
+            path = node["path"]
+            started.append(path)
+            live.add(path)
+            try:
+                await asyncio.Future()
+            finally:
+                live.remove(path)
+
+        monkeypatch.setattr(mgr, "_supervise", serve)
+        mgr.configure([_node(1, path="/a")])
+        mgr.start(asyncio.get_running_loop())
+        await asyncio.sleep(0)
+        mgr._connections["default"].add(Client())
+        first = mgr.apply([_node(1, path="/b")])
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        second = mgr.apply([_node(1, path="/c")])
+        stop = asyncio.create_task(mgr.stop()) if stop_during_change else None
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(asyncio.wrap_future(first), asyncio.wrap_future(second))
+        if stop is not None:
+            await stop
+            assert started == ["/a"]
+        else:
+            assert live == {"/c"}
+            assert started == ["/a", "/c"]
+            assert mgr._node_conf["default"]["path"] == mgr.status()[0]["path"] == "/c"
+            await mgr.stop()
+        assert not live and not mgr._node_tasks
+        assert mgr.status()[0]["state"] == "stopped"
+
+    asyncio.run(asyncio.wait_for(main(), timeout=5))
+
+
+def test_stop_clears_listener_readiness():
+    async def main():
+        mgr = ob_network.NetworkManager()
+        mgr.configure([_node(_free_port()), _node(1, "off", enabled=False)])
+        mgr.start(asyncio.get_running_loop())
+        try:
+            await _wait_listening(mgr, ["default"])
+            assert mgr.local_readiness() == (True, [])
+        finally:
+            await mgr.stop()
+        assert mgr.local_readiness() == (False, ["default"])
+        assert [(s["state"], s["connections"], s["error"]) for s in mgr.status()] == [
+            ("stopped", 0, ""),
+            ("disabled", 0, ""),
+        ]
+
+    asyncio.run(main())
+
+
+def test_repeated_stop_waits_for_inflight_change(monkeypatch):
+    closing, release, done = threading.Event(), threading.Event(), threading.Event()
+    mgr = ob_network.NetworkManager()
+    srv = ob_server.OneBotServer()
+
+    async def serve(node):
+        mgr._state[node["name"]] = "listening"
+        try:
+            await asyncio.Future()
+        finally:
+            closing.set()
+            await asyncio.to_thread(release.wait, 3)
+            done.set()
+
+    monkeypatch.setattr(ob_network, "manager", lambda: mgr)
+    monkeypatch.setattr(config, "OB_NETWORKS", [_node(1)])
+    monkeypatch.setattr(mgr, "_supervise", serve)
+    assert srv.start()
+    try:
+        change = mgr.apply([_node(2)])
+        assert closing.wait(2)
+        assert not srv.stop(timeout=0.1)
+        assert not srv.stop(timeout=0.1)
+    finally:
+        release.set()
+        srv.stop()
+    assert done.is_set() and change.done()
+    assert not srv.is_running() and not mgr._node_tasks
+    assert mgr.loop is None
+
+
+def test_http_startup_is_owned_until_retirement(monkeypatch):
+    import uvicorn
+
+    async def main():
+        mgr = ob_network.NetworkManager()
+        starting, finished = asyncio.Event(), asyncio.Event()
+
+        async def serve(server):
+            starting.set()
+            while not server.should_exit:
+                await asyncio.sleep(0.01)
+            finished.set()
+
+        monkeypatch.setattr(uvicorn.Server, "serve", serve)
+        node = ob_network.normalize_node(
+            {"type": "http_server", "port": 1, "access_token": "tk"}, 0
+        )
+        mgr.configure([node])
+        mgr.start(asyncio.get_running_loop())
+        try:
+            await asyncio.wait_for(starting.wait(), timeout=1)
+            await asyncio.wrap_future(mgr.apply([]))
+            assert finished.is_set()
+        finally:
+            await mgr.stop()
+
+    asyncio.run(asyncio.wait_for(main(), timeout=3))
+
+
+def test_interval_change_restarts_the_wait(monkeypatch):
+    async def main():
+        waits, beats = asyncio.Queue(), []
+        mgr = ob_network.NetworkManager()
+        node = _node(1)
+
+        async def wait(interval):
+            tick = asyncio.Event()
+            waits.put_nowait((interval, tick))
+            await tick.wait()
+
+        async def serve(node):
+            await asyncio.Future()
+
+        async def capture(payload):
+            if payload.get("meta_event_type") == "heartbeat":
+                beats.append(payload["interval"])
+
+        monkeypatch.setattr(asyncio, "sleep", wait)
+        monkeypatch.setattr(mgr, "_supervise", serve)
+        monkeypatch.setattr(mgr, "_broadcast", capture)
+        monkeypatch.setattr(config, "OB_HEARTBEAT_SECONDS", 3600)
+        mgr.configure([node])
+        mgr.start(asyncio.get_running_loop())
+        try:
+            assert (await waits.get())[0] == 3600
+            for seconds in (5, 30, 0, 10):
+                monkeypatch.setattr(config, "OB_HEARTBEAT_SECONDS", seconds)
+                await asyncio.wrap_future(mgr.apply([node]))
+                if not seconds:
+                    assert mgr._heartbeat_task is None and waits.empty()
+                    continue
+                delay, tick = await asyncio.wait_for(waits.get(), timeout=1)
+                assert delay == seconds
+                tick.set()
+                assert (await waits.get())[0] == seconds
+            assert beats == [5, 30, 10]
+        finally:
+            await mgr.stop()
+
+    asyncio.run(asyncio.wait_for(main(), timeout=5))
 
 
 def test_saving_config_applies_entries_live(tmp_path):

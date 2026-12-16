@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { messages, loadInitialMessages, clearMessages, MSG_CAP } from '../store'
+import { messages, loadRecentMessages, clearMessages, MSG_CAP } from '../store'
 import { wsState } from '../ws'
 import { formatClock, kindLabel } from '../utils/format'
 import AppIcon from '../components/AppIcon.vue'
@@ -30,12 +30,13 @@ function confirmClear() {
   clearMessages()
   confirmingClear.value = false
 }
-async function loadMessages() {
+async function loadMessages(retry = false) {
   if (loading.value) return
   loading.value = true
   loadError.value = ''
   try {
-    const res = await loadInitialMessages(200)
+    const res = await loadRecentMessages({ retry })
+    if (!res) return
     if (!res.ok || res.data?.ok === false || !Array.isArray(res.data?.messages)) {
       loadError.value = res.data?.error || (res.ok ? '响应格式异常' : res.status ? `HTTP ${res.status}` : '无法连接桥接服务')
     }
@@ -56,7 +57,7 @@ onMounted(loadMessages)
       </div>
       <div v-if="loadError" class="banner banner-danger" role="alert">
         <span>最近消息加载失败：{{ loadError }}{{ messages.length ? '。下方仅显示已收到的记录。' : '' }}</span>
-        <button class="btn btn-outline btn-sm" @click="loadMessages">重试</button>
+        <button class="btn btn-outline btn-sm" @click="loadMessages(true)">重试</button>
       </div>
       <div v-else-if="loading && !messages.length" class="empty" role="status">正在加载最近消息…</div>
       <div v-else-if="!messages.length" class="empty">

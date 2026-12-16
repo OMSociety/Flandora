@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .. import __version__, config
 from ..runtime import events
+from ..runtime.runtime import RUNTIME, WebListener
 from . import auth, deps, monitor
 from .api import ALL_ROUTERS
 
@@ -35,9 +36,11 @@ async def lifespan(_app):
     """启动时把事件循环交给核心侧总线，并挂上日志中继；退出时摘掉循环。"""
     events.EVENTS.set_loop(asyncio.get_running_loop())
     events.attach_log_relay()
-    log.info(f"[面板] FastAPI 面板已就绪 (v{VERSION})")
-    yield
-    events.EVENTS.set_loop(None)
+    log.info("[面板] 应用初始化完成 (v%s)", VERSION)
+    try:
+        yield
+    finally:
+        events.EVENTS.set_loop(None)
 
 
 async def _require_login(request: Request, call_next):
@@ -170,7 +173,15 @@ def run(host: str, port: int):
             "ssl_certfile": config.WEBUI_TLS_CERT_FILE,
             "ssl_keyfile": config.WEBUI_TLS_KEY_FILE,
         }
-    server = uvicorn.Server(
+
+    class PanelServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started:
+                RUNTIME.web_listener = WebListener(host, port, bool(tls))
+                log.info("[面板] 已监听 %s://%s:%d", "https" if tls else "http", host, port)
+
+    server = PanelServer(
         uvicorn.Config(
             app,
             host=host,
@@ -188,6 +199,7 @@ def run(host: str, port: int):
     try:
         server.run()
     finally:
+        RUNTIME.web_listener = None
         app.state.uvicorn_server = None
 
 

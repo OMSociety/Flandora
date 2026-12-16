@@ -27,6 +27,9 @@ import os
 import sqlite3
 import threading
 import time
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 
 from . import config
 
@@ -157,7 +160,31 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_msg_ids_talker_local
     ON msg_ids(talker, local_id) WHERE local_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_msg_ids_server
     ON msg_ids(server_id) WHERE server_id != '';
+CREATE TABLE IF NOT EXISTS pending_text (
+    message_id INTEGER PRIMARY KEY,
+    digest BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_text_digest ON pending_text(digest);
+CREATE TABLE IF NOT EXISTS uncertain_text (
+    attempt INTEGER PRIMARY KEY,
+    talker TEXT NOT NULL,
+    digest BLOB NOT NULL,
+    started REAL NOT NULL,
+    finished REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_uncertain_text ON uncertain_text(talker, digest, finished);
+CREATE TABLE IF NOT EXISTS history_alias (
+    history_id INTEGER PRIMARY KEY,
+    sent_id INTEGER NOT NULL UNIQUE
+);
 """
+
+
+@dataclass
+class _SendWindow:
+    active: int = 0
+    ambiguous: bool = False
+    arrivals: dict[str, tuple[float, float]] = field(default_factory=dict)
 
 
 class MessageIds:
@@ -171,6 +198,8 @@ class MessageIds:
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
+        # 早到的回读只留在本次执行内；未确认动作的排除依据则须经得起重启补报。
+        self._inflight: dict[tuple[str, bytes], _SendWindow] = {}
 
     def close(self) -> None:
         with self._lock:
@@ -190,70 +219,169 @@ class MessageIds:
             raise ValueError("会话标识必须是非空字符串")
         if not isinstance(local_id, int) or isinstance(local_id, bool):
             raise ValueError("本地行号必须是整数")
-        with self._lock:
+        with self._lock, self._conn:
             row = self._conn.execute(
-                "SELECT message_id, server_id FROM msg_ids WHERE talker = ? AND local_id = ?",
+                "SELECT message_id, server_id, outgoing FROM msg_ids WHERE talker = ? AND local_id = ?",
                 (talker, local_id),
             ).fetchone()
             if row is not None:
+                alias = self._conn.execute(
+                    "SELECT sent_id FROM history_alias WHERE history_id = ?", (row["message_id"],)
+                ).fetchone()
+                if alias:
+                    return int(alias[0])
+                if (
+                    outgoing
+                    and row["outgoing"]
+                    and not row["server_id"]
+                    and server_id
+                    and server_id != "0"
+                ):
+                    # 历史查询可能早于发送确认。原行号仍归旧游标，引用则指向已存档的发送号。
+                    sent = self._bound_send(talker, server_id)
+                    if sent is not None:
+                        self._conn.execute(
+                            "INSERT INTO history_alias(history_id, sent_id) VALUES (?, ?)",
+                            (row["message_id"], sent),
+                        )
+                        return sent
                 # 历史查询可能先于收件轮询分配行号，实时入站时才知道可回查的服务端号。
                 if not history and server_id and server_id != "0" and not row["server_id"]:
                     self._conn.execute(
                         "UPDATE msg_ids SET server_id = ? WHERE message_id = ?",
                         (server_id, row["message_id"]),
                     )
-                    self._conn.commit()
                 return int(row["message_id"])
             if outgoing and server_id and server_id != "0":
                 # 发送动作先返回消息号，微信落库后才能用同会话的服务端号补齐行号。
-                matches = self._conn.execute(
-                    "SELECT message_id FROM msg_ids WHERE talker = ? AND outgoing = 1"
-                    " AND server_id = ? AND server_id != '' AND local_id IS NULL LIMIT 2",
-                    (talker, server_id),
-                ).fetchall()
-                if len(matches) == 1:
-                    mid = int(matches[0]["message_id"])
+                mid = self._bound_send(talker, server_id)
+                if mid is not None:
                     self._conn.execute(
                         "UPDATE msg_ids SET local_id = ? WHERE message_id = ?", (local_id, mid)
                     )
-                    self._conn.commit()
                     return mid
             cur = self._conn.execute(
                 "INSERT INTO msg_ids (talker, local_id, server_id, outgoing, created)"
                 " VALUES (?, ?, ?, ?, ?)",
                 (talker, local_id, "" if history else server_id, int(bool(outgoing)), time.time()),
             )
-            self._conn.commit()
             return int(cur.lastrowid)
 
-    def allocate(self, talker: str, *, outgoing: bool = True) -> int:
+    def _bound_send(self, talker: str, server_id: str) -> int | None:
+        rows = self._conn.execute(
+            "SELECT message_id FROM msg_ids WHERE talker = ? AND outgoing = 1"
+            " AND server_id = ? AND server_id != '' AND local_id IS NULL"
+            " AND NOT EXISTS (SELECT 1 FROM history_alias WHERE sent_id = message_id) LIMIT 2",
+            (talker, server_id),
+        ).fetchall()
+        return int(rows[0][0]) if len(rows) == 1 else None
+
+    def allocate(self, talker: str, *, outgoing: bool = True, text: str = "") -> int:
         """给一条不在本地库里的消息（自己发出的）发一个新号。"""
         if not isinstance(talker, str) or not talker:
             raise ValueError("会话标识必须是非空字符串")
-        with self._lock:
+        with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO msg_ids (talker, local_id, server_id, outgoing, created)"
                 " VALUES (?, NULL, '', ?, ?)",
                 (talker, int(bool(outgoing)), time.time()),
             )
-            self._conn.commit()
-            return int(cur.lastrowid)
+            mid = int(cur.lastrowid)
+            if outgoing and text:
+                self._conn.execute(
+                    "INSERT INTO pending_text VALUES (?, ?)",
+                    (mid, hashlib.sha256(text.encode()).digest()),
+                )
+            return mid
 
-    def message_by_server(self, server_id: str) -> int | None:
+    def message_by_server(self, server_id: str, *, talker: str = "") -> int | None:
         """按微信服务端消息号回查 message_id。
 
         引用消息的 `<refermsg><svrid>` 就是被引消息的服务端号，收到引用时
         靠它把 `reply` 段还原成真正见过的 message_id；没见过就返回 None。
         """
-        if not server_id:
+        if not server_id or str(server_id) == "0":
             return None
         with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id FROM msg_ids WHERE server_id = ? AND server_id != ''"
+                " AND (? = '' OR talker = ?) LIMIT 2",
+                (str(server_id), talker, talker),
+            ).fetchall()
+        return int(rows[0][0]) if len(rows) == 1 else None
+
+    @contextmanager
+    def sending(self, talker: str, texts: list[str]):
+        """暂收本次可能早到的回读；所有动作发号后再核对唯一性。"""
+        counts = Counter(hashlib.sha256(text.encode()).digest() for text in texts if text)
+        confirmed = set()
+        windows = {}
+        with self._lock:
+            # 先记排除证据，不占用消息号。就算执行中断，同文的下一次请求也不能顶替它。
+            started = time.time()
+            with self._conn:
+                attempts = {
+                    digest: self._conn.execute(
+                        "INSERT INTO uncertain_text(talker, digest, started, finished) VALUES (?, ?, ?, ?)",
+                        (talker, digest, started, started),
+                    ).lastrowid
+                    for digest in counts
+                }
+            for digest, count in counts.items():
+                window = self._inflight.setdefault((talker, digest), _SendWindow())
+                window.active += 1
+                window.ambiguous |= count > 1 or window.active > 1
+                windows[digest] = window
+        try:
+            yield confirmed
+        finally:
+            with self._lock:
+                for digest, window in windows.items():
+                    window.active -= 1
+                    if not window.active:
+                        del self._inflight[talker, digest]
+                try:
+                    with self._conn:
+                        self._finish_sending(talker, windows, attempts, confirmed)
+                except sqlite3.Error as exc:
+                    log.warning("回读无法关联已确认的发送号：%s", exc)
+
+    def _finish_sending(
+        self,
+        talker: str,
+        windows: dict[bytes, _SendWindow],
+        attempts: dict[bytes, int],
+        confirmed: set[int],
+    ) -> None:
+        """仅解除本次唯一确认动作的排除标记；其余保留时间范围供迟到的回读核对。"""
+        sent = set()
+        for mid in confirmed:
             row = self._conn.execute(
-                "SELECT message_id FROM msg_ids WHERE server_id = ?"
-                " ORDER BY message_id DESC LIMIT 1",
-                (str(server_id),),
+                "SELECT digest FROM pending_text WHERE message_id = ?", (mid,)
             ).fetchone()
-        return int(row["message_id"]) if row is not None else None
+            if row:
+                sent.add(row[0])
+        finished = time.time()
+        for digest, window in windows.items():
+            attempt = attempts[digest]
+            if window.ambiguous or digest not in sent:
+                self._conn.execute(
+                    "UPDATE uncertain_text SET finished = ? WHERE attempt = ?", (finished, attempt)
+                )
+                continue
+            self._conn.execute("DELETE FROM uncertain_text WHERE attempt = ?", (attempt,))
+            if window.arrivals:
+                server, (when, tolerance) = window.arrivals.popitem()
+                self._bind_text(talker, server, when, tolerance, digest, confirmed=confirmed)
+
+    def _has_server(self, talker: str, server_id: str) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM msg_ids WHERE talker = ? AND server_id = ? AND server_id != ''",
+                (talker, server_id),
+            ).fetchone()
+            is not None
+        )
 
     def bind_pending_outgoing(
         self,
@@ -261,45 +389,80 @@ class MessageIds:
         server_id: str,
         sent_at: float,
         *,
+        text: str = "",
         tolerance: float = 120.0,
     ) -> int | None:
         """把一条还没绑服务端号的出站消息绑到 ``server_id``。
 
-        自己发出的消息在发号时就拿到了 message_id，但服务端号只有回读本地库才看得见
-        （客户端引用机器人自己的消息时，`<refermsg><svrid>` 指着它）。认领范围收在
-        ``sent_at`` 前后 ``tolerance`` 秒内，再在里面挑最早那条空号：轮询回读时新消息
-        与空号只差几秒，重启补报时同一次会话里发出的顺序也没变，两种情形都对得上；
-        隔得更远的空号不认领，免得把号绑到别的消息身上。
+        只接受同会话、时间窗内且正文一致的唯一待绑定动作。没有正文证据的旧号、
+        多动作的汇总号、媒体占位符均不能认领回读。
         """
-        if not isinstance(talker, str) or not talker or not server_id:
+        if (
+            not isinstance(talker, str)
+            or not talker
+            or not server_id
+            or str(server_id) == "0"
+            or not text
+        ):
             return None
         when = float(sent_at or 0.0)
         if when <= 0:
             return None
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT message_id FROM msg_ids"
-                " WHERE talker = ? AND outgoing = 1 AND local_id IS NULL AND server_id = ''"
-                " AND ABS(created - ?) <= ?"
-                " ORDER BY message_id ASC LIMIT 1",
-                (talker, when, max(0.0, float(tolerance))),
-            ).fetchone()
-            if row is None:
+        digest = hashlib.sha256(text.encode()).digest()
+        with self._lock, self._conn:
+            window = self._inflight.get((talker, digest))
+            if window:
+                if not window.ambiguous and not self._has_server(talker, str(server_id)):
+                    window.arrivals[str(server_id)] = (when, tolerance)
+                    window.ambiguous = len(window.arrivals) > 1
                 return None
-            message_id = int(row["message_id"])
-            self._conn.execute(
-                "UPDATE msg_ids SET server_id = ? WHERE message_id = ?",
-                (str(server_id), message_id),
-            )
-            self._conn.commit()
-            return message_id
+            return self._bind_text(talker, str(server_id), when, tolerance, digest)
+
+    def _bind_text(
+        self,
+        talker: str,
+        server_id: str,
+        when: float,
+        tolerance: float,
+        digest: bytes,
+        *,
+        confirmed: set[int] | None = None,
+    ) -> int | None:
+        tolerance = max(0.0, float(tolerance))
+        if (
+            self._has_server(talker, server_id)
+            or self._conn.execute(
+                "SELECT 1 FROM uncertain_text WHERE talker = ? AND digest = ?"
+                " AND finished >= ? AND started <= ? LIMIT 1",
+                (talker, digest, when - tolerance, when + tolerance),
+            ).fetchone()
+        ):
+            return None
+        rows = self._conn.execute(
+            "SELECT message_id FROM pending_text JOIN msg_ids USING(message_id)"
+            " WHERE digest = ? AND talker = ? AND outgoing = 1 AND local_id IS NULL"
+            " AND server_id = '' AND ABS(created - ?) <= ? LIMIT 2",
+            (digest, talker, when, tolerance),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        mid = int(rows[0][0])
+        if confirmed is not None and mid not in confirmed:
+            return None
+        self._conn.execute(
+            "UPDATE msg_ids SET server_id = ? WHERE message_id = ?", (server_id, mid)
+        )
+        self._conn.execute("DELETE FROM pending_text WHERE message_id = ?", (mid,))
+        return mid
 
     def lookup(self, message_id: int) -> dict | None:
         """按 message_id 回查归属（会话、本地行号、方向）。"""
         with self._lock:
             row = self._conn.execute(
-                "SELECT message_id, talker, local_id, server_id, outgoing, created"
-                " FROM msg_ids WHERE message_id = ?",
+                "SELECT m.message_id, m.talker, COALESCE(m.local_id, h.local_id) AS local_id,"
+                " m.server_id, m.outgoing, m.created FROM msg_ids AS m"
+                " LEFT JOIN history_alias AS a ON a.sent_id = m.message_id"
+                " LEFT JOIN msg_ids AS h ON h.message_id = a.history_id WHERE m.message_id = ?",
                 (message_id,),
             ).fetchone()
         if row is None:
@@ -391,8 +554,8 @@ def allocate_message_id(talker: str, **kwargs) -> int:
     return message_ids().allocate(talker, **kwargs)
 
 
-def message_by_server(server_id: str) -> int | None:
-    return message_ids().message_by_server(server_id)
+def message_by_server(server_id: str, *, talker: str = "") -> int | None:
+    return message_ids().message_by_server(server_id, talker=talker)
 
 
 def bind_pending_outgoing(
@@ -400,9 +563,12 @@ def bind_pending_outgoing(
     server_id: str,
     sent_at: float,
     *,
+    text: str = "",
     tolerance: float = 120.0,
 ) -> int | None:
-    return message_ids().bind_pending_outgoing(talker, server_id, sent_at, tolerance=tolerance)
+    return message_ids().bind_pending_outgoing(
+        talker, server_id, sent_at, text=text, tolerance=tolerance
+    )
 
 
 # ---------------------------------------------------------------- 机器人身份

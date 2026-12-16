@@ -116,12 +116,16 @@ class ManagerTray:
         if not self.process.is_running():
             self._notify("桥接没有在跑，先在菜单里点「启动桥接」")
             return
-        _, web_port = self.process.refresh_ports()
+        try:
+            web_port, address = paths.panel_address()
+        except (OSError, ValueError) as exc:
+            self._notify(f"无法读取面板地址：{exc}")
+            return
         if not self._wait_web_port(web_port, PANEL_WAIT_SECONDS):
             self._notify("面板还没起来，看一眼「打开日志」")
             return
         if paths.IS_WINDOWS:
-            os.startfile(f"http://127.0.0.1:{web_port}")  # noqa: S606
+            os.startfile(address)  # noqa: S606
 
     def _open_log(self, *_args) -> None:
         target = paths.BRIDGE_LOG if paths.BRIDGE_LOG.exists() else paths.DATA_DIR
@@ -139,8 +143,11 @@ class ManagerTray:
 
     def _quit(self, *_args) -> None:
         """停桥接再退管理器：托盘图标一消失，用户就没有别的地方能停它了。"""
-        self.process.stop()
-        self._icon.stop()
+        ok, message = self.process.stop()
+        if ok:
+            self._icon.stop()
+        else:
+            self._after_action(ok, message)
 
     def _after_action(self, ok: bool, message: str) -> None:
         """动作之后刷新状态；失败用气泡提示说一声（没有窗口可写）。"""

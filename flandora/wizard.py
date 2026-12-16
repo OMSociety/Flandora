@@ -177,9 +177,19 @@ class Wizard:
     def _load_disclaimer(self) -> bool:
         try:
             with open(self._disclaimer_path(), encoding="utf-8") as fh:
-                return bool(json.load(fh).get("disclaimer_accepted"))
-        except (OSError, ValueError):
+                data = json.load(fh)
+            if not isinstance(data, dict) or not isinstance(data.get("disclaimer_accepted"), bool):
+                raise ValueError("向导进度缺少有效的确认状态")
+            return data["disclaimer_accepted"]
+        except FileNotFoundError:
             return False
+        except OSError:
+            message = "无法读取接入向导进度，请检查文件权限后重新确认免责声明"
+        except ValueError:
+            message = "接入向导进度格式无效，请重新确认免责声明"
+        self._steps[STEP_DISCLAIMER].message = message
+        log.warning(message)
+        return False
 
     def _save_disclaimer(self, accepted: bool) -> None:
         path = self._disclaimer_path()

@@ -25,8 +25,10 @@ import ipaddress
 import json
 import logging
 import threading
+import time
 from concurrent.futures import Future
 from urllib.parse import parse_qs, urlparse
+from weakref import WeakValueDictionary
 
 import websockets
 from websockets.asyncio.server import serve
@@ -50,7 +52,7 @@ KINDS = (KIND_WS_SERVER, KIND_HTTP_SERVER, KIND_WS_CLIENT, KIND_HTTP_CLIENT)
 
 # 保存配置后要立刻套到运行态的键：入口表本身，以及 ob_networks 为空时用来造
 # 兜底入口的那三项。改了它们只写文件不重建连接，面板就会显示一条「没生效」的入口。
-# 心跳间隔同属热生效：0 改非 0 要起步心跳任务，改回 0 要停掉它。
+# 心跳间隔同属热生效：正值变更时从新间隔开始计时，改回 0 要停止。
 _NETWORK_KEYS = frozenset(
     {"ob_networks", "ob_server_host", "ob_server_port", "ob_server_token", "ob_heartbeat_seconds"}
 )
@@ -58,8 +60,10 @@ _NETWORK_KEYS = frozenset(
 # 单个 HTTP 动作请求的请求体上限：与 WS 侧一帧的上限同量级，超过就回 413。
 MAX_HTTP_BODY_BYTES = 16 * 1024 * 1024
 
-# 向单个入口写一帧的超时：慢消费者只会丢自己的这一条，不拖住整轮广播。
+# 单帧写超时独立计算，慢连接不阻塞其他连接的写入。
 SEND_TIMEOUT = 5.0
+# 桥接线程还要等事件循环回收取消的写操作，留一秒交接余量。
+BROADCAST_TIMEOUT = 9.0
 
 ROLE_API = "api"
 ROLE_EVENT = "event"
@@ -231,10 +235,7 @@ def format_for_node(payload: dict, node: dict, default_format: str = "array") ->
 
 
 def _heartbeat_seconds() -> int:
-    """当前配置里的心跳间隔（秒），0 表示不发心跳。
-
-    心跳循环每轮现读：面板改了间隔或关掉心跳立刻生效，不必重启桥接。
-    """
+    """当前配置里的心跳间隔（秒），0 表示不发心跳。"""
     from . import config
 
     try:
@@ -261,15 +262,23 @@ class NetworkManager:
         self._errors: dict[str, str] = {}
         self._lock = threading.Lock()
         self._started = False
+        self._revision = 0
+        self._changes: set[Future] = set()
+        self._change_lock = asyncio.Lock()
+        self._send_locks = WeakValueDictionary()
+        self._broadcasts: set[Future] = set()
+        self._posts: dict[str, asyncio.Future] = {}
         self._heartbeat_task: asyncio.Task | None = None
+        self._heartbeat_interval = 0
 
     # ---------- 配置 ----------
 
     def configure(self, nodes: list[dict]):
-        self._nodes = list(nodes)
-        for node in self._nodes:
-            self._state.setdefault(node["name"], "stopped")
-            self._connections.setdefault(node["name"], set())
+        with self._lock:
+            self._nodes = list(nodes)
+            for node in self._nodes:
+                self._state[node["name"]] = "stopped" if node["enabled"] else "disabled"
+                self._connections.setdefault(node["name"], set())
 
     def nodes(self) -> list[dict]:
         return list(self._nodes)
@@ -281,13 +290,18 @@ class NetworkManager:
         启动方知道。反向 WS 与 HTTP 上报是客户端，连不上外部框架是常态，重连
         由监督任务负责，不该让本进程的启动等着它。
         """
-        pending = [
-            node["name"]
-            for node in self._nodes
-            if node["enabled"]
-            and node["type"] in (KIND_WS_SERVER, KIND_HTTP_SERVER)
-            and self._state.get(node["name"]) not in ("listening", "connected")
-        ]
+        with self._lock:
+            pending = [
+                node["name"]
+                for node in self._nodes
+                if node["enabled"]
+                and node["type"] in (KIND_WS_SERVER, KIND_HTTP_SERVER)
+                and (
+                    not self._started
+                    or self._node_conf.get(node["name"]) != node
+                    or self._state.get(node["name"]) not in ("listening", "connected")
+                )
+            ]
         return (not pending), pending
 
     @property
@@ -301,8 +315,7 @@ class NetworkManager:
         一次保存不会打断正在连着的客户端。入口线程没在跑时只更新配置（下次
         ``start()`` 自然按新配置起），返回 None。
 
-        任何线程都能调：任务操作被送回入口线程执行，调用的这条线程只更新配置
-        与状态表。
+        任何线程都能调。配置版本和排队顺序在同一把锁下确定，任务归入口循环管理。
         """
         if nodes is None:
             from . import config
@@ -310,14 +323,26 @@ class NetworkManager:
             nodes = config.OB_NETWORKS
         wanted = normalize_nodes(nodes)
         with self._lock:
-            self._nodes = list(wanted)
-            for node in wanted:
-                self._state.setdefault(node["name"], "stopped")
-                self._connections.setdefault(node["name"], set())
-            loop = self._loop if self._started else None
-        if loop is None or loop.is_closed() or not loop.is_running():
-            return None
-        return asyncio.run_coroutine_threadsafe(self._sync(wanted), loop)
+            self._nodes = wanted
+            self._revision += 1
+            if not self._started:
+                if self._loop is None:
+                    self._state = {
+                        n["name"]: "stopped" if n["enabled"] else "disabled" for n in wanted
+                    }
+                return None
+            future = asyncio.run_coroutine_threadsafe(
+                self._sync(wanted, self._revision), self._loop
+            )
+            self._changes.add(future)
+        future.add_done_callback(self._change_done)
+        return future
+
+    def _change_done(self, future: Future) -> None:
+        with self._lock:
+            self._changes.discard(future)
+        if not future.cancelled() and (error := future.exception()) is not None:
+            log.error("[OB11] 入口同步失败：%s", error)
 
     def _on_settings_changed(self, settings, changed) -> None:
         """配置订阅者：入口表或兜底入口的设置变了就把运行态对齐一遍（幂等）。"""
@@ -332,10 +357,11 @@ class NetworkManager:
         """在给定循环里为每个启用的入口起一个监督任务。"""
         from . import config
 
-        self._loop = loop
         with self._lock:
             if self._started:
                 return
+            self._loop = loop
+            self._change_lock = asyncio.Lock()
             self._started = True
             nodes = list(self._nodes)
         for node in nodes:
@@ -345,71 +371,95 @@ class NetworkManager:
             self._spawn(node)
         if not self._node_tasks:
             log.warning("[OB11] 没有启用的网络入口，事件无处可发")
-        self._sync_heartbeat(nodes)
+        self._start_heartbeat(nodes)
         # 配置保存后由 `_on_settings_changed` 把运行态对齐到新入口表。订阅挂在
         # 启动时，配置门面会把它带给之后换上的 store；`stop()` 之后 `apply`
         # 只更新配置镜像，不动任务。
         config.subscribe(self._on_settings_changed)
 
     async def stop(self):
+        # 先封住跨线程提交，再等所有已经入队的变更（含正在关闭旧连接的那一轮）。
+        with self._lock:
+            self._started = False
+            changes = list(self._changes)
+            broadcasts = list(self._broadcasts)
+        if changes:
+            await asyncio.gather(*(asyncio.wrap_future(f) for f in changes), return_exceptions=True)
+        if broadcasts:
+            await asyncio.gather(
+                *(asyncio.wrap_future(f) for f in broadcasts), return_exceptions=True
+            )
+        async with self._change_lock:
+            if self._loop is None:
+                return
+            await self._shutdown()
+
+    async def _shutdown(self) -> None:
+        await self._stop_heartbeat()
         # 先道别再拆线：生命周期的 disable 只能趁连接还在时发。
         # 与心跳开关无关——连接事件描述的是通道，不是心跳。
         try:
             from .ob_protocol import make_lifecycle_event
 
-            await self._broadcast(make_lifecycle_event("disable"))
+            async with asyncio.timeout(2):
+                await self._broadcast(make_lifecycle_event("disable"))
         except Exception as e:  # noqa: BLE001
             log.debug(f"[OB11] 生命周期 disable 未送达：{e}")
-        with self._lock:
-            self._started = False
-            tasks = list(self._node_tasks.values())
-            self._node_tasks.clear()
-            self._node_conf.clear()
-            if self._heartbeat_task is not None:
-                tasks.append(self._heartbeat_task)
-                self._heartbeat_task = None
+        tasks = list(self._node_tasks.values())
         for task in tasks:
             task.cancel()
-        for task in tasks:
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
+        for result in await asyncio.gather(*tasks, return_exceptions=True):
+            if isinstance(result, Exception):
+                log.warning("[OB11] 入口停止异常：%s", result)
         for conns in self._connections.values():
             for ws in list(conns):
                 try:
                     await ws.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            conns.clear()
-        self._clients.clear()
+                except Exception as e:  # noqa: BLE001
+                    log.debug("[OB11] 关闭连接失败：%s", e)
+        with self._lock:
+            self._loop = None
+            self._node_tasks.clear()
+            self._node_conf.clear()
+            self._connections.clear()
+            self._clients.clear()
+            self._retry_now.clear()
+            self._errors.clear()
+            self._posts.clear()
+            self._state = {
+                n["name"]: "stopped" if n["enabled"] else "disabled" for n in self._nodes
+            }
+        _notify_status()
 
-    async def _sync(self, nodes: list[dict]) -> None:
-        """把运行态对齐到给定入口表（只在入口线程里跑）。"""
-        wanted = {node["name"]: node for node in nodes}
-        for name in list(self._node_tasks):
-            target = wanted.get(name)
-            if target is None:
-                log.info(f"[OB11] 入口 {name} 已从配置里删掉，断开连接")
-            elif not target["enabled"]:
-                log.info(f"[OB11] 入口 {name} 已停用，断开连接")
-            elif self._node_conf.get(name) != target:
-                log.info(f"[OB11] 入口 {name} 的配置变了，按新配置重建")
-            else:
-                continue
-            await self._retire(name)
-            if target is not None and target["enabled"]:
-                self._spawn(target)
-        for name, node in wanted.items():
-            if not node["enabled"]:
-                self._state[name] = "disabled"
-            elif name not in self._node_tasks:
-                self._spawn(node)
-                log.info(f"[OB11] 入口 {name} 是新增的，已启动")
-        self._sync_heartbeat(list(wanted.values()))
+    async def _sync(self, nodes: list[dict], revision: int) -> None:
+        """同名入口退场必须完成才能复用名字；等待期间若有新版本，由新版本接手。"""
+        async with self._change_lock:
+            if not self._started or self._revision != revision:
+                return
+            interval = _heartbeat_seconds() if any(n["enabled"] for n in nodes) else 0
+            if interval != self._heartbeat_interval:
+                await self._stop_heartbeat()
+            wanted = {node["name"]: node for node in nodes}
+            for name in list(self._node_tasks):
+                if not self._started or self._revision != revision:
+                    return
+                if self._node_conf[name] != wanted.get(name):
+                    log.info("[OB11] 入口 %s 配置已变更，断开原连接", name)
+                    await self._retire(name)
+            with self._lock:
+                if not self._started or self._revision != revision:
+                    return
+                for name, node in wanted.items():
+                    if not node["enabled"]:
+                        self._state[name] = "disabled"
+                    elif name not in self._node_tasks:
+                        self._spawn(node)
+            self._start_heartbeat(nodes)
 
     def _spawn(self, node: dict) -> None:
         """起一个入口的监督任务（只在入口线程里调）。"""
+        self._connections.setdefault(node["name"], set())
+        self._state[node["name"]] = "starting"
         self._node_conf[node["name"]] = dict(node)
         self._node_tasks[node["name"]] = self._loop.create_task(
             self._supervise(node), name=f"obnet-{node['name']}"
@@ -417,36 +467,41 @@ class NetworkManager:
 
     async def _retire(self, name: str) -> None:
         """停掉一个入口：断掉它的连接、取消监督任务（只在入口线程里调）。"""
-        task = self._node_tasks.pop(name, None)
-        self._node_conf.pop(name, None)
+        task = self._node_tasks[name]
+        self._state[name] = "stopping"
         conns = self._connections.get(name)
         if conns:
             for ws in list(conns):
                 try:
                     await ws.close(code=1001, reason="entry changed")
-                except Exception:  # noqa: BLE001
-                    pass
-            conns.clear()
+                except Exception as e:  # noqa: BLE001
+                    log.debug("[OB11] 关闭入口 %s 连接失败：%s", name, e)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self._node_tasks.pop(name)
+        self._node_conf.pop(name)
+        self._connections.pop(name, None)
         self._clients.pop(name, None)
+        self._errors.pop(name, None)
+        self._retry_now.discard(name)
         self._state[name] = "stopped"
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
 
-    def _sync_heartbeat(self, nodes: list[dict]) -> None:
-        """按当前配置起停心跳任务；间隔本身由心跳循环每轮现读。"""
-        need = _heartbeat_seconds() > 0 and any(node["enabled"] for node in nodes)
-        running = self._heartbeat_task is not None and not self._heartbeat_task.done()
-        if need and not running:
+    def _start_heartbeat(self, nodes: list[dict]) -> None:
+        if self._heartbeat_task is not None and not self._heartbeat_task.done():
+            return
+        interval = _heartbeat_seconds() if any(n["enabled"] for n in nodes) else 0
+        if interval > 0:
+            self._heartbeat_interval = interval
             self._heartbeat_task = self._loop.create_task(
-                self._heartbeat_loop(), name="obnet-heartbeat"
+                self._heartbeat_loop(interval), name="obnet-heartbeat"
             )
-        elif not need and running:
+
+    async def _stop_heartbeat(self) -> None:
+        if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
+            await asyncio.gather(self._heartbeat_task, return_exceptions=True)
             self._heartbeat_task = None
+            self._heartbeat_interval = 0
 
     async def _announce_connect(self, node: dict, ws):
         """给新连上的客户端补一条 lifecycle(connect)。
@@ -463,8 +518,8 @@ class NetworkManager:
         except Exception as e:  # noqa: BLE001
             log.debug(f"[OB11] lifecycle(connect) 未送达：{e}")
 
-    async def _heartbeat_loop(self):
-        """按**当前**配置的间隔推 heartbeat；间隔改成 0 就停。
+    async def _heartbeat_loop(self, interval: int):
+        """按指定间隔推 heartbeat，间隔变更由配置同步负责取消和重计。
 
         lifecycle 由每条连接自己发（见 `_announce_connect`）：它描述的是
         「这条连接」的开始，与进程启动无关。心跳投递失败只记 debug——
@@ -474,10 +529,9 @@ class NetworkManager:
 
         try:
             while True:
-                interval = _heartbeat_seconds()
-                if interval <= 0:
-                    return
                 await asyncio.sleep(interval)
+                if interval != _heartbeat_seconds():
+                    return
                 status = self._heartbeat_status()
                 await self._broadcast(make_heartbeat_event(interval, **status))
         except asyncio.CancelledError:
@@ -713,18 +767,32 @@ class NetworkManager:
             lifespan="off",
         )
         server = uvicorn.Server(config_)
-        task = asyncio.ensure_future(server.serve())
-        # uvicorn 在 serve() 内部才绑定端口：等它真的 started 再报「监听」
-        while not server.started:
-            if task.done():
-                task.result()  # 起不来时把异常交给监督任务
-            await asyncio.sleep(0.05)
-        self._state[node["name"]] = "listening"
-        log.info(
-            f"[OB11] HTTP API {node['name']} 监听 {node['host']}:{node['port']}{path}"
-            f"（token={'有' if token else '无'}）"
-        )
-        await task
+
+        async def serve_http():
+            # uvicorn 绑定失败会调用 sys.exit；只让该入口退避，不退出共用循环。
+            try:
+                await server.serve()
+            except SystemExit as exc:
+                raise RuntimeError(f"HTTP 监听启动失败，退出码 {exc.code}") from exc
+
+        task = asyncio.create_task(serve_http())
+        try:
+            # uvicorn 在 serve() 内部才绑定端口：等它真的 started 再报「监听」
+            while not server.started:
+                if task.done():
+                    return task.result()
+                await asyncio.sleep(0.05)
+            self._state[node["name"]] = "listening"
+            log.info(
+                f"[OB11] HTTP API {node['name']} 监听 {node['host']}:{node['port']}{path}"
+                f"（token={'有' if token else '无'}）"
+            )
+            await asyncio.shield(task)
+        finally:
+            # uvicorn 走正常退出路径才会释放监听；即使在等待 started 时也要收回子任务。
+            if not task.done():
+                server.should_exit = True
+                await task
 
     # ---------- 反向 WS ----------
 
@@ -737,6 +805,7 @@ class NetworkManager:
                 log.info(f"[OB11] 账号还没认出来，反向 WS {name} 等身份就绪后再连")
                 await asyncio.sleep(max(1.0, node["reconnect_interval_ms"] / 1000))
                 continue
+            error = ""
             try:
                 async with websockets.connect(
                     url,
@@ -744,22 +813,29 @@ class NetworkManager:
                     max_size=MAX_MESSAGE_SIZE,
                     open_timeout=node["timeout_ms"] / 1000,
                 ) as ws:
-                    self._clients[name] = ws
-                    self._state[name] = "connected"
+                    with self._lock:
+                        self._clients[name] = ws
+                        self._state[name] = "connected"
+                        self._errors.pop(name, None)
                     log.info(f"[OB11] 已连上反向 WS {name}: {url}")
                     _notify_status()
                     await self._announce_connect(node, ws)
                     await self._read_ws_client(node, ws)
             except asyncio.CancelledError:
+                with self._lock:
+                    self._clients.pop(name, None)
+                    self._state[name] = "stopped"
                 raise
             except Exception as e:  # noqa: BLE001
-                self._state[name] = "reconnecting"
-                self._errors[name] = f"{type(e).__name__}: {e}"
+                error = f"{type(e).__name__}: {e}"
                 log.warning(
                     f"[OB11] 反向 WS {name} 断开，{node['reconnect_interval_ms']}ms 后重连：{e}"
                 )
-            finally:
+            with self._lock:
                 self._clients.pop(name, None)
+                self._state[name] = "reconnecting"
+                self._errors[name] = error
+            _notify_status()
             if name in self._retry_now:
                 # 刚才是身份变化主动断的：旧握手头已经作废，立刻重连换新的
                 self._retry_now.discard(name)
@@ -777,13 +853,12 @@ class NetworkManager:
 
         可从任意线程调用（账号监视回调就是这么调的），关闭动作排回事件循环。
         """
-        loop = self._loop
-        if loop is None:
-            return
-        try:
-            asyncio.run_coroutine_threadsafe(self._refresh_identity(), loop)
-        except Exception as e:  # noqa: BLE001
-            log.warning(f"[OB11] 重连反向 WS 失败：{e}")
+        with self._lock:
+            if not self._started:
+                return
+            future = asyncio.run_coroutine_threadsafe(self._refresh_identity(), self._loop)
+            self._changes.add(future)
+        future.add_done_callback(self._change_done)
 
     async def _refresh_identity(self) -> None:
         for name, ws in list(self._clients.items()):
@@ -803,53 +878,105 @@ class NetworkManager:
     # ---------- 推送 ----------
 
     def broadcast(self, payload: dict) -> int:
-        """向所有入口推送一条事件，返回投递成功数。可从任意线程调用。"""
-        loop = self._loop
-        if loop is None or not self._nodes:
-            return 0
+        """供桥接线程同步推送事件，返回截止时已确认的投递数。"""
+        deadline = time.monotonic() + BROADCAST_TIMEOUT
+        with self._lock:
+            if not self._started or not self._nodes:
+                return 0
+            fut = asyncio.run_coroutine_threadsafe(self._broadcast(payload, deadline), self._loop)
+            self._broadcasts.add(fut)
         try:
-            fut = asyncio.run_coroutine_threadsafe(self._broadcast(payload), loop)
-            return fut.result(timeout=10)
+            return fut.result(timeout=max(0, deadline - time.monotonic()) + 1)
+        except TimeoutError:
+            fut.cancel()
+            log.warning("[OB11] 事件循环未在广播期限内返回，已取消推送")
+            return 0
         except Exception as e:  # noqa: BLE001
             log.warning(f"[OB11] 事件推送失败：{e}")
             return 0
+        finally:
+            with self._lock:
+                self._broadcasts.discard(fut)
 
-    async def _broadcast(self, payload: dict) -> int:
+    async def _broadcast(self, payload: dict, deadline: float | None = None) -> int:
         from . import config
 
-        sent = 0
+        if deadline is None:
+            deadline = time.monotonic() + BROADCAST_TIMEOUT
+        default = config.OB_MESSAGE_FORMAT
+        sends = []
+        # 变更期间仅用已生效的入口配置，不能把新入口的事件送给同名旧连接。
         for node in self._nodes:
-            if not node["enabled"]:
+            if not node["enabled"] or node["role"] == ROLE_API:
                 continue
-            if node["role"] == ROLE_API:
-                continue  # 只收动作的入口不推事件
-            body = format_for_node(payload, node, config.OB_MESSAGE_FORMAT)
+            name = node["name"]
+            if self._loop is not None and self._node_conf.get(name) != node:
+                continue
+            body = format_for_node(payload, node, default)
             if node["type"] == KIND_HTTP_CLIENT:
-                sent += await self._post_event(node, body)
-                continue
-            if node["type"] == KIND_WS_CLIENT:
-                ws = self._clients.get(node["name"])
-                if ws is not None and await _safe_send(ws, body, node["name"]):
-                    sent += 1
-                continue
-            for ws in list(self._connections.get(node["name"], ())):
-                if await _safe_send(ws, body, node["name"]):
-                    sent += 1
-        return sent
+                sends.append(self._deliver(node, None, body, deadline))
+            elif node["type"] == KIND_WS_CLIENT:
+                if (ws := self._clients.get(name)) is not None:
+                    sends.append(self._deliver(node, ws, body, deadline))
+            else:
+                for ws in self._connections.get(name, ()):
+                    sends.append(self._deliver(node, ws, body, deadline))
+        return sum(await asyncio.gather(*sends))
+
+    async def _deliver(self, node: dict, ws, body: dict, deadline: float) -> int:
+        # 同一连接跨轮按序写，排队也计入截止时间；不同连接互不占用对方的写锁。
+        name = node["name"]
+        lock = self._send_locks.setdefault((name, ws), asyncio.Lock())
+        try:
+            async with asyncio.timeout(deadline - time.monotonic()), lock:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                if self._loop is not None and self._node_conf.get(name) != node:
+                    return 0
+                if ws is None:
+                    timeout = min(node["timeout_ms"], max(1, int(remaining * 1000)))
+                    return await self._post_event({**node, "timeout_ms": timeout}, body)
+                return int(await _safe_send(ws, body, name))
+        except TimeoutError:
+            log.warning("[OB11] 入口 %s 广播超时，本条不计成功", name)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[OB11] 入口 %s 推送失败：%s", name, e)
+        return 0
 
     async def _post_event(self, node: dict, body: dict) -> int:
+        name = node["name"]
+        # 线程中的 requests 调用无法被协程取消。未退出时不能向同一入口再发下一条。
+        if name in self._posts:
+            log.warning("[OB11] HTTP 上报 %s 前一次请求尚未结束，本条未发送", name)
+            return 0
         headers = {"Content-Type": "application/json"}
         if node["access_token"]:
             headers["Authorization"] = f"Bearer {node['access_token']}"
-        try:
-            await asyncio.wait_for(
-                asyncio.to_thread(_post_json, node["url"], body, headers, node["timeout_ms"]),
-                timeout=node["timeout_ms"] / 1000 + 1,
-            )
-            return 1
-        except Exception as e:  # noqa: BLE001
-            log.warning(f"[OB11] HTTP 上报 {node['name']} 失败：{e}")
+        expired = threading.Event()
+        timeout = node["timeout_ms"] / 1000
+        deadline = time.monotonic() + timeout
+
+        def post():
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms > 0 and not expired.is_set():
+                return _post_json(node["url"], body, headers, remaining_ms)
             return 0
+
+        request = asyncio.get_running_loop().run_in_executor(None, post)
+        self._posts[name] = request
+
+        def done(future):
+            if self._posts.get(name) is future:
+                self._posts.pop(name)
+            if not future.cancelled() and (error := future.exception()) is not None:
+                log.warning("[OB11] HTTP 上报 %s 失败：%s", name, error)
+
+        request.add_done_callback(done)
+        try:
+            return await asyncio.wait_for(asyncio.shield(request), timeout=timeout)
+        finally:
+            expired.set()
 
     # ---------- 状态 ----------
 
@@ -973,11 +1100,14 @@ async def _serve_action(ws, raw: str):
 
 async def _safe_send(ws, payload: dict, name: str) -> bool:
     try:
-        # 慢消费者不能把整轮广播拖住：单帧写超过 SEND_TIMEOUT 就放弃这一条。
+        # 单帧写超过 SEND_TIMEOUT 就放弃这一条。
         await asyncio.wait_for(
             ws.send(json.dumps(payload, ensure_ascii=False)), timeout=SEND_TIMEOUT
         )
         return True
+    except TimeoutError:
+        log.warning("[OB11] 入口 %s 单帧写超时，本条不计成功", name)
+        return False
     except Exception as e:  # noqa: BLE001
         log.warning(f"[OB11] 入口 {name} 发送失败：{e}")
         return False

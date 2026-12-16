@@ -36,6 +36,7 @@ from ctypes import wintypes
 from functools import cached_property
 
 from . import config
+from .domain.send import DraftConflict
 from .win32 import windows as win32_windows
 
 log = logging.getLogger("flandora")
@@ -210,6 +211,8 @@ def enum_process_windows(pid: int, desktop_name: str = "") -> list[int]:
     """
     if not pid:
         return []
+    if desktop_name:
+        return [w["hwnd"] for w in win32_windows.isolated_windows(desktop_name) if w["pid"] == pid]
     user32 = ctypes.windll.user32
     out: list[int] = []
     Proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -224,16 +227,7 @@ def enum_process_windows(pid: int, desktop_name: str = "") -> list[int]:
             pass
         return True
 
-    if desktop_name:
-        hdesk = user32.OpenDesktopW(desktop_name, 0, False, 0x000F01FF)
-        if not hdesk:
-            return out
-        try:
-            user32.EnumDesktopWindows(hdesk, Proto(_cb), 0)
-        finally:
-            user32.CloseDesktop(hdesk)
-    else:
-        user32.EnumWindows(Proto(_cb), 0)
+    user32.EnumWindows(Proto(_cb), 0)
     return out
 
 
@@ -267,10 +261,14 @@ def _is_file_summary(summary: str, name: str) -> bool:
     )
 
 
+class _SessionConflict(Exception):
+    """候选不唯一或已变化，不能退回搜索，也不能再操作输入框。"""
+
+
 class UiaSender(BaseSender):
     """微信消息发送器：把输入以窗口消息定向投递给微信线程。"""
 
-    WECHAT_TITLES = ["微信", "WeChat", "Weixin"]
+    WECHAT_TITLES = win32_windows.MAIN_WINDOW_TITLES
 
     # 会话列表项 / 输入框 / 搜索框 / 搜索结果项 / 搜索弹层（微信 4.1.15.56 实测类名）。
     # 会话项的名字是多行文本：会话名 / 最后一条消息摘要 / 时间。
@@ -305,7 +303,7 @@ class UiaSender(BaseSender):
 
     # 窗口识别的首选依据是进程名：微信 4.1.x 通过 UIA 暴露的窗口 Name 会在
     # 「微信」/「Weixin」之间变化（同一 hwnd 实测两种取值），标题匹配不可靠。
-    WECHAT_EXE_NAMES = ("weixin.exe", "wechat.exe")
+    WECHAT_EXE_NAMES = win32_windows.WECHAT_PROCESSES
 
     _user32 = None
 
@@ -320,6 +318,7 @@ class UiaSender(BaseSender):
         search_enabled: bool = True,
         allow_foreground_steal: bool = False,
         isolated_desktop: str = "",
+        managed_target: Callable[[str], dict | None] | None = None,
     ):
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
@@ -329,6 +328,7 @@ class UiaSender(BaseSender):
         # 微信窗口
         self._window = None
         self._hwnd = 0
+        self._isolated_identity: tuple[int, int, float] | None = None
 
         # 线程附着状态（共享输入队列用；必须成对出现）
         self._attached = False
@@ -348,6 +348,7 @@ class UiaSender(BaseSender):
         # 非空时表示微信跑在指定名字的独立 Desktop 上：窗口枚举改走
         # EnumDesktopWindows，前台提升只影响那个桌面，用户所在的桌面不受打扰。
         self.isolated_desktop = isolated_desktop or ""
+        self._managed_target = managed_target
         # 每个线程记住自己有没有归位到微信那张桌面（见 _join_wechat_desktop）
         self._desktop_state = threading.local()
 
@@ -381,10 +382,11 @@ class UiaSender(BaseSender):
             log.info(f"微信窗口: '{self._window.Name}' ClassName={self._window.ClassName}")
         except Exception as exc:  # noqa: BLE001
             log.debug(f"读取微信窗口信息失败（控件可能已换掉）：{exc}")
-        try:
-            self._hwnd = self._window.NativeWindowHandle
-        except Exception:  # noqa: BLE001 - 沿用 _find_window 记下的句柄
-            pass
+        if not self._hwnd:
+            try:
+                self._hwnd = self._window.NativeWindowHandle
+            except Exception:  # noqa: BLE001 - 控件可能已换掉
+                pass
         self._ready = True
 
     @staticmethod
@@ -483,7 +485,37 @@ class UiaSender(BaseSender):
             return False
         return True
 
-    def _click_enter_wechat(self, hwnd: int) -> bool:
+    def _isolated_target(self) -> dict | None:
+        try:
+            if self._managed_target is not None:
+                return self._managed_target(self.isolated_desktop)
+            windows = win32_windows.isolated_windows(self.isolated_desktop)
+        except OSError as exc:
+            log.warning("无法核实隔离桌面窗口：%s", exc)
+            return None
+        target, selection, _ = win32_windows.select_isolated(windows)
+        if target is None:
+            log.debug("无可用的隔离桌面主窗口：%s", selection)
+        return target
+
+    @staticmethod
+    def _identity(info: dict) -> tuple[int, int, float]:
+        return info["hwnd"], info["pid"], info["start_time"]
+
+    def _bound_isolated_target(self) -> dict | None:
+        info = self._isolated_target()
+        if info and info["hwnd"] == self._hwnd and self._identity(info) == self._isolated_identity:
+            return info
+        return None
+
+    def _verify_send_target(self) -> bool:
+        if not self.isolated_desktop or self._bound_isolated_target():
+            return True
+        self._invalidate_window()
+        self._last_error = "隔离桌面微信窗口已变化或无法核实，已取消发送"
+        return False
+
+    def _click_enter_wechat(self, info: dict) -> bool:
         """登录界面上有「进入微信」时点它：那是自动登录的确认按钮，不是扫码。
 
         换一张桌面读控件树要求线程先归位，而归位只能在没建过窗口的线程里做，所以
@@ -491,6 +523,7 @@ class UiaSender(BaseSender):
         """
         if not self.isolated_desktop:
             return False
+        hwnd = info["hwnd"]
         hit: list[str] = []
 
         def act() -> None:
@@ -502,12 +535,21 @@ class UiaSender(BaseSender):
                 control = self._auto.ControlFromHandle(hwnd)
                 if not control or not control.Exists(0.3):
                     return
+                if (
+                    control.NativeWindowHandle != hwnd
+                    or control.ProcessId != info["pid"]
+                    or self._window_state(control) != "login"
+                ):
+                    return
                 window_rect = control.BoundingRectangle
                 for name in ("进入微信", "进入"):
                     button = self._find_button(control, name)
                     if button is None:
                         continue
                     x, y = self._client_point(button.BoundingRectangle, window_rect)
+                    current = self._isolated_target()
+                    if not current or self._identity(current) != self._identity(info):
+                        return
                     if self._post_left_click(hwnd, x, y):
                         hit.append(name)
                         return
@@ -522,76 +564,53 @@ class UiaSender(BaseSender):
             return True
         return False
 
-    def _await_isolated_enter(self, auto, hwnd: int):
-        """等微信从登录界面走进主界面，返回 (控件, 句柄)；等不到返回 None。
-
-        微信刚启动时先显示「正在进入」，十几秒后才切到主界面；自动登录还会停在
-        「进入微信」这个确认按钮上等一次点击。点过之后窗口句柄会换掉，所以每轮
-        重新枚举，而不是一直盯着旧句柄——返回的句柄必须跟控件配对使用，拿旧句柄
-        配新控件会让后续 ``IsWindow`` 校验一直失败。
-        """
-        deadline = time.monotonic() + ISOLATED_ENTER_SECONDS
-        announced = False
+    def _find_window_isolated(self, requested: int = 0) -> bool:
+        """登录时可能换窗，每轮都从隔离桌面的唯一主窗重新取得控件。"""
+        deadline = None
         clicked = False
-        while time.monotonic() < deadline:
-            time.sleep(0.5)
-            try:
-                cands = win32_windows.enum_wechat_windows(self.isolated_desktop)
-            except Exception:  # noqa: BLE001 - 枚举失败按「还没起来」处理
-                continue
-            for info in cands:
-                try:
-                    control = auto.ControlFromHandle(info["hwnd"])
-                    if not control or not control.Exists(0.3):
-                        continue
-                except Exception:  # noqa: BLE001 - 过渡期控件随时失效，下一轮再试
+        while deadline is None or time.monotonic() < deadline:
+            if deadline is not None:
+                time.sleep(0.5)
+            info = self._isolated_target()
+            if not info or (requested and info["hwnd"] != requested):
+                if deadline is not None and not requested:
                     continue
-                if self._window_state(control) != "login":
-                    if announced or clicked:
-                        log.info("微信已进入主界面")
-                    return control, info["hwnd"]
-                if not clicked:
-                    clicked = self._click_enter_wechat(info["hwnd"])
-                if not announced:
-                    log.info("微信正在从登录界面进入主界面，等它一下")
-                    announced = True
-        return None
-
-    def _find_window_isolated(self) -> bool:
-        """在隔离桌面上定位微信主窗口。
-
-        两条路都只看当前桌面、在隔离桌面上看不见微信：`EnumWindows` 与 UIA 的
-        `GetRootControl()`。所以先用 `EnumDesktopWindows` 取 hwnd，再用
-        `ControlFromHandle` 跨桌面拿 UIA 控件（实测可用）。
-        """
-        auto = self._auto
-        cands = win32_windows.enum_wechat_windows(self.isolated_desktop)
-        if not cands:
-            log.error("隔离桌面 %s 上没有找到微信窗口，微信是否已启动？", self.isolated_desktop)
-            return False
-        # 主窗口面积最大，优先试
-        cands.sort(key=lambda c: -((c["rect"][2] - c["rect"][0]) * (c["rect"][3] - c["rect"][1])))
-        for info in cands:
+                log.warning("无法唯一确定可用的隔离桌面微信主窗口")
+                return False
+            hwnd = info["hwnd"]
             try:
-                w = auto.ControlFromHandle(info["hwnd"])
+                w = self._auto.ControlFromHandle(hwnd)
                 if not w or not w.Exists(0.3):
+                    if deadline is not None:
+                        continue
+                    return False
+                if w.NativeWindowHandle != hwnd or w.ProcessId != info["pid"]:
+                    return False
+                state = self._window_state(w)
+            except Exception as exc:  # noqa: BLE001 - 登录过渡期控件可能失效
+                if deadline is not None:
                     continue
-                hwnd = info["hwnd"]
-                if self._window_state(w) == "login":
-                    entered = self._await_isolated_enter(auto, hwnd)
-                    if entered is None:
-                        log.error(
-                            "隔离桌面上的微信需要登录：在面板「微信画面」里点「进入微信」或扫码"
-                        )
-                        return False
-                    w, hwnd = entered
-                self._window = w
-                self._hwnd = hwnd
-                log.info("已绑定隔离桌面 %s 上的微信窗口 hwnd=%d", self.isolated_desktop, hwnd)
-                return True
-            except Exception as exc:  # noqa: BLE001
-                log.warning("绑定隔离窗口 hwnd=%s 失败：%s", info["hwnd"], exc)
-        log.error("隔离桌面上没有找到可用的已登录微信窗口")
+                log.warning("无法读取隔离桌面微信窗口：%s", exc)
+                return False
+            if state == "login":
+                if requested:
+                    return False
+                if deadline is None:
+                    deadline = time.monotonic() + ISOLATED_ENTER_SECONDS
+                    log.info("微信正在从登录界面进入主界面，等它一下")
+                elif not clicked:
+                    clicked = self._click_enter_wechat(info)
+                continue
+            # 无障碍控件尚不可读时只绑定窗口，发送前仍须独立核验控件。
+            current = self._isolated_target()
+            if not current or self._identity(current) != self._identity(info):
+                return False
+            self._window = w
+            self._hwnd = hwnd
+            self._isolated_identity = self._identity(info)
+            log.info("已绑定隔离桌面 %s 上的微信窗口 hwnd=%d", self.isolated_desktop, hwnd)
+            return True
+        log.error("隔离桌面上的微信尚未确认登录，请在面板「微信画面」里检查")
         return False
 
     def _find_window(self) -> bool:
@@ -677,6 +696,9 @@ class UiaSender(BaseSender):
         """当前绑定的微信窗口信息（供面板状态展示）。句柄已失效则返回 None。"""
         if not self._hwnd:
             return None
+        if self.isolated_desktop:
+            target = self._bound_isolated_target()
+            return {key: target[key] for key in ("hwnd", "pid", "title")} if target else None
         try:
             if not self._user32_inst().IsWindow(self._hwnd):
                 return None
@@ -697,8 +719,9 @@ class UiaSender(BaseSender):
         return info
 
     def window_handle(self) -> int:
-        """当前绑定的窗口句柄；未绑定为 0。"""
-        return int(self._hwnd or 0)
+        """只报告仍有效的绑定；系统可以把原句柄分配给另一个窗口。"""
+        info = self.current_window_info()
+        return int(info["hwnd"]) if info else 0
 
     @cached_property
     def _send_state(self) -> threading.local:
@@ -714,11 +737,17 @@ class UiaSender(BaseSender):
         self._send_state.error = value
 
     def last_error(self) -> str:
+        if getattr(self._send_state, "draft_conflict", False):
+            return DraftConflict(self._last_error)
         return self._last_error
 
     def rebind_window(self, hwnd: int) -> bool:
         """重新绑定到指定窗口（面板上的窗口选择）。hwnd=0 表示恢复自动查找。"""
         with self._lock:
+            if self.isolated_desktop:
+                self._invalidate_window()
+                self._ready = self._find_window_isolated(hwnd)
+                return self._ready
             if not hwnd:
                 self._window = None
                 self._hwnd = 0
@@ -764,6 +793,8 @@ class UiaSender(BaseSender):
         if not self._window or not self._hwnd:
             return False
         try:
+            if self.isolated_desktop and not self._bound_isolated_target():
+                return False
             if not self._window.Exists(0.2):
                 return False
             # 再校验句柄本身是否仍是有效窗口
@@ -782,6 +813,7 @@ class UiaSender(BaseSender):
         """清除失效窗口缓存，下次发送时重新查找。"""
         self._window = None
         self._hwnd = 0
+        self._isolated_identity = None
         self._ready = False
         self._last_contact = ""
 
@@ -799,23 +831,24 @@ class UiaSender(BaseSender):
         ensure_com()
         if self._window_alive():
             self._ready = True
-            try:
+            if not self.isolated_desktop:
+                try:
+                    self._hwnd = self._window.NativeWindowHandle
+                except Exception:
+                    pass
+        else:
+            if self._window or self._hwnd:
+                log.warning("微信窗口已失效，重新查找...")
+            self._invalidate_window()
+            self._find_window()
+            if not self._window:
+                log.error("微信主窗口不可用（未登录或窗口未找到），本次发送已取消")
+                self._ready = False
+                return False
+            self._ready = True
+            if not self.isolated_desktop:
                 self._hwnd = self._window.NativeWindowHandle
-            except Exception:
-                pass
-            return self._ensure_accessibility()
-        # 重新查找微信窗口（可能启动时微信未就绪，或微信重启后旧控件失效）
-        if self._window or self._hwnd:
-            log.warning("微信窗口已失效，重新查找...")
-        self._invalidate_window()
-        self._find_window()
-        if not self._window:
-            log.error("微信主窗口不可用（未登录或窗口未找到），本次发送已取消")
-            self._ready = False
-            return False
-        self._ready = True
-        self._hwnd = self._window.NativeWindowHandle
-        return self._ensure_accessibility()
+        return self._ensure_accessibility() and self._verify_send_target()
 
     def _ensure_accessibility(self) -> bool:
         """默认准备发送所需控件；无法验证时禁止继续投递输入。"""
@@ -1208,24 +1241,39 @@ class UiaSender(BaseSender):
         except Exception:
             return None
 
-    @staticmethod
-    def _cell_contact(cell) -> str:
-        """会话项名字的第一行是会话名（后面两行是摘要与时间）。"""
-        try:
-            return (cell.Name or "").split("\n")[0]
-        except Exception:
-            return ""
-
     def _session_cells(self):
         return self._chat_controls(self.SESSION_CELL_CLASS)
 
-    def _session_summary(self, contact: str):
-        """会话列表里该会话的摘要行，即微信自己渲染的「最后一条消息」。"""
+    def _session_row(self, contact: str):
+        """会话名和摘要取自同一次读取。控件标识只在一次发送内用于排除列表项替换。"""
+        row = None
+        summary = None
         for cell in self._session_cells():
-            if self._cell_contact(cell) == contact:
-                parts = (cell.Name or "").split("\n")
-                return parts[1] if len(parts) > 1 else ""
-        return None
+            try:
+                parts = (cell.Name or "").split("\n", 2)
+            except Exception as exc:
+                raise _SessionConflict("无法核对会话列表") from exc
+            if parts[0] != contact:
+                continue
+            if row is not None:
+                raise _SessionConflict("列表里有多个同名会话，无法确认发送目标")
+            row = cell
+            summary = parts[1] if len(parts) > 1 else None
+
+        identity = None
+        if row is not None:
+            try:
+                identity = tuple(row.GetRuntimeId()) or None
+            except Exception as exc:
+                log.debug("无法读取会话项标识：%s", exc)
+        expected = getattr(self._send_state, "session_id", None)
+        if expected is not None and identity != expected:
+            raise _SessionConflict("目标会话项已变化，无法核实发送目标")
+        self._send_state.session_id = identity
+        return row, summary
+
+    def _session_summary(self, contact: str) -> str | None:
+        return self._session_row(contact)[1]
 
     # ================================================================
     # 联系人切换
@@ -1264,16 +1312,13 @@ class UiaSender(BaseSender):
         坑：重复点击「当前已打开的会话」会把聊天面板清空（控件树从 155 个节点
         掉到 80）。所以先比对输入框标题，已经是当前会话就直接算命中。
         """
+        cell, _ = self._session_row(contact)
         if self._open_chat_title() == contact:
             return True
-        for cell in self._session_cells():
-            if self._cell_contact(cell) != contact:
-                continue
-            if not self._post_click(cell):
-                return False
-            time.sleep(0.9)
-            return self._open_chat_title() == contact
-        return False
+        if cell is None or not self._post_click(cell):
+            return False
+        time.sleep(0.9)
+        return self._open_chat_title() == contact
 
     @staticmethod
     def _native_hwnd(node) -> int:
@@ -1402,6 +1447,7 @@ class UiaSender(BaseSender):
     def send_mention_text(self, contact: str, mentions: list[str], text: str) -> bool:
         names = tuple(n for name in mentions or () if (n := str(name or "").strip()))
         if not names:
+            self._send_state.draft_conflict = False
             self._last_error = "没有可以 @ 的成员名"
             return self._send_failed("群提及")
         return self._run_send(contact, self._send_text_impl, text, names)
@@ -1414,6 +1460,7 @@ class UiaSender(BaseSender):
         return False
 
     def _run_send(self, contact: str, send: Callable[..., bool], *args) -> bool:
+        self._send_state.draft_conflict = False
         if not self._foreground_gate(contact):
             self._last_error = "发送通道未启用或被前台占用"
             return self._send_failed("发送通道")
@@ -1438,6 +1485,17 @@ class UiaSender(BaseSender):
             return self._send_failed(
                 self._send_state.stage, uncertain=self._send_state.click_attempted
             )
+
+    def _focus_empty_input(self, contact: str) -> bool:
+        # 初读的值再稳定，也不能证明是本动作写入的内容。提及和附件同样需要空框。
+        initial = self._draft(contact)
+        if initial == "" and self._clear_input(contact, ""):
+            return True
+        self._send_state.draft_conflict = True
+        self._last_error = self._last_error or (
+            "输入框已有草稿，请先核对处理" if initial else "无法确认目标会话的输入框为空"
+        )
+        return False
 
     def _clear_input(self, contact: str, expected: str) -> bool:
         """只操作核对过的输入控件。投递到主窗的退格可能落在另一会话。"""
@@ -1466,7 +1524,8 @@ class UiaSender(BaseSender):
         box = self._input_box()
         try:
             if box is not None and box.Name == contact:
-                return box.GetValuePattern().Value
+                value = box.GetValuePattern().Value
+                return value if box.Name == contact else None
         except Exception as exc:
             log.debug("无法读取目标输入框：%s", exc)
         return None
@@ -1497,9 +1556,13 @@ class UiaSender(BaseSender):
                 return got is not None
             if self._draft(contact) != "":
                 return False
-        if needs_paste(text):
-            if not self._copy_text_to_clipboard(text):
-                return False
+        paste = needs_paste(text)
+        if paste and not self._copy_text_to_clipboard(text):
+            return False
+        if self._draft(contact) != prefix:
+            self._send_state.draft_conflict = True
+            return False
+        if paste:
             return self._paste_clipboard(expect_image=False)
         for ch in text:
             self._post_char(ch)
@@ -1509,17 +1572,8 @@ class UiaSender(BaseSender):
 
     def _stage_text(self, contact: str, text: str, names: tuple[str, ...]) -> str | None:
         """返回含提及对象的完整草稿，供点击前再次核对。"""
-        box = self._input_box()
-        if box is None or box.Name != contact:
+        if not self._focus_empty_input(contact):
             return None
-        initial = box.GetValuePattern().Value
-        if initial is None:
-            return None
-        if initial:
-            if not self._clear_input(contact, initial):
-                return None
-        else:
-            box.SetFocus()
         self._release_foreground()
         prefix = ""
         for name in names:
@@ -1570,7 +1624,9 @@ class UiaSender(BaseSender):
     def _dispatch(self, contact: str, staged: str, matches: Callable[[str], bool]) -> bool:
         """每次只点击一次。操作入队不等于微信已发送，结果不明时不能重投。"""
         before = self._session_summary(contact)
-        bubbles = self._matching_bubbles(matches) if before is None or matches(before) else None
+        # 匹配规则会折叠空白、接受截断摘要。原始文字不同不代表消息是新的。
+        needs_bubble = before is None or matches(before)
+        bubbles = self._matching_bubbles(matches) if needs_bubble else None
         self._send_state.stage = "按钮定位"
         button = self._send_button()
         if button is None:
@@ -1583,7 +1639,11 @@ class UiaSender(BaseSender):
             self._last_error = "无法定位发送按钮，已取消发送"
             return False
         self._send_state.stage = "草稿检查"
+        if not self._verify_send_target():
+            return False
+        self._session_summary(contact)
         if not staged or self._draft(contact) != staged or target != self._hwnd:
+            self._send_state.draft_conflict = True
             self._last_contact = ""
             self._last_error = "目标会话或草稿已变化，已取消发送"
             return False
@@ -1600,11 +1660,12 @@ class UiaSender(BaseSender):
         for _ in range(9):
             draft = self._draft(contact)
             if draft not in (staged, ""):
+                self._send_state.draft_conflict = True
                 break
             if draft == "":
                 summary = self._session_summary(contact)
                 if summary and matches(summary):
-                    if before is not None and summary != before and self._draft(contact) == "":
+                    if not needs_bubble and self._draft(contact) == "":
                         return True
                     if bubbles:
                         current = self._matching_bubbles(matches)
@@ -1687,38 +1748,69 @@ class UiaSender(BaseSender):
         matches: Callable[[str], bool],
         label: str,
     ) -> bool:
+        self._send_state.session_id = None
+        self._send_state.draft_conflict = False
         with self._lock:
-            self._send_state.stage = "窗口定位"
-            if not self._ensure_window():
-                return False
-            self._send_state.stage = "会话定位"
-            if not self._prepare_target(contact):
-                return False
-            self._send_state.stage = "输入准备"
-            self._release_foreground()
-            if not self._attach_input():
-                self._last_error = "无法附着微信输入队列"
-                return False
             try:
-                self._send_state.stage = "草稿检查"
-                staged = stage()
-                if not staged:
-                    self._last_error = self._last_error or f"会话或{label}草稿校验失败，已取消发送"
-                elif self._dispatch(contact, staged, matches):
-                    log.info("[UIA成功] %s -> %s", label, contact)
-                    return True
-                left = self._draft(contact)
-                if left is None:
-                    self._last_contact = ""
-                elif left and left == staged:
-                    reason = self._last_error
-                    if not self._clear_input(contact, staged):
-                        self._last_error = f"{reason}；{self._last_error}"
-                elif left:
-                    self._last_error += "；保留未核实的草稿，请检查输入框"
+                return self._send_locked(contact, stage, matches, label)
+            except _SessionConflict as exc:
+                self._send_state.draft_conflict = True
+                self._last_contact = ""
+                self._last_error = f"{exc}；请核对会话及草稿"
                 return False
-            finally:
-                self._detach_input()
+
+    def _send_locked(
+        self,
+        contact: str,
+        stage: Callable[[], str | None],
+        matches: Callable[[str], bool],
+        label: str,
+    ) -> bool:
+        self._send_state.stage = "窗口定位"
+        if not self._ensure_window():
+            return False
+        self._send_state.stage = "会话定位"
+        if not self._prepare_target(contact):
+            return False
+        # 同一联系人连续发送、关闭搜索或经搜索选中，均需重新核实可见列表。
+        self._session_summary(contact)
+        self._send_state.stage = "输入准备"
+        self._release_foreground()
+        if not self._attach_input():
+            self._last_error = "无法附着微信输入队列"
+            return False
+        try:
+            self._send_state.stage = "草稿检查"
+            staged = stage()
+            if not staged:
+                self._last_error = self._last_error or f"会话或{label}草稿校验失败，已取消发送"
+            elif self._dispatch(contact, staged, matches):
+                log.info("[UIA成功] %s -> %s", label, contact)
+                return True
+            if self._send_state.draft_conflict:
+                self._last_contact = ""
+                self._last_error += "；未清理输入框，请核对草稿"
+                return False
+            # 发送失败后只允许在原窗口清理草稿，不能向复用旧句柄的窗口投递输入。
+            if self.isolated_desktop and (not self._hwnd or not self._bound_isolated_target()):
+                self._invalidate_window()
+                return False
+            self._session_summary(contact)
+            left = self._draft(contact)
+            if left is None:
+                self._send_state.draft_conflict = True
+                self._last_contact = ""
+            elif left and left == staged:
+                reason = self._last_error
+                if not self._clear_input(contact, staged):
+                    self._send_state.draft_conflict = True
+                    self._last_error = f"{reason}；{self._last_error}"
+            elif left:
+                self._send_state.draft_conflict = True
+                self._last_error += "；保留未核实的草稿，请检查输入框"
+            return False
+        finally:
+            self._detach_input()
 
     def _pick_mention(self, name: str) -> bool:
         """把某个成员变成输入框里的「提及」对象。
@@ -1844,8 +1936,7 @@ class UiaSender(BaseSender):
         copy = self._copy_image_to_clipboard if image else self._copy_file_to_clipboard
 
         def stage() -> str | None:
-            initial = self._draft(contact)
-            if initial is None or not self._clear_input(contact, initial):
+            if not self._focus_empty_input(contact):
                 return None
             self._send_state.stage = "附件输入"
             self._release_foreground()

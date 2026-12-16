@@ -1,7 +1,7 @@
 import { toast } from './store'
 
 /**
- * 统一的 fetch 封装。返回 { ok, status, data }。
+ * 统一的 fetch 封装。响应的 etag 可用于有条件保存配置。
  * 不会对非 2xx 抛异常（调用方自行判断 ok）；GET 出错时也会 toast。
  */
 export async function request(path, options = {}) {
@@ -34,7 +34,7 @@ export async function request(path, options = {}) {
   if (!silent && !res.ok && !(data && typeof data === 'object' && 'ok' in data)) {
     toast(`请求失败 (${res.status})`, 'error')
   }
-  return { ok: res.ok, status: res.status, data }
+  return { ok: res.ok, status: res.status, data, etag: res.headers.get('ETag') }
 }
 
 export async function get(path, silent = false) {

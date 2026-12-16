@@ -75,7 +75,7 @@ jobs:
   package:
     name: 打包冒烟（build.py · 载荷清单）
     runs-on: windows-latest
-    # PyInstaller 要打四个 exe（含 frida），本机 8 分钟起步；CI 机器更慢，给足余量
+    # PyInstaller 打包桥接、管理器和取钥器；安装程序另由 Inno Setup 编译。
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

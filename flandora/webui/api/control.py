@@ -42,14 +42,17 @@ async def api_control(payload: dict):
 
     # 起停要等桥接线程退出与 OneBot 端口释放，最坏十秒量级：放到线程里做，
     # 否则整个面板（含状态推送与轮询）会被这一次请求一起卡住。
-    if action == "start":
-        await asyncio.to_thread(bridge_main.start_bridge)
-    elif action == "stop":
-        await asyncio.to_thread(bridge_main.stop_bridge)
-    elif action == "restart":
-        await asyncio.to_thread(bridge_main.stop_bridge)
-        await asyncio.sleep(1.5)
-        await asyncio.to_thread(bridge_main.start_bridge)
+    if action in ("start", "stop", "restart"):
+        operation = {
+            "start": bridge_main.start_bridge,
+            "stop": bridge_main.stop_bridge,
+            "restart": bridge_main.restart_bridge,
+        }[action]
+        if not await asyncio.to_thread(operation):
+            events.notify_status()
+            return JSONResponse(
+                {"ok": False, "error": "桥接尚未停妥或已切换，请刷新状态后重试"}, 409
+            )
     elif action == "pause":
         log.info("[面板] 已暂停" if LIFECYCLE.pause() else "[面板] 桥接未运行，暂停未生效")
     elif action == "resume":

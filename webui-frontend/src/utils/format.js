@@ -28,7 +28,7 @@ export function fmt(n) {
 }
 
 export function kindLabel(kind) {
-  const map = { private: '私聊', group: '群聊', manual: '手动' }
+  const map = { private: '私聊', group: '群聊', manual: '手动', unknown: '未知' }
   return map[kind] || kind || '--'
 }
 

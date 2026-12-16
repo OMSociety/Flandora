@@ -60,6 +60,13 @@ def _wxgf(width: int, height: int, extra: int, kind: int, version: int = 2) -> b
     return bytes(head) + wxgf.HEVC_START + b"\x40\x01\x0c\x01"
 
 
+def _image_bytes(fmt: str) -> bytes:
+    """生成真实可解码的小图，避免把格式签名误当成完整图像。"""
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 6), (10, 20, 30)).save(buffer, format=fmt)
+    return buffer.getvalue()
+
+
 def test_parse_wxgf_reads_the_header_fields():
     info = wxgf.parse(_wxgf(240, 240, 6, 0x81))
     assert info["width"] == 240
@@ -83,14 +90,40 @@ def test_parse_wxgf_refuses_an_unknown_layout():
 
 
 def test_to_image_bytes_passes_a_png_through():
-    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    png = _image_bytes("PNG")
     data, ext = wx_emoticon.to_image_bytes(png)
     assert (data, ext) == (png, "png")
 
 
 def test_to_image_bytes_recognizes_gif_and_jpeg():
-    assert wx_emoticon.to_image_bytes(b"GIF89a" + b"\x00" * 16)[1] == "gif"
-    assert wx_emoticon.to_image_bytes(b"\xff\xd8\xff" + b"\x00" * 16)[1] == "jpg"
+    assert wx_emoticon.to_image_bytes(_image_bytes("GIF"))[1] == "gif"
+    assert wx_emoticon.to_image_bytes(_image_bytes("JPEG"))[1] == "jpg"
+
+
+def test_to_image_bytes_recognizes_a_decodable_webp():
+    webp = _image_bytes("WEBP")
+    assert wx_emoticon.to_image_bytes(webp) == (webp, "webp")
+
+
+@pytest.mark.parametrize(
+    "plain",
+    [
+        b"\x89PNG\r\n\x1a\n" + b"\x00" * 32,
+        b"GIF89a" + b"\x00" * 16,
+        b"\xff\xd8\xff" + b"\x00" * 16,
+        b"RIFF\x04\x00\x00\x00WEBP",
+        _image_bytes("PNG")[:-24],
+        _image_bytes("PNG")[:-1],
+    ],
+)
+def test_to_image_bytes_rejects_a_signature_without_a_decodable_image(plain):
+    with pytest.raises(wx_emoticon.EmoticonError, match="解码"):
+        wx_emoticon.to_image_bytes(plain)
+
+
+def test_to_image_bytes_rejects_a_riff_container_that_is_not_webp():
+    with pytest.raises(wx_emoticon.EmoticonError, match="WebP"):
+        wx_emoticon.to_image_bytes(b"RIFF\x04\x00\x00\x00WAVE")
 
 
 def test_looks_like_image_rejects_ciphertext():
@@ -116,10 +149,32 @@ def test_cache_files_also_sees_the_business_store(tmp_path):
 def test_image_for_returns_an_existing_decoded_file_without_touching_memory(tmp_path, monkeypatch):
     (tmp_path / wx_emoticon.CACHE_MARKER).write_text(f"{wx_emoticon.CACHE_REVISION}\n")
     decoded = tmp_path / f"{MD5}.gif"
-    decoded.write_bytes(b"GIF89a" + b"\x00" * 16)
+    decoded.write_bytes(_image_bytes("GIF"))
     monkeypatch.setattr(wx_emoticon, "find_cache", lambda name, root=None: None)
     path = wx_emoticon.image_for(MD5, cache_dir=str(tmp_path))
     assert path == str(decoded)
+
+
+def test_image_for_does_not_reuse_a_corrupt_decoded_file(tmp_path, monkeypatch):
+    (tmp_path / wx_emoticon.CACHE_MARKER).write_text(f"{wx_emoticon.CACHE_REVISION}\n")
+    decoded = tmp_path / f"{MD5}.gif"
+    decoded.write_bytes(b"GIF89a" + b"\x00" * 16)
+    monkeypatch.setattr(wx_emoticon, "find_cache", lambda name, root=None: None)
+
+    with pytest.raises(wx_emoticon.EmoticonError, match="缓存"):
+        wx_emoticon.image_for(MD5, cache_dir=str(tmp_path))
+
+
+def test_image_for_replaces_a_wrong_format_cache_with_a_valid_source(tmp_path, monkeypatch):
+    (tmp_path / wx_emoticon.CACHE_MARKER).write_text(str(wx_emoticon.CACHE_REVISION))
+    decoded = tmp_path / f"{MD5}.gif"
+    decoded.write_bytes(_image_bytes("PNG"))
+    source = tmp_path / "source"
+    source.write_bytes(_image_bytes("GIF"))
+    monkeypatch.setattr(wx_emoticon, "find_cache", lambda name, root=None: source)
+
+    assert wx_emoticon.image_for(MD5, cache_dir=str(tmp_path)) == str(decoded)
+    assert decoded.read_bytes() == source.read_bytes()
 
 
 def test_image_for_reports_a_missing_cache(tmp_path, monkeypatch):
@@ -155,7 +210,7 @@ def test_image_for_passes_a_plaintext_cache_through(tmp_path, monkeypatch):
     """缓存里本来就是明文图片时直接落盘，不去碰内存里的 seed。"""
     source = tmp_path / "cache" / "2026-10" / "HttpResource" / MD5
     source.parent.mkdir(parents=True)
-    source.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    source.write_bytes(_image_bytes("PNG"))
     monkeypatch.setattr(wx_emoticon, "find_cache", lambda name, root=None: source)
     monkeypatch.setattr(wx_emoticon.wx_image_key, "current_wxid", lambda root=None: WXID)
     monkeypatch.setattr(
@@ -174,7 +229,7 @@ def test_image_for_passes_a_plaintext_cache_through(tmp_path, monkeypatch):
 
 def test_image_for_reports_publish_failure_without_exposing_partial_file(tmp_path, monkeypatch):
     source = tmp_path / "source"
-    source.write_bytes(b"GIF89a" + bytes(32))
+    source.write_bytes(_image_bytes("GIF"))
     out = tmp_path / "out"
     out.mkdir()
     marker = out / wx_emoticon.CACHE_MARKER
@@ -191,6 +246,21 @@ def test_image_for_reports_publish_failure_without_exposing_partial_file(tmp_pat
     with pytest.raises(wx_emoticon.EmoticonError, match="缓存"):
         wx_emoticon.image_for(MD5, cache_dir=str(out))
     assert list(out.iterdir()) == [marker]
+
+
+def test_image_for_reports_a_bad_frame_as_decode_failure_not_cache_failure(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.write_bytes(_wxgf(8, 6, 0, 0x40))
+    monkeypatch.setattr(wx_emoticon, "find_cache", lambda name, root=None: source)
+    monkeypatch.setattr(
+        wx_emoticon,
+        "_run_ffmpeg",
+        lambda hevc, args: b"\x89PNG\r\n\x1a\n" + b"\x00" * 32 + _image_bytes("PNG")[-12:],
+    )
+
+    with pytest.raises(wx_emoticon.EmoticonError, match="解码") as caught:
+        wx_emoticon.image_for(MD5, cache_dir=str(tmp_path / "out"))
+    assert "缓存读写" not in str(caught.value)
 
 
 def test_decode_hevc_says_which_file_is_missing(monkeypatch, tmp_path):
@@ -252,12 +322,12 @@ def test_decode_gif_asks_ffmpeg_for_a_gif_with_the_source_timing(monkeypatch, tm
 
     def fake_run(command, **kwargs):
         seen.append(command)
-        return subprocess.CompletedProcess(command, 0, b"GIF89a" + b"\x00" * 16, b"")
+        return subprocess.CompletedProcess(command, 0, _image_bytes("GIF"), b"")
 
     monkeypatch.setattr(wxgf, "ffmpeg_path", lambda: exe)
     monkeypatch.setattr(wxgf.subprocess, "run", fake_run)
     blob = wx_emoticon.decode_gif(b"\x00" * 64)
-    assert blob.startswith(b"GIF89a")
+    assert blob == _image_bytes("GIF")
     assert seen[0][-7:] == [
         "-filter_complex",
         wx_emoticon.GIF_PALETTE,
@@ -283,8 +353,21 @@ def test_decode_gif_says_when_ffmpeg_output_is_not_a_gif(monkeypatch, tmp_path):
         wx_emoticon.decode_gif(b"\x00" * 64)
 
 
+def test_decode_gif_rejects_a_corrupt_second_frame(monkeypatch):
+    output = io.BytesIO()
+    first = Image.new("RGB", (8, 6), "red")
+    second = Image.new("RGB", (8, 6), "blue")
+    first.save(output, format="GIF", save_all=True, append_images=[second])
+    broken = output.getvalue()[:-6]
+    with Image.open(io.BytesIO(broken)) as image:
+        image.load()
+    monkeypatch.setattr(wx_emoticon, "_run_ffmpeg", lambda hevc, args: broken)
+    with pytest.raises(wx_emoticon.EmoticonError, match="解码"):
+        wx_emoticon.decode_gif(b"stub")
+
+
 def test_to_image_bytes_makes_a_gif_from_a_multi_frame_container(monkeypatch):
-    gif = b"GIF89a" + b"\x00" * 16
+    gif = _image_bytes("GIF")
     monkeypatch.setattr(wx_emoticon, "decode_gif", lambda hevc: gif)
     monkeypatch.setattr(
         wx_emoticon, "decode_hevc", lambda hevc: pytest.fail("多帧不该再逐帧取 PNG")
@@ -302,9 +385,21 @@ def test_to_image_bytes_keeps_a_single_frame_as_png(monkeypatch):
     assert Image.open(io.BytesIO(data)).size == (8, 6)
 
 
+def test_to_image_bytes_reports_an_in_memory_encode_failure(monkeypatch):
+    frame = Image.new("RGB", (8, 6), (10, 20, 30))
+
+    def fail_save(*args, **kwargs):
+        raise OSError("synthetic encoder failure")
+
+    monkeypatch.setattr(frame, "save", fail_save)
+    monkeypatch.setattr(wx_emoticon, "decode_hevc", lambda hevc: [frame])
+    with pytest.raises(wx_emoticon.EmoticonError, match="编码"):
+        wx_emoticon.to_image_bytes(_wxgf(8, 6, 0, 0x40))
+
+
 def test_to_image_bytes_falls_back_to_a_gif_when_the_header_undercounts(monkeypatch):
     """头部标一帧、码流里其实多帧：不能把后面的帧丢掉。"""
-    gif = b"GIF89a" + b"\x00" * 16
+    gif = _image_bytes("GIF")
     frames = [Image.new("RGB", (8, 6)), Image.new("RGB", (8, 6))]
     monkeypatch.setattr(wx_emoticon, "decode_hevc", lambda hevc: frames)
     monkeypatch.setattr(wx_emoticon, "decode_gif", lambda hevc: gif)

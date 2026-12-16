@@ -9,11 +9,13 @@ OneBot v11 协议处理模块（对接 OneBot v11 客户端）。
 
 import asyncio
 import base64
+import io
 import json
 import logging
 import os
 import tempfile
 import time
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
@@ -47,6 +49,7 @@ from .domain.message import (
 )
 from .domain.send import MentionTarget, SendStatus
 from .ob_network import broadcast as push_event_broadcast
+from .ob_network import format_for_node
 from .runtime import RUNTIME, events
 from .wx_store import is_official_username
 
@@ -132,7 +135,8 @@ def push_event(event: dict) -> int:
     送达优先级高于归档。
     """
     try:
-        ob_store.message_store().save_event(event)
+        archived = format_for_node(event, {}, config.OB_MESSAGE_FORMAT)
+        ob_store.message_store().save_event(archived)
     except Exception as e:
         log.error(f"[OB11] 推送事件未能存档（message_id={event.get('message_id')}）：{e}")
     return push_event_broadcast(event)
@@ -222,6 +226,8 @@ async def _handle_ob_api(data: dict):
                 action_catalog.RETCODE_NOT_FOUND,
                 echo,
             )
+        if contact_handle.endswith("@chatroom") != is_group:
+            return _failure(f"{target_key} 与会话类型不符", action_catalog.RETCODE_NOT_FOUND, echo)
         known_id = ob_ids.find_contact_id(contact_handle)
         contact = ob_ids.lookup_name(known_id) if known_id is not None else ""
         # 群聊：微信搜索框搜不到 @chatroom ID，必须有群名。
@@ -265,10 +271,34 @@ async def _handle_ob_api(data: dict):
         def _resolve(targets: tuple[MentionTarget, ...]) -> tuple[list[str], str]:
             return _resolve_mentions(targets, is_group, contact_handle)
 
+        def _execute_and_archive():
+            # 一个发送动作才对应一条微信消息。先登记待发正文，避免执行中途的
+            # 回读抢在确认前落到另一请求上。失败或拒绝的动作一律不发号。
+            texts = [a.text for a in actions if isinstance(a, domain_send.SendText)]
+            ids = ob_ids.message_ids()
+            with ids.sending(contact_handle, texts) as confirmed:
+                results = domain_send.execute(actions, RUNTIME.sender, _resolve, contact)
+                mids = []
+                records = []
+                for action_item, outcome in zip(actions, results, strict=True):
+                    if outcome.status is not SendStatus.SENT:
+                        continue
+                    # 只有原样正文可作匹配依据；同文歧义由发号表跨请求统一判断。
+                    text = action_item.text if isinstance(action_item, domain_send.SendText) else ""
+                    mid = ids.allocate(contact_handle, text=text)
+                    if text:
+                        confirmed.add(mid)
+                    mids.append(mid)
+                    records.append(outcome.text)
+                    _archive_sent(mid, contact_handle, is_group, [outcome.text], contact)
+                if len(mids) > 1:
+                    summary = ids.allocate(contact_handle)
+                    _archive_sent(summary, contact_handle, is_group, records, contact, mids)
+                    return results, {"message_id": summary, "message_ids": mids}
+                return results, {"message_id": mids[0]} if mids else {}
+
         try:
-            outcomes = await asyncio.to_thread(
-                domain_send.execute, actions, RUNTIME.sender, _resolve, contact
-            )
+            outcomes, resp_data["data"] = await asyncio.to_thread(_execute_and_archive)
         finally:
             # 本次解出来的临时文件是我们写的，发完就删；调用方给的文件不动。
             for temp_path in prep.temp_files:
@@ -286,10 +316,8 @@ async def _handle_ob_api(data: dict):
                     except OSError:
                         pass
 
-        sent_count = 0
         for outcome in outcomes:
             if outcome.status is SendStatus.SENT:
-                sent_count += 1
                 log.info(f"[OB11] {outcome.label}已发送至 {contact}")
                 _record_out(contact, is_group, outcome.text)
             elif outcome.status is SendStatus.FAILED:
@@ -299,17 +327,8 @@ async def _handle_ob_api(data: dict):
                 failures.append(outcome.text)
                 log.warning(f"[OB11] 段未发送：{outcome.text}")
 
-        # message_id 必须是真实发出去的号：客户端拿它做回复引用与撤回，
-        # 顺手给的假号会让「撤回自己刚发的消息」永远找不到目标。
-        if sent_count:
-            message_id = ob_ids.allocate_message_id(contact_handle)
-            resp_data["data"] = {"message_id": message_id}
-            # 自己发出的消息也进存档：客户端引用它时 get_msg 要取得到原文，它的服务端号
-            # 由回读本地库时补上（见 bridge_core 的 _bind_outgoing_server）。
-            _archive_sent(message_id, contact_handle, is_group, outcomes)
-
         # 没有得到发送确认时必须回报失败，不能让调用方将其当作已送达。
-        if not sent_count:
+        if not resp_data["data"]:
             if failures:
                 resp_data["status"] = "failed"
                 resp_data["retcode"] = action_catalog.RETCODE_INTERNAL
@@ -377,7 +396,7 @@ async def _handle_ob_api(data: dict):
 
     elif action == "can_send_record":
         # 微信 PC 客户端只能按住麦克风录音，外部无法提交语音消息；
-        # record 段目前以 mp3 文件形式投递，因此这里如实回 false。
+        # record 段以文件形式投递，因此这里如实回 false。
         resp_data["data"] = {"yes": False}
 
     elif action == "get_contact_id":
@@ -389,13 +408,14 @@ async def _handle_ob_api(data: dict):
     elif action == "get_contact_handle":
         oid = params.get("id")
         handle = ob_ids.resolve_handle(oid)
-        if handle is None:
+        known_id = ob_ids.find_contact_id(handle) if handle else None
+        if known_id is None:
             return _failure(
                 f"未知的 id：{oid!r}（这个 ID 不是 Flandora 分配过的联系人）",
                 action_catalog.RETCODE_NOT_FOUND,
                 echo,
             )
-        resp_data["data"] = {"id": ob_ids.contact_id(handle), "handle": handle}
+        resp_data["data"] = {"id": known_id, "handle": handle}
 
     elif action == "get_contact_ids":
         mapping = ob_ids.contact_ids().items()
@@ -668,6 +688,8 @@ def make_sent_event(
     is_group: bool,
     texts: list,
     message_format: str = "",
+    group_name: str = "",
+    timestamp: int | None = None,
 ) -> dict:
     """把一条自己发出去的消息渲染成 OneBot v11 的 ``message_sent`` 事件。
 
@@ -682,7 +704,7 @@ def make_sent_event(
     raw_cq = ob_segments.segments_to_cq(rendered)
     self_id = ob_ids.SELF.user_id()
     event = {
-        "time": int(time.time()),
+        "time": int(time.time() if timestamp is None else timestamp),
         "self_id": self_id,
         "post_type": "message_sent",
         "message_id": int(message_id),
@@ -692,7 +714,7 @@ def make_sent_event(
         group_id = ob_ids.contact_id(contact_handle)
         event["group_id"] = group_id
         event["group_wxid"] = contact_handle
-        event["group_name"] = _group_name(contact_handle) or str(group_id)
+        event["group_name"] = group_name or str(group_id)
     event["user_id"] = self_id if is_group else (ob_ids.contact_id(contact_handle) or 0)
     fmt = message_format or config.OB_MESSAGE_FORMAT
     event["message"] = rendered if fmt == "array" else raw_cq
@@ -707,22 +729,29 @@ def make_sent_event(
     return event
 
 
-def _archive_sent(message_id: int, contact_handle: str, is_group: bool, outcomes) -> None:
+def _archive_sent(
+    message_id: int,
+    contact_handle: str,
+    is_group: bool,
+    texts: list[str],
+    contact: str,
+    message_ids: list[int] | None = None,
+) -> None:
     """把本次真正送达的消息存一份：客户端之后按 message_id 取得到原文。
 
     存档失败只记日志，不影响已经发出去的消息——送达优先级高于归档，与推送侧的
     :func:`push_event` 同一口径。
     """
-    texts = [o.text for o in outcomes if o.status is SendStatus.SENT and o.text]
-    if not texts:
-        return
-    event = make_sent_event(
-        message_id=message_id,
-        contact_handle=contact_handle,
-        is_group=is_group,
-        texts=texts,
-    )
     try:
+        event = make_sent_event(
+            message_id=message_id,
+            contact_handle=contact_handle,
+            is_group=is_group,
+            texts=texts,
+            group_name=contact if is_group else "",
+        )
+        if message_ids:
+            event["message_ids"] = message_ids
         ob_store.message_store().save_event(event)
     except Exception as e:  # noqa: BLE001 - 存档失败不阻断发送
         log.error(f"[OB11] 出站消息未能存档（message_id={message_id}）：{e}")
@@ -839,6 +868,37 @@ def _file_path(data: dict, prep: _OutboundPrep) -> str | None:
     return None
 
 
+def _record_suffix(audio: bytes) -> str | None:
+    """按容器或首个音频帧头命名，不转码，也不把单独的 ID3 标签当音频。"""
+    if audio.startswith(b"RIFF"):
+        try:
+            with wave.open(io.BytesIO(audio), "rb") as wav:
+                return ".wav" if wav.readframes(1) else None
+        except (wave.Error, EOFError):
+            return None
+
+    offset = 0
+    if audio.startswith(b"ID3"):
+        # ID3v2 的长度字段是四个 7 位数，不含头和可选的 v2.4 脚注。
+        if len(audio) < 10 or any(n >= 128 for n in audio[6:10]):
+            return None
+        for n in audio[6:10]:
+            offset = offset * 128 + n
+        offset += 20 if audio[3] == 4 and audio[5] & 0x10 else 10
+    frame = audio[offset : offset + 4]
+    # MPEG Layer III：11 位同步字、非保留版本、层号 01、合法码率及采样率索引。
+    if (
+        len(frame) == 4
+        and frame[0] == 0xFF
+        and frame[1] & 0xE6 == 0xE2
+        and frame[1] & 0x18 != 0x08
+        and 0 < frame[2] >> 4 < 15
+        and frame[2] & 0x0C != 0x0C
+    ):
+        return ".mp3"
+    return None
+
+
 def _record_file(data: dict, prep: _OutboundPrep) -> str | None:
     """语音段（``record``）落成本地音频文件。
 
@@ -854,13 +914,17 @@ def _record_file(data: dict, prep: _OutboundPrep) -> str | None:
         return None
     if file_val.startswith("base64://"):
         try:
-            audio = base64.b64decode(file_val[9:])
-        except Exception as e:  # noqa: BLE001
+            audio = base64.b64decode("".join(file_val[9:].split()), validate=True)
+        except ValueError as e:
             prep.failures.append(f"语音 base64 解码失败：{e}")
             log.warning(f"[OB11] record base64 解码失败: {e}")
             return None
+        suffix = _record_suffix(audio)
+        if not suffix:
+            prep.failures.append("无法识别内联语音格式，请提供 MP3 或 PCM WAV")
+            return None
         with tempfile.NamedTemporaryFile(
-            prefix="bridge_record_", suffix=".mp3", delete=False
+            prefix="bridge_record_", suffix=suffix, delete=False
         ) as tmp:
             tmp.write(audio)
             path = tmp.name
@@ -964,13 +1028,12 @@ def _prepare_message(message: list) -> _OutboundPrep:
                 # 交给解析层如实拒绝
                 prep.segments.append(Mention(user_id=None, name="全体成员"))
                 continue
-            qq = _safe_int(raw_qq)
-            prep.segments.append(
-                Mention(
-                    user_id=qq if qq and qq > 0 else None,
-                    name=str(data.get("name") or ""),
-                )
-            )
+            # 显式给了无效 ID 时不得改按昵称选人，也不能拆掉 @ 后单发正文。
+            qq = _safe_int(raw_qq) if type(raw_qq) in (int, str) else None
+            if raw_qq is not None and (not qq or qq < 0):
+                prep.segments.append(Mention(user_id=None))
+            else:
+                prep.segments.append(Mention(user_id=qq, name=str(data.get("name") or "")))
         elif seg_type == "reply":
             prep.segments.append(Reply(message_id=int(_safe_int(data.get("id")) or 0)))
         elif seg_type == "image":
@@ -1232,11 +1295,7 @@ def _history_messages(
     first_id = None
 
     def quoted_id(server_id):
-        if server_id in page_ids:
-            return page_ids[server_id]
-        mid = ob_ids.message_by_server(server_id)
-        source = ob_ids.message_ids().lookup(mid) if mid else None
-        return mid if source and source["talker"] == talker else None
+        return ob_ids.message_by_server(server_id, talker=talker) or page_ids.get(server_id)
 
     for row in rows:
         server_id = str(row.get("server_id") or "")
@@ -1386,15 +1445,14 @@ def _self_nickname() -> str:
 def _group_object(g: dict) -> dict:
     """群资料 → OneBot v11 群对象。
 
-    微信客户端只在本地库里存成员数，没有独立的「群容量」，因此
-    ``max_member_count`` 与 ``member_count`` 同值，不编造上限。
+    微信客户端只在本地库里存成员数，群容量未知，用 0 表示。
     """
     gid = ob_ids.contact_id(g["username"])
     return {
         "group_id": gid,
         "group_name": g["name"],
         "member_count": int(g.get("member_count") or 0),
-        "max_member_count": int(g.get("member_count") or 0),
+        "max_member_count": 0,
     }
 
 
@@ -1450,9 +1508,10 @@ def _resolve_mentions(
     members = _members_roster(group_handle)
     if not members:
         return [], "拿不到群成员名册（微信库未就绪），无法 @ 成员"
-    by_handle = {m["username"]: m for m in members}
+    by_handle = {m["username"]: m for m in members if m.get("username")}
 
     names: list[str] = []
+    seen: set[str] = set()
     for target in targets or ():
         name = (target.name or "").strip()
         if name in ("全体成员", "all"):
@@ -1463,19 +1522,28 @@ def _resolve_mentions(
             if member is None:
                 return [], f"未知的 user_id：{target.qq}（不是这个群的成员）"
         elif name:
-            for candidate in members:
-                if name in (
+            matches = {
+                candidate["username"]
+                for candidate in members
+                if name
+                in (
                     candidate.get("name"),
                     candidate.get("remark"),
                     candidate.get("nick_name"),
                     candidate.get("username"),
-                ):
-                    member = candidate
-                    break
-            if member is None:
+                )
+                and candidate.get("username")
+            }
+            if not matches:
                 return [], f"群成员里没有「{name}」"
+            if len(matches) != 1:
+                return [], f"群里有多名成员匹配「{name}」，请指定 user_id"
+            member = by_handle[matches.pop()]
         else:
+            return [], "@ 段缺少有效的成员 ID 或名字"
+        if member["username"] in seen:
             continue
+        seen.add(member["username"])
         display = (
             member.get("name") or member.get("nick_name") or member.get("username") or ""
         ).strip()

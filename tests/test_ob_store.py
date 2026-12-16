@@ -54,6 +54,27 @@ def test_save_and_get_roundtrip(tmp_path):
     store.close()
 
 
+def test_archive_stats_agree_with_read_only_connection(tmp_path):
+    store = _store(tmp_path)
+    con = sqlite3.connect((tmp_path / "messages.db").as_uri() + "?mode=ro", uri=True)
+    try:
+        assert store.stats() == ob_store.archive_stats(con) == {"rows": 0, "oldest": 0, "newest": 0}
+        for mid in (3, 1, 2):
+            store.save_event(_event(mid))
+        assert (
+            store.stats()
+            == ob_store.archive_stats(con)
+            == {
+                "rows": 3,
+                "oldest": _event(1)["time"],
+                "newest": _event(3)["time"],
+            }
+        )
+    finally:
+        con.close()
+        store.close()
+
+
 def test_events_without_message_id_are_skipped(tmp_path):
     store = _store(tmp_path)
     assert store.save_event({"post_type": "meta_event", "time": 1}) is None
@@ -208,15 +229,16 @@ def test_counts_since_separates_messages_from_all_events(tmp_path):
     store.close()
 
 
-def test_hourly_messages_bucket_by_local_hour(tmp_path):
+def test_hourly_messages_align_to_window_start(tmp_path):
     store = _store(tmp_path)
-    hour = ob_store._local_hour_start(1792952400)
+    hour = 1792952427
     store.save_event(_at(1, hour + 10))
     store.save_event(_at(2, hour + 20))
     store.save_event(_at(3, hour + 3600))
     store.save_event({"message_id": 4, "time": hour + 30, "post_type": "notice"})
-    assert store.hourly_messages_since(0) == {hour: 2, hour + 3600: 1}
-    assert store.hourly_messages_since(hour + 100) == {hour + 3600: 1}
+    assert store.hourly_messages(range(hour, hour + 7200, 3600)) == {hour: 2, hour + 3600: 1}
+    assert store.hourly_messages(range(hour + 100, hour + 3700, 3600)) == {hour + 100: 1}
+    assert store.hourly_messages(range(hour, hour + 3600, 3600)) == {hour: 2}
     store.close()
 
 

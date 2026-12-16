@@ -216,7 +216,7 @@ def _run(config: Config, action: str, params: Any) -> dict[str, Any]:
     except client.BridgeError as e:
         return _fail(f"桥接拒绝了这个动作（retcode={e.retcode}）：{e}")
     except client.TransportError as e:
-        return _fail(f"连不上桥接：{e}")
+        return _fail(f"连不上桥接或响应异常：{e}。如涉及发送，请先核对会话，勿直接重发。")
     return {"content": _text({"action": action, "data": data})}
 
 
@@ -301,40 +301,46 @@ def _err(request_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
+def _reply(config: Config, line: str | bytes) -> str | None:
+    try:
+        request = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line)
+    except (ValueError, RecursionError):
+        return json.dumps(_err(None, -32700, "不是合法的 UTF-8 JSON"), ensure_ascii=False)
+    if not isinstance(request, dict):
+        return json.dumps(_err(None, -32600, "请求必须是对象"), ensure_ascii=False)
+    try:
+        response = handle(config, request)
+        return json.dumps(response, ensure_ascii=False) if response is not None else None
+    except Exception:  # 单次处理失败不能中断其它 JSON-RPC 请求，也不能回显内部错误。
+        if "id" not in request:
+            return None
+        request_id = request["id"] if isinstance(request["id"], (str, int, float)) else None
+        error = _err(request_id, -32603, "请求处理失败；如涉及发送，请先核对会话。")
+        return json.dumps(error, ensure_ascii=False)
+
+
+def _utf8_output(stdout) -> None:
+    if hasattr(stdout, "reconfigure"):
+        stdout.reconfigure(encoding="utf-8", errors="backslashreplace", newline="\n")
+
+
 def serve(config: Config, stdin, stdout) -> None:
     """stdio 传输：一行一条 JSON-RPC，UTF-8。"""
-    for line in stdin:
-        line = line.strip()
-        if not line:
+    _utf8_output(stdout)
+    # 按行解码原始管道，避免系统代码页或下一行的坏字节影响当前请求。
+    for line in getattr(stdin, "buffer", stdin):
+        if not line.strip():
             continue
-        try:
-            request = json.loads(line)
-        except json.JSONDecodeError as e:
-            stdout.write(
-                json.dumps(_err(None, -32700, f"不是合法 JSON：{e}"), ensure_ascii=False) + "\n"
-            )
-            stdout.flush()
-            continue
-        if not isinstance(request, dict):
-            stdout.write(
-                json.dumps(_err(None, -32600, "请求必须是对象"), ensure_ascii=False) + "\n"
-            )
-            stdout.flush()
-            continue
-        response = handle(config, request)
+        response = _reply(config, line)
         if response is not None:
-            stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            stdout.write(response + "\n")
             stdout.flush()
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--selftest" in argv:
-        # 控制台默认代码页会把中文打成乱码，自检输出固定走 UTF-8
-        try:
-            sys.stdout.reconfigure(encoding="utf-8")
-        except Exception:  # noqa: BLE001 - 重定向到非文本流时保持原样
-            pass
+        _utf8_output(sys.stdout)
         config = Config()
         print(
             f"flandora-mcp {__version__} mode={config.mode} endpoint={config.endpoint or '（未配置）'}"

@@ -10,12 +10,14 @@
 import logging
 import os
 import time
+from typing import Annotated
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Header, Response
 from fastapi.responses import JSONResponse
 
 from ... import __version__, config, ob_network
 from ...config import fields as config_fields
+from ...config.store import ConfigConflict
 from ...runtime import events
 from .. import auth, deps
 
@@ -121,20 +123,26 @@ def _install_tls_pem(payload: dict) -> str:
 
 
 @router.get("/api/config")
-def api_get_config():
+def api_get_config(response: Response = None):
     try:
-        cfg = dict(deps.config_store().read_raw())
+        store = deps.config_store()
+        # 先取缺省值以完成首次加载；并发保存新添的键以随后读取的同一份文件为准。
+        defaults = {
+            "web_bind_host": config.WEB_BIND_HOST,
+            "webui_tls": bool(config.WEBUI_TLS),
+            "log_max_mb": config.LOG_MAX_MB,
+            "log_backup_count": config.LOG_BACKUP_COUNT,
+        }
+        cfg = store.read_raw()
+        if response is not None:
+            response.headers["ETag"] = store.revision(cfg)
+            response.headers["Cache-Control"] = "no-store"
     except Exception as e:
         log.error(f"[面板] 读配置失败: {e}")
         return JSONResponse({"ok": False, "error": "读不到配置文件，详细原因见运行日志"}, 500)
     # 哈希本身不算凭据，但也没必要发给浏览器；面板只需要知道「设没设」
     cfg["webui_password_set"] = bool(str(cfg.pop("webui_password", "") or ""))
-    # 这几个键可能是新加的、还没写进 config.json（按默认值在跑），面板要按生效值显示
-    cfg.setdefault("web_bind_host", config.WEB_BIND_HOST)
-    cfg.setdefault("webui_tls", bool(config.WEBUI_TLS))
-    cfg.setdefault("log_max_mb", config.LOG_MAX_MB)
-    cfg.setdefault("log_backup_count", config.LOG_BACKUP_COUNT)
-    return cfg
+    return defaults | cfg
 
 
 @router.get("/api/config/schema")
@@ -149,7 +157,9 @@ def api_config_schema():
 
 
 @router.put("/api/config")
-def api_put_config(payload: dict, response: Response):
+def api_put_config(
+    payload: dict, response: Response, if_match: Annotated[str | None, Header()] = None
+):
     if not isinstance(payload, dict):
         return JSONResponse({"ok": False, "error": "请求体必须是 JSON 对象"}, 400)
     # 登录密码只以哈希落盘，明文不出后端：面板传上来的明文在这里就地换掉
@@ -205,29 +215,18 @@ def api_put_config(payload: dict, response: Response):
                 raise config.ConfigError("要先装好证书与私钥才能启用 HTTPS")
             payload = dict(payload, webui_tls=tls_on)
         # 枚举、网络入口、心跳、日志策略：与文件加载共用同一份校验规则
-        for key in ("ob_message_format", "ob_heartbeat_seconds"):
+        for key in ("ob_message_format", "ob_heartbeat_seconds", "log_max_mb", "log_backup_count"):
             if key in payload:
                 payload = dict(payload, **{key: _strict(key, payload[key], context)})
         if "ob_networks" in payload:
             # 只校验；落盘保留用户写的内容（空数组就是空数组），兜底入口由配置层算
             _strict("ob_networks", payload["ob_networks"], context)
             payload = dict(payload, ob_networks=ob_network.normalize_nodes(payload["ob_networks"]))
-        if "log_max_mb" in payload or "log_backup_count" in payload:
-            payload = dict(
-                payload,
-                log_max_mb=_strict(
-                    "log_max_mb", payload.get("log_max_mb", config.LOG_MAX_MB), context
-                ),
-                log_backup_count=_strict(
-                    "log_backup_count",
-                    payload.get("log_backup_count", config.LOG_BACKUP_COUNT),
-                    context,
-                ),
-            )
     except config.ConfigError as e:
         return JSONResponse({"ok": False, "error": str(e)}, 400)
     try:
-        result = deps.config_store().update(payload)
+        result = deps.config_store().update(payload, expected_revision=if_match)
+        response.headers["ETag"] = result.revision
         log.info(f"[面板] 配置已保存 (字段: {', '.join(payload.keys())})")
         if "webui_password" in payload:
             # 落盘成功才作废旧会话：保存被拒时用户留在原会话里，不会被莫名登出。
@@ -247,6 +246,8 @@ def api_put_config(payload: dict, response: Response):
             "restart_required": list(result.restart_required),
             "ignored_keys": list(result.ignored_keys),
         }
+    except ConfigConflict as e:
+        return JSONResponse({"ok": False, "error": str(e)}, 412)
     except config.ConfigError as e:
         # 落盘前的严格校验（与文件加载共用）在这一层抛出：值不合法是用户输入问题，
         # 回 400 并原样给出原因，不能混进「保存失败，见日志」的 500 里。
@@ -302,10 +303,14 @@ def api_config_restore(payload: dict):
             return JSONResponse(
                 {"ok": False, "error": "备份里只有凭据类配置，勾上「包含敏感项」再恢复"}, 400
             )
+    if not config_fields.KEYS.intersection(incoming):
+        return JSONResponse(
+            {"ok": False, "error": "备份里没有可恢复的配置项", "ignored_keys": sorted(incoming)},
+            400,
+        )
     store = deps.config_store()
     try:
-        previous = store.read_raw()
-        store.replace(incoming)
+        result = store.replace(incoming)
     except config.ConfigError as e:
         # 备份里的值过不了校验：当成请求数据的问题，别写进文件
         log.error(f"[面板] 恢复配置被拒绝: {e}")
@@ -313,26 +318,21 @@ def api_config_restore(payload: dict):
     except Exception as e:
         log.error(f"[面板] 恢复配置失败: {e}")
         return JSONResponse({"ok": False, "error": "恢复配置失败，详细原因见运行日志"}, 500)
-    # 替换成功之后才落备份：被拒的恢复不该在数据目录里留下含密码哈希的副本
-    backup_name = ""
-    try:
-        backup_name = f"config.json.bak-{time.strftime('%Y%m%d-%H%M%S')}"
-        config.write_json(os.path.join(store.data_dir(), backup_name), previous)
-    except OSError as e:
-        log.error(f"[面板] 恢复配置后写备份失败: {e}")
-    # 能即时生效的（HOT）已经由订阅者套上；密码哈希换了要连会话一起作废
+    restored = sorted(incoming.keys() - result.ignored_keys)
+    # HOT 变更由订阅者按提交顺序应用；密码哈希换了要连会话一起作废
     password_restored = "webui_password" in incoming
     if password_restored:
         auth.sessions.clear()
     log.info(
-        f"[面板] 已从备份恢复配置 (字段: {', '.join(sorted(incoming))})，"
-        f"恢复前的文件存为 {backup_name or '（写备份失败，见错误日志）'}"
+        f"[面板] 已从备份恢复配置 (字段: {', '.join(restored)})，"
+        f"恢复前的文件存为 {result.backup_name}"
     )
     events.notify_status()
     return {
         "ok": True,
-        "restored": sorted(incoming),
-        "backup_name": backup_name,
+        "restored": restored,
+        "ignored_keys": list(result.ignored_keys),
+        "backup_name": result.backup_name,
         "password_restored": password_restored,
-        "restart_required": sorted(key for key in incoming if config_fields.is_restart(key)),
+        "restart_required": list(result.restart_required),
     }

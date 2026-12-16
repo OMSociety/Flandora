@@ -10,13 +10,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import tempfile
 import threading
+import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from . import fields, paths
@@ -78,8 +82,14 @@ class UpdateResult:
     """一次写入的结果：新的有效配置、要重启才成立的键，以及被丢掉的未声明键。"""
 
     settings: Settings
+    revision: str
     restart_required: tuple[str, ...] = ()
     ignored_keys: tuple[str, ...] = ()
+    backup_name: str = ""
+
+
+class ConfigConflict(ConfigError):
+    """提交所依据的配置已被另一笔写入替换。"""
 
 
 def build_settings(
@@ -172,6 +182,9 @@ class ConfigStore:
         self._settings: Settings | None = None
         self._generated = False
         self._subscribers: list[Subscriber] = list(inherit)
+        self._pending: deque[tuple[Settings, frozenset[str]]] = deque()
+        self._notifying = False
+        self._revision_key = os.urandom(16)
 
     # ---- 只读接口 -------------------------------------------------------
     @property
@@ -200,18 +213,31 @@ class ConfigStore:
         文件存在但不是合法 JSON 时抛 :class:`ConfigError`（带路径与行列）：静默按空
         配置跑起来会让桥接以默认口令、默认监听启动，比启动失败更难发现。
         """
+        # Windows 上并发打开的读句柄会阻止同一文件的原子替换。
+        with self._lock:
+            return self._read_file()[0]
+
+    def _read_file(self) -> tuple[dict[str, Any], bytes]:
+        # 用同一份原始字节生成恢复前备份，保留注释键、BOM 与格式。
         try:
-            with open(self._path, encoding="utf-8-sig") as handle:
-                data = json.load(handle)
+            contents = Path(self._path).read_bytes()
+            data = json.loads(contents.decode("utf-8-sig"))
         except FileNotFoundError:
-            return {}
+            return {}, b"{}\n"
         except json.JSONDecodeError as exc:
             raise ConfigError(
                 f"配置文件不是合法 JSON：{self._path}（第 {exc.lineno} 行第 {exc.colno} 列：{exc.msg}）"
             ) from exc
         if not isinstance(data, dict):
-            return {}
-        return {key: value for key, value in data.items() if key in fields.KEYS}
+            return {}, contents
+        return {key: value for key, value in data.items() if key in fields.KEYS}, contents
+
+    def revision(self, raw: Mapping[str, Any]) -> str:
+        """同一 store 内对已声明字段生成不透明版本号，不依赖文件时间精度。"""
+        values = {key: raw[key] for key in fields.KEY_ORDER if key in raw}
+        encoded = json.dumps(values, sort_keys=True).encode()
+        digest = hashlib.blake2s(encoded, key=self._revision_key, digest_size=16).hexdigest()
+        return f'"{digest}"'
 
     def subscribe(self, callback: Subscriber) -> None:
         with self._lock:
@@ -224,9 +250,12 @@ class ConfigStore:
 
     # ---- 写接口 ---------------------------------------------------------
     def write_raw(self, payload: Mapping[str, Any]) -> None:
-        write_json(self._path, payload)
+        with self._lock:
+            write_json(self._path, payload)
 
-    def update(self, payload: Mapping[str, Any]) -> UpdateResult:
+    def update(
+        self, payload: Mapping[str, Any], *, expected_revision: str | None = None
+    ) -> UpdateResult:
         """严格校验后落盘，再通知 HOT 变更；未声明的键不写进文件。
 
         严格只针对这次提交的键：盘上原有的非法值不会挡住对别的键的保存，它继续按
@@ -235,11 +264,24 @@ class ConfigStore:
         未声明的键不会静默消失：键名收进 ``ignored_keys`` 并记一条 warning，面板据此
         告诉用户「这几个键没生效」——拼错一个键名却看到「保存成功」是最难查的一类。
         """
+        return self._commit(payload, expected_revision=expected_revision, backup=False)
+
+    def replace(self, data: Mapping[str, Any]) -> UpdateResult:
+        """恢复时，现有配置必须先完整备份才能提交。"""
+        return self._commit(data, expected_revision=None, backup=True)
+
+    def _commit(
+        self, payload: Mapping[str, Any], *, expected_revision: str | None, backup: bool
+    ) -> UpdateResult:
         incoming = dict(payload)
         unknown = tuple(sorted(key for key in incoming if key not in fields.KEYS))
+        if backup and not fields.KEYS.intersection(incoming):
+            raise ConfigError("备份里没有可恢复的配置项")
         with self._lock:
-            self._ensure_loaded_locked()
-            current = self.read_raw()
+            previous = self._ensure_loaded_locked()
+            current, contents = self._read_file()
+            if expected_revision is not None and expected_revision != self.revision(current):
+                raise ConfigConflict("配置已被修改，请重新载入并核对更改后再保存")
             merged = dict(current)
             merged.update(incoming)
             settings = build_settings(
@@ -254,21 +296,55 @@ class ConfigStore:
                     warnings=settings.warnings
                     + ("以下配置项未在字段表里声明，已忽略：" + "、".join(unknown),),
                 )
+            revision = self.revision(merged)
+            backup_name = self._backup_locked(contents) if backup else ""
             self.write_raw(merged)
-            previous = self._settings
             self._settings = settings
             changed = self._changed_keys(previous, settings, incoming)
             hot_changed = frozenset(key for key in changed if fields.is_hot(key))
             # 只有真的变了的键才需要重启：同值再存一次不该又弹「改后需重启」
             restart = tuple(key for key in incoming if key in changed and fields.is_restart(key))
-        self._notify(settings, hot_changed)
-        return UpdateResult(settings=settings, restart_required=restart, ignored_keys=unknown)
-
-    def replace(self, data: Mapping[str, Any]) -> UpdateResult:
-        """从备份恢复：与现有文件合并后整体重校验，语义同 :meth:`update`。"""
-        return self.update(data)
+            # 选出唯一分发者后再放锁，回调中再次保存只排队，不会抢先分发新快照。
+            self._pending.append((settings, hot_changed))
+            drain = not self._notifying
+            self._notifying = True
+        if drain:
+            self._drain_notifications()
+        return UpdateResult(
+            settings=settings,
+            revision=revision,
+            restart_required=restart,
+            ignored_keys=unknown,
+            backup_name=backup_name,
+        )
 
     # ---- 内部 -----------------------------------------------------------
+    def _backup_locked(self, contents: bytes) -> str:
+        prefix = f"config.json.bak-{time.strftime('%Y%m%d-%H%M%S')}-"
+        os.makedirs(self.data_dir(), exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=prefix, dir=self.data_dir())
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(contents)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            try:
+                os.unlink(name)
+            except OSError:
+                log.exception("清理未写完的配置备份失败：%s", name)
+            raise
+        return os.path.basename(name)
+
+    def _drain_notifications(self) -> None:
+        while True:
+            with self._lock:
+                if not self._pending:
+                    self._notifying = False
+                    return
+                settings, changed = self._pending.popleft()
+            self._notify(settings, changed)
+
     def _ensure_loaded_locked(self) -> Settings:
         if self._settings is not None:
             return self._settings

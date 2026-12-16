@@ -15,7 +15,10 @@ RESTART 互斥，SECRET 与任一者叠加。
 
 from __future__ import annotations
 
+import ipaddress
+import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -58,6 +61,29 @@ def _clean_text(value: Any, strict: bool, context: Mapping) -> Cleaned:
     return Cleaned(_as_text(value))
 
 
+def valid_desktop_name(name: str) -> bool:
+    """系统桌面名不区分大小写，反斜线和 NUL 不能出现在单一桌面名中。"""
+    return (
+        isinstance(name, str)
+        and name.strip().casefold() not in {"", "default", "winlogon", "disconnect"}
+        and "\\" not in name
+        and "\0" not in name
+    )
+
+
+def _clean_desktop_name(value: Any, strict: bool, context: Mapping) -> Cleaned:
+    if valid_desktop_name(value):
+        return Cleaned(value)
+    message = (
+        "isolated_desktop_name 请填写非空名称，不能使用 Default、Winlogon、Disconnect，"
+        "也不能包含反斜线或空字符"
+    )
+    if strict:
+        raise ConfigError(message)
+    default = context["_default"]
+    return Cleaned(default, warnings=(f"{message}，已按 {default} 处理",))
+
+
 @dataclass(frozen=True)
 class Field:
     """一项配置的声明。``clean`` 默认按文本原样取用，``desc`` 是唯一一份说明。"""
@@ -80,6 +106,12 @@ def _where(context: Mapping) -> str:
     return f"{key} " if key else ""
 
 
+def _integer(value: Any) -> int:
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError("需要整数")
+    return int(value)
+
+
 def _number(
     value: Any,
     default: Any,
@@ -89,7 +121,7 @@ def _number(
     context: Mapping,
     low: float | None = None,
     high: float | None = None,
-    convert: Callable[[Any], Any] = int,
+    convert: Callable[[Any], Any] = _integer,
 ) -> Cleaned:
     """数值字段的统一校验：布尔与空值不算数字，越界与解析失败都算非法。
 
@@ -101,7 +133,9 @@ def _number(
     if ok:
         try:
             parsed = convert(value)
-        except (TypeError, ValueError):
+            if isinstance(parsed, float) and not math.isfinite(parsed):
+                ok = False
+        except (TypeError, ValueError, OverflowError):
             ok = False
     if ok and low is not None and parsed < low:
         ok = False
@@ -204,15 +238,35 @@ def _clean_bind_host(value: Any, strict: bool, context: Mapping) -> Cleaned:
     )
 
 
+def _public_host(raw: str) -> str:
+    if ":" in raw:
+        address = raw[1:-1] if raw.startswith("[") and raw.endswith("]") else raw
+        if "%" in address:
+            raise ValueError("下载地址需使用不含接口标识的 IPv6")
+        return str(ipaddress.IPv6Address(address))
+    if re.fullmatch(r"[0-9.]+", raw):
+        return str(ipaddress.IPv4Address(raw))
+    host = raw.encode("idna").decode("ascii").removesuffix(".")
+    if len(host) > 253 or not all(
+        re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+        for label in host.split(".")
+    ):
+        raise ValueError("无效主机名")
+    return raw
+
+
 def _clean_public_host(value: Any, strict: bool, context: Mapping) -> Cleaned:
     raw = _as_text(value).strip()
     if not raw:
         return Cleaned("")
-    if "://" in raw or "/" in raw or any(c.isspace() for c in raw):
+    try:
+        return Cleaned(_public_host(raw))
+    except ValueError:
         if strict:
-            raise ConfigError("web_public_host 只填主机名或 IP，不要带协议、路径与空格")
+            raise ConfigError(
+                "web_public_host 只填主机名或 IP，不要带协议、端口、路径与空格"
+            ) from None
         return Cleaned("", warnings=(f"web_public_host={raw!r} 只能是主机名或 IP，已忽略",))
-    return Cleaned(raw)
 
 
 def _clean_message_format(value: Any, strict: bool, context: Mapping) -> Cleaned:
@@ -229,7 +283,7 @@ def _clean_message_format(value: Any, strict: bool, context: Mapping) -> Cleaned
 
 def _clean_heartbeat(value: Any, strict: bool, context: Mapping) -> Cleaned:
     try:
-        seconds = int(value)
+        seconds = _integer(value)
     except (TypeError, ValueError):
         if strict:
             raise ConfigError("ob_heartbeat_seconds 必须是整数") from None
@@ -246,7 +300,7 @@ def _clean_heartbeat(value: Any, strict: bool, context: Mapping) -> Cleaned:
 
 def _clean_log_max(value: Any, strict: bool, context: Mapping) -> Cleaned:
     try:
-        megabytes = int(value)
+        megabytes = _integer(value)
     except (TypeError, ValueError):
         if strict:
             raise ConfigError("日志上限与保留份数必须是整数") from None
@@ -260,7 +314,7 @@ def _clean_log_max(value: Any, strict: bool, context: Mapping) -> Cleaned:
 
 def _clean_log_backups(value: Any, strict: bool, context: Mapping) -> Cleaned:
     try:
-        count = int(value)
+        count = _integer(value)
     except (TypeError, ValueError):
         if strict:
             raise ConfigError("日志上限与保留份数必须是整数") from None
@@ -585,7 +639,10 @@ FIELDS: tuple[Field, ...] = (
         attr="ISOLATED_DESKTOP_NAME",
         kinds=_RESTART,
         default="FlandoraSandbox",
-        desc="隔离桌面的名字，一般不用改；要同时跑多份互不干扰的实例时才需要区分。",
+        clean=_clean_desktop_name,
+        desc="隔离桌面的名字，一般不用改。同一台电脑只支持一个桥接实例，改名或换端口不能多开。"
+        "请填写非空名称，不能使用 Default、Winlogon、"
+        "Disconnect，也不能包含反斜线或空字符。",
     ),
     Field(
         key="wechat_exe",

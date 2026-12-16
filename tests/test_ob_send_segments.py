@@ -5,8 +5,14 @@
 """
 
 import asyncio
+import base64
+import io
 import os
 import sys
+import time
+import wave
+
+import pytest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -171,8 +177,6 @@ def test_video_segment_is_sent_as_file(monkeypatch, isolated_ids, tmp_path):
 
 
 def test_video_base64_is_written_and_removed(monkeypatch, isolated_ids):
-    import base64
-
     sender = FakeSender()
     uid = _prepare(monkeypatch, sender)
     raw = b"\x00\x00\x00\x18ftypmp42" + b"x" * 16
@@ -224,6 +228,26 @@ def test_send_by_handle_instead_of_id(monkeypatch, isolated_ids):
     assert sender.texts == [("张三", "在吗")]
 
 
+@pytest.mark.parametrize(
+    "action,key,handle",
+    [
+        ("send_msg", "user_id", "room@chatroom"),
+        ("send_msg", "group_id", "wxid_user"),
+        ("send_private_msg", "user_id", "room@chatroom"),
+        ("send_group_msg", "group_id", "wxid_user"),
+    ],
+)
+def test_target_type_must_match_before_preparation(monkeypatch, isolated_ids, action, key, handle):
+    RUNTIME.sender = sender = FakeSender()
+    oid = ob_ids.contact_id(handle)
+    ob_ids.remember_name(oid, "缓存名")
+    monkeypatch.setattr(ob_protocol, "_prepare_message", lambda _: pytest.fail("不应准备消息段"))
+    for target in (oid, str(oid), handle):
+        resp = _call({"action": action, "params": {key: target, "message": "你好"}})
+        assert resp["retcode"] == action_catalog.RETCODE_NOT_FOUND
+    assert not sender.texts
+
+
 def test_send_to_unknown_id_reports_failure(monkeypatch, isolated_ids):
     """没分配过的整数 ID 必须报错，不能拿这个数字去微信里搜。"""
     sender = FakeSender()
@@ -257,6 +281,32 @@ def test_record_segment_is_sent_as_file(monkeypatch, isolated_ids, tmp_path):
     assert sender.files[0][2] == payload
 
 
+def test_inline_record_extension_matches_the_container(monkeypatch, isolated_ids):
+    sender = FakeSender()
+    uid = _prepare(monkeypatch, sender)
+    wav = io.BytesIO()
+    with wave.open(wav, "wb") as stream:
+        stream.setparams((1, 2, 8000, 0, "NONE", ""))
+        stream.writeframes(bytes(160))
+    # MPEG-1 Layer III，128 kbit/s、44.1 kHz、无填充的一帧。
+    frame = b"\xff\xfb\x90\x00" + bytes(413)
+    tagged = b"ID3\x04" + bytes(6) + frame
+
+    def send(raw):
+        value = "base64://" + base64.b64encode(raw).decode()
+        message = [{"type": "record", "data": {"file": value}}]
+        return _call({"action": "send_private_msg", "params": {"user_id": uid, "message": message}})
+
+    for raw, suffix in ((wav.getvalue(), ".wav"), (frame, ".mp3"), (tagged, ".mp3")):
+        assert send(raw)["status"] == "ok"
+        _, path, payload = sender.files.pop()
+        assert payload == raw and path.endswith(suffix)
+        assert not os.path.exists(path)
+    for raw in (b"", b"RIFFxxxxWEBP", b"ID3\x04" + bytes(6), b"unrecognized"):
+        assert send(raw)["status"] == "failed"
+    assert not sender.files
+
+
 def test_mention_is_sent_with_member_name(monkeypatch, isolated_ids):
     sender = FakeSender()
     members = [
@@ -284,6 +334,31 @@ def test_mention_is_sent_with_member_name(monkeypatch, isolated_ids):
     assert resp["status"] == "ok"
     assert sender.mentions == [("测试群", ["李四"], " 看一下")]
     assert sender.texts == []
+
+
+def test_mention_requires_one_member_per_target(monkeypatch, isolated_ids):
+    sender = FakeSender()
+    members = [
+        {"username": "wxid_lisi", "name": "甲", "nick_name": "重名"},
+        {"username": "wxid_other", "name": "乙", "nick_name": "重名"},
+    ]
+    gid, uid = _prepare_group(monkeypatch, sender, members)
+
+    def send(*targets):
+        message = [{"type": "at", "data": data} for data in targets]
+        message.append({"type": "text", "data": {"text": "正文"}})
+        return _call({"action": "send_group_msg", "params": {"group_id": gid, "message": message}})
+
+    for _ in range(2):
+        members.reverse()
+        resp = send({"name": "重名"})
+        assert resp["status"] == "failed" and "重名" in resp["message"]
+    for invalid in ({}, {"qq": False, "name": "甲"}, {"qq": "bad", "name": "甲"}):
+        assert send({"qq": uid}, invalid, {"name": "乙"})["status"] == "failed"
+    assert not sender.mentions and not sender.texts
+    members.append(members[0].copy())
+    assert send({"qq": uid}, {"name": "甲"})["status"] == "ok"
+    assert sender.mentions == [("测试群", ["甲"], "正文")]
 
 
 def test_mention_unknown_member_is_reported(monkeypatch, isolated_ids):
@@ -650,6 +725,80 @@ def test_known_face_id_still_goes_out(monkeypatch, isolated_ids):
 # ------------------------------------------------- 发出去的消息也要进事件存档
 
 
+@pytest.mark.parametrize("early", [True, False])
+def test_multi_send_ids_and_summary_survive_readback(
+    monkeypatch, isolated_ids, isolated_store, early
+):
+    sender = FakeSender()
+    uid = _prepare(monkeypatch, sender)
+    talker = ob_ids.handle_of(uid)
+
+    def readback(text):
+        return ob_ids.bind_pending_outgoing(talker, "server-" + text, time.time(), text=text)
+
+    def confirm(contact, text):
+        if early:
+            assert readback(text) is None
+        return text != "不明"
+
+    sender.send_text = confirm
+
+    def send(*texts):
+        message = [{"type": "text", "data": {"text": t}} for t in texts]
+        return _call(
+            {"action": "send_private_msg", "params": {"user_id": uid, "message": message}}
+        )["data"]
+
+    def get(mid):
+        return _call({"action": "get_msg", "params": {"message_id": mid}})["data"]
+
+    response = send("甲", "不明", "乙")
+    assert response["failed_segments"] == 1
+    a, b = response["message_ids"]
+    summary = response["message_id"]
+    single = send("丙")
+    assert set(single) == {"message_id"}
+    c = single["message_id"]
+    assert len({a, b, c, summary}) == 4
+    if not early:
+        for text in ("乙", "不明", "丙", "甲"):
+            readback(text)
+    assert get(summary)["raw_message"] == "甲乙"
+    assert get(summary)["message_ids"] == [a, b]
+    assert ob_ids.message_ids().lookup(summary)["server_id"] == ""
+    assert ob_ids.message_by_server("server-不明") is None
+    for text, mid in zip("甲乙丙", (a, b, c), strict=True):
+        assert ob_ids.message_by_server("server-" + text, talker=talker) == mid
+        assert get(mid)["raw_message"] == text
+
+
+@pytest.mark.parametrize("initial", [(True, True), (False,), (True, False)])
+def test_late_duplicate_text_cannot_take_next_send_id(
+    monkeypatch, isolated_ids, isolated_store, initial
+):
+    sender = FakeSender()
+    uid = _prepare(monkeypatch, sender)
+    talker = ob_ids.handle_of(uid)
+    results = iter((*initial, True))
+    sender.send_text = lambda contact, text: next(results)
+
+    def send(count):
+        message = [{"type": "text", "data": {"text": "同文"}} for _ in range(count)]
+        return _call({"action": "send_private_msg", "params": {"user_id": uid, "message": message}})
+
+    first = send(len(initial))
+    second = send(1)["data"]
+    assert set(second) == {"message_id"}
+    assert first["status"] == ("ok" if any(initial) else "failed")
+    if all(initial):
+        data = first["data"]
+        assert len({data["message_id"], *data["message_ids"], second["message_id"]}) == 4
+    assert len(ob_ids.message_ids()) == sum(initial) + int(all(initial)) + 1
+    for server in ("old", "new", "old"):
+        assert ob_ids.bind_pending_outgoing(talker, server, time.time(), text="同文") is None
+    assert ob_ids.message_ids().lookup(second["message_id"])["server_id"] == ""
+
+
 def test_sent_message_is_archived_for_get_msg(monkeypatch, isolated_ids):
     """自己发出的消息进存档：客户端引用机器人说过的话时，靠这个号取回原文。"""
     sender = FakeSender()
@@ -698,6 +847,44 @@ def test_group_sent_message_carries_group_fields(monkeypatch, isolated_ids):
     assert event["group_id"] == gid
     assert event["user_id"] == ob_ids.SELF.user_id()
     assert event["group_name"] == "测试群"
+
+
+@pytest.mark.parametrize("failure", ["render", "save", None])
+def test_sent_archive_is_best_effort(monkeypatch, isolated_ids, isolated_store, failure):
+    sender = FakeSender()
+    gid, _ = _prepare_group(monkeypatch, sender, [])
+    reads = []
+    calls = []
+
+    def roster(handle):
+        reads.append(handle)
+        if len(reads) > 1:
+            raise RuntimeError("不应二次取名")
+        return "群名称"
+
+    def send(contact, text):
+        calls.append((contact, text))
+        sender._last_error = "未确认"
+        return text == "乙"
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("归档不可用")
+
+    monkeypatch.setattr(ob_protocol, "_group_name", roster)
+    sender.send_text = send
+    store = ob_store.message_store()
+    if failure == "render":
+        monkeypatch.setattr(ob_protocol, "make_sent_event", unavailable)
+    elif failure == "save":
+        monkeypatch.setattr(store, "save_event", unavailable)
+    message = [{"type": "text", "data": {"text": text}} for text in "甲乙"]
+    resp = _call({"action": "send_group_msg", "params": {"group_id": gid, "message": message}})
+    assert resp["status"] == "ok" and resp["data"]["message_id"] > 0
+    assert resp["data"]["failed_details"] == ["文字发送失败（未确认）"]
+    assert calls == [("群名称", "甲"), ("群名称", "乙")]
+    assert len(reads) == 1
+    if not failure:
+        assert store.get(resp["data"]["message_id"])["group_name"] == "群名称"
 
 
 def test_failed_send_is_not_archived(monkeypatch, isolated_ids):

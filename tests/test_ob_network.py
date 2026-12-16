@@ -9,11 +9,13 @@ HTTP 服务端按路径收动作、HTTP 上报把事件 POST 出去、反向 WS 
 import asyncio
 import json
 import socket
+import threading
+from contextlib import asynccontextmanager
 
 import pytest
 import websockets
 
-from flandora import ob_network
+from flandora import config, ob_network
 
 
 def _free_port() -> int:
@@ -25,7 +27,7 @@ def _free_port() -> int:
 async def _recv_event(ws, timeout: float = 10) -> dict:
     """收下一条消息事件，跳过 meta_event。
 
-    客户端一连接就会先收到 lifecycle(connect)，那是通道就绪的信号，
+    可接收事件的 WS 一连接就会先收到 lifecycle(connect)，那是通道就绪的信号，
     不属于本组用例关心的消息推送。
     """
     while True:
@@ -97,17 +99,119 @@ def test_default_node_carries_the_general_settings():
     assert node["access_token"] == "t0ken"
 
 
-def test_format_for_node_switches_message_shape():
+@pytest.mark.parametrize("default", ["array", "string"])
+def test_format_for_node_switches_message_shape(monkeypatch, default):
+    monkeypatch.setattr(config, "OB_MESSAGE_FORMAT", default)
     payload = _event()
-    assert (
-        ob_network.format_for_node(payload, {"message_format": ""}, "array")["message"]
-        == payload["message"]
+    segments = [{"type": "reply", "data": {"id": 7}}, *payload["message"]]
+    payload.update(message=segments, raw_message="[CQ:reply,id=7]你好")
+    received = {}
+
+    async def post(node, body):
+        received[node["name"]] = body
+        return 1
+
+    mgr = ob_network.NetworkManager()
+    mgr.configure(
+        ob_network.normalize_nodes(
+            [
+                {
+                    "type": "http_client",
+                    "name": fmt or "default",
+                    "url": "http://127.0.0.1/",
+                    "message_format": fmt,
+                }
+                for fmt in ("", "array", "string")
+            ]
+        )
     )
-    stringy = ob_network.format_for_node(payload, {"message_format": "string"}, "array")
-    assert stringy["message"] == "你好"
-    assert stringy["raw_message"] == "你好"
+    monkeypatch.setattr(mgr, "_post_event", post)
+    assert asyncio.run(mgr._broadcast(payload)) == 3
+    assert received["array"]["message"] == segments
+    assert received["string"]["message"] == payload["raw_message"]
+    assert received["default"] == received[default]
+    assert payload["message"] == segments
     notice = {"post_type": "notice", "notice_type": "x"}
-    assert ob_network.format_for_node(notice, {"message_format": "string"}, "array") == notice
+    assert ob_network.format_for_node(notice, {"message_format": "string"}, default) == notice
+
+
+def test_text_reaches_array_node_with_global_string(monkeypatch, isolated_ids, isolated_store):
+    from flandora import bridge_core, ob_protocol
+
+    mgr = ob_network.NetworkManager()
+    node = ob_network.normalize_node(
+        {"type": "http_client", "url": "http://127.0.0.1/", "message_format": "array"}, 0
+    )
+    mgr.configure([node])
+    received = []
+
+    async def post(node, body):
+        received.append(body)
+        return 1
+
+    monkeypatch.setattr(config, "OB_MESSAGE_FORMAT", "string")
+    monkeypatch.setattr(mgr, "_post_event", post)
+    monkeypatch.setattr(
+        ob_protocol, "push_event_broadcast", lambda e: asyncio.run(mgr._broadcast(e))
+    )
+    text = "请保留 [CQ:reply,id=7] 字面内容"
+    bridge = bridge_core.Flandora(None)
+    monkeypatch.setattr(bridge, "resolve_names", lambda handle: {"peer": "小明"})
+    bridge.emit_message(
+        {"sessionId": "peer", "sender": "peer", "sourceName": "小明", "content": text}
+    )
+    [event] = received
+    assert event["message"] == [{"type": "text", "data": {"text": text}}]
+    saved = isolated_store.message_store().get(event["message_id"])
+    assert isinstance(saved["message"], str)
+    assert saved["message"] == event["raw_message"]
+
+
+@pytest.mark.parametrize("expire", [False, True])
+def test_slow_peer_does_not_block_other_events(monkeypatch, expire):
+    async def main():
+        mgr = ob_network.NetworkManager()
+        mgr.configure(
+            ob_network.normalize_nodes(
+                [{"type": "ws_server", "name": name, "port": 1} for name in ("slow", "fast")]
+            )
+        )
+        started, release = asyncio.Event(), asyncio.Event()
+        fast, slow = asyncio.Queue(), []
+
+        class Slow:
+            async def send(self, raw):
+                text = json.loads(raw)["raw_message"]
+                if text == "first":
+                    started.set()
+                    await release.wait()
+                slow.append(text)
+
+        class Fast:
+            async def send(self, raw):
+                fast.put_nowait(json.loads(raw)["raw_message"])
+
+        mgr._connections["slow"].add(Slow())
+        mgr._connections["fast"].add(Fast())
+        if expire:
+            monkeypatch.setattr(ob_network, "BROADCAST_TIMEOUT", 0.2)
+        first = asyncio.create_task(mgr._broadcast(_event("first")))
+        await started.wait()
+        assert await asyncio.wait_for(fast.get(), timeout=1) == "first"
+        if expire:
+            assert await asyncio.wait_for(first, timeout=1) == 1
+            release.set()
+            await asyncio.sleep(0)
+            assert not slow
+        else:
+            second = asyncio.create_task(mgr._broadcast(_event("second")))
+            assert await asyncio.wait_for(fast.get(), timeout=1) == "second"
+            assert not slow
+            release.set()
+            assert await asyncio.gather(first, second) == [2, 2]
+            assert slow == ["first", "second"]
+
+    asyncio.run(asyncio.wait_for(main(), timeout=3))
 
 
 # ---------- WS 服务端 ----------
@@ -332,6 +436,45 @@ def test_http_server_turns_away_cross_site_requests():
 # ---------- HTTP 上报 ----------
 
 
+def test_cross_thread_broadcast_counts_only_confirmed_posts(monkeypatch):
+    async def main():
+        mgr = ob_network.NetworkManager()
+        release = threading.Event()
+        slow = []
+
+        def post(url, body, headers, timeout_ms):
+            if url.endswith("slow") and body.get("post_type") == "message":
+                slow.append(body["raw_message"])
+                release.wait(3)
+            return 1
+
+        mgr.configure(
+            ob_network.normalize_nodes(
+                [
+                    {"name": name, "type": "http_client", "url": f"http://127.0.0.1/{name}"}
+                    for name in ("slow", "fast")
+                ]
+            )
+        )
+        monkeypatch.setattr(ob_network, "_post_json", post)
+        monkeypatch.setattr(ob_network, "BROADCAST_TIMEOUT", 0.3)
+        mgr.start(asyncio.get_running_loop())
+        try:
+            assert await asyncio.to_thread(mgr.broadcast, _event("first")) == 1
+            assert await asyncio.to_thread(mgr.broadcast, _event("second")) == 1
+            assert slow == ["first"]
+            release.set()
+            while mgr._posts:
+                await asyncio.sleep(0.01)
+            assert await asyncio.to_thread(mgr.broadcast, _event("third")) == 2
+            assert slow == ["first", "third"]
+        finally:
+            release.set()
+            await mgr.stop()
+
+    asyncio.run(asyncio.wait_for(main(), timeout=5))
+
+
 def test_http_client_posts_events():
     async def main():
         import uvicorn
@@ -382,6 +525,49 @@ def test_http_client_posts_events():
 
 
 # ---------- 反向 WS ----------
+
+
+def test_ws_client_state_after_retry_and_normal_close(monkeypatch, isolated_ids):
+    isolated_ids.SELF.set_wxid("wxid_test_bot")
+
+    async def main():
+        mgr = ob_network.NetworkManager()
+        node = ob_network.normalize_node(
+            {"type": "ws_client", "role": "api", "url": "ws://127.0.0.1/"}, 0
+        )
+        mgr.configure([node])
+        states = []
+
+        def snapshot():
+            row = mgr.status()[0]
+            states.append((row["state"], row["connections"], row["error"]))
+
+        @asynccontextmanager
+        async def connect(*args, **kwargs):
+            if not states:
+                raise OSError("offline")
+            yield object()
+
+        async def read(node, ws):
+            snapshot()
+
+        async def backoff(interval):
+            snapshot()
+            if len(states) >= 3:
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr(websockets, "connect", connect)
+        monkeypatch.setattr(mgr, "_read_ws_client", read)
+        monkeypatch.setattr(asyncio, "sleep", backoff)
+        with pytest.raises(asyncio.CancelledError):
+            await mgr._run_ws_client(node)
+        assert states == [
+            ("reconnecting", 0, "OSError: offline"),
+            ("connected", 1, ""),
+            ("reconnecting", 0, ""),
+        ]
+
+    asyncio.run(main())
 
 
 def test_ws_client_handshake_headers(isolated_ids):

@@ -61,6 +61,21 @@ def api_storage_clean(payload: dict):
         return JSONResponse({"ok": False, "error": f"清理 {target} 失败，详细原因见运行日志"}, 500)
     if result.get("error"):
         return JSONResponse({"ok": False, "target": target, **result}, 409)
+    warnings = []
+    if failed := result.get("failed_files"):
+        warnings.append(f"有 {failed} 个文件未能删除")
+    if result.get("failed_dirs"):
+        warnings.append("部分目录未能清理")
+    if result.get("redecrypt_error"):
+        warnings.append(result["redecrypt_error"])
+    if warnings:
+        return {
+            "ok": False,
+            "partial": True,
+            "target": target,
+            "warning": "；".join(warnings),
+            **result,
+        }
     log.info(f"[面板] 存储清理 {target}: {result}")
     return {"ok": True, "target": target, **result}
 
@@ -73,12 +88,10 @@ def api_storage_messages(payload: dict):
     try:
         if action == "prune":
             try:
-                days = int(data.get("days"))
-            except (TypeError, ValueError):
-                return JSONResponse({"ok": False, "error": "保留天数必须是整数"}, 400)
-            if not 1 <= days <= 3650:
-                return JSONResponse({"ok": False, "error": "保留天数取 1–3650"}, 400)
-            return {"ok": True, "action": action, **storage.messages_prune(days)}
+                result = storage.messages_prune(data.get("days"))
+            except storage.InvalidRetention as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, 400)
+            return {"ok": True, "action": action, **result}
         if action == "clear":
             return {"ok": True, "action": action, **storage.messages_clear()}
         if action == "vacuum":

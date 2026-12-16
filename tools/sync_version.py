@@ -44,6 +44,7 @@ _SOURCE_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"', re.MULTILINE)
 
 # 版本号的形态：至少三段数字，允许预发布后缀（1.2.3-rc1）
 _VERSION_CORE = r"\d+\.\d+\.\d+"
+_ARTIFACT_VERSION = rf"Flandora-v({_VERSION_CORE}[a-zA-Z0-9.+_-]*?)(?=-setup\.exe\b|\.zip\b)"
 
 
 @dataclass(frozen=True)
@@ -80,10 +81,10 @@ RULES: tuple[Rule, ...] = (
         r'(?m)^version = "(' + _VERSION_CORE + r'[^"]*)"',
         "MCP 服务的包版本",
     ),
-    Rule("README.md", r"Flandora-v(" + _VERSION_CORE + r")", "README 里的产物文件名"),
+    Rule("README.md", _ARTIFACT_VERSION, "README 里的产物文件名"),
     Rule(
         "docs/third-party-licenses/README.md",
-        r"Flandora-v(" + _VERSION_CORE + r")",
+        _ARTIFACT_VERSION,
         "第三方许可说明里的产物文件名",
     ),
 )

@@ -1,11 +1,12 @@
 <script setup>
-import { ref, computed, watch, nextTick, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { request } from '../api'
 import { logs, loadInitialLogs, clearLogs, LOG_CAP, currentStatus, statusMeta } from '../store'
 import { wsState } from '../ws'
 import AppIcon from '../components/AppIcon.vue'
 import Modal from '../components/Modal.vue'
 import { copyText } from '../utils/clipboard'
-import { diagnosticReport } from './diagnosticReport'
+import { desktopReport, diagnosticReport } from './diagnosticReport'
 
 const levels = ['INFO', 'WARNING', 'ERROR', 'DEBUG']
 const enabled = ref({ INFO: true, WARNING: true, ERROR: true, DEBUG: true })
@@ -21,15 +22,44 @@ const levelLabel = { INFO: '信息', WARNING: '警告', ERROR: '错误', DEBUG: 
 const liveReport = computed(() => diagnosticReport(currentStatus.value, statusMeta, logs))
 const preview = ref(null)
 const reportArea = ref(null)
+const sampling = ref(false)
+// 服务恢复后摘要可能与原文相同，但旧桌面采样并未更新。
+watch(() => preview.value && preview.value.baseline !== liveReport.value, changed => {
+  if (changed) preview.value.outdated = true
+})
+let sampleRequest
 
-function previewReport() {
-  // 预览期间仍会轮询和接收新日志，复制必须使用用户看到的那一份。
-  preview.value = { text: liveReport.value, state: 'idle' }
+function closePreview() {
+  sampleRequest?.abort()
+  sampleRequest = null
+  sampling.value = false
+  preview.value = null
+}
+onBeforeUnmount(closePreview)
+
+async function previewReport() {
+  if (sampling.value || preview.value?.state === 'copying') return
+  const controller = sampleRequest = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 5000)
+  sampling.value = true
+  try {
+    const res = await request('/api/desktop/status', { silent: true, cache: 'no-store', signal: controller.signal })
+    if (sampleRequest !== controller) return
+    const desktop = res.ok && !controller.signal.aborted ? res.data : null
+    const baseline = liveReport.value
+    preview.value = { baseline, text: `${baseline}\n${desktopReport(desktop)}`, state: 'idle', outdated: false }
+  } finally {
+    clearTimeout(timer)
+    if (sampleRequest === controller) {
+      sampleRequest = null
+      sampling.value = false
+    }
+  }
 }
 
 async function copyReport() {
   const report = preview.value
-  if (!report || report.state === 'copying' || report.text !== liveReport.value) return
+  if (!report || sampling.value || report.state === 'copying' || report.outdated) return
   report.state = 'copying'
   const copied = await copyText(report.text).catch(() => false)
   if (preview.value !== report) return
@@ -39,7 +69,7 @@ async function copyReport() {
     reportArea.value?.select()
   }
 }
-async function scrollToBottom() { await nextTick(); if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight }
+function scrollToBottom() { if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight }
 function onScroll() {
   if (!logBox.value) return
   autoScroll.value = logBox.value.scrollHeight - logBox.value.scrollTop - logBox.value.clientHeight < 30
@@ -61,27 +91,28 @@ function confirmClear() {
   clearLogs()
   confirmingClear.value = false
 }
-watch(() => filtered.value.length, () => { if (autoScroll.value) scrollToBottom() })
+// 满额后删首添尾，行数不变，新行的高度却可能不同。
+watch([filtered, autoScroll], () => { if (autoScroll.value) scrollToBottom() }, { flush: 'post' })
 onMounted(() => { loadInitialLogs(300); scrollToBottom() })
 </script>
 <template>
   <div class="logs-page">
     <div class="page-tools">
-      <button class="btn btn-outline" aria-haspopup="dialog" @click="previewReport"><AppIcon name="Copy" :size="15" />复制诊断信息</button>
+      <button class="btn btn-outline" aria-haspopup="dialog" :aria-disabled="sampling" @click="previewReport"><AppIcon name="Copy" :size="15" />{{ sampling && !preview ? '正在生成预览…' : '复制诊断信息' }}</button>
       <button class="btn btn-outline" :disabled="!filtered.length" @click="download"><AppIcon name="ArrowDownToLine" :size="15" />导出日志</button>
     </div>
-    <Modal :open="!!preview" title="诊断信息预览" :width="460" @close="preview = null">
+    <Modal :open="!!preview" title="诊断信息预览" :width="460" @close="closePreview">
       <div v-if="preview" class="report">
         <p>报告在本机生成，不会上传。请核对后再复制。</p>
         <textarea ref="reportArea" class="textarea report-text" aria-label="诊断信息" readonly :value="preview.text" rows="9" />
         <p class="hint">不含账号、聊天内容或日志原文。异常取自本页保留的全部日志，不受筛选影响。</p>
-        <p v-if="preview.text !== liveReport" class="banner" role="status">状态或日志有变化，请重新生成预览。</p>
+        <p v-if="preview.outdated" class="banner" role="status">状态或日志有变化，请重新生成预览。</p>
         <p v-else-if="!currentStatus" class="banner" role="status">暂时无法读取状态，请检查面板连接后重新生成。</p>
         <p v-if="preview.state === 'failed'" class="banner banner-danger" role="alert">复制失败，请手动复制上方文字。</p>
         <div class="report-actions">
           <span v-if="preview.state === 'copied'" role="status">已复制诊断信息</span>
-          <button class="btn btn-ghost" :disabled="preview.state === 'copying'" @click="previewReport">重新生成</button>
-          <button class="btn" :disabled="preview.state === 'copying' || preview.text !== liveReport" @click="copyReport">{{ preview.state === 'copying' ? '正在复制…' : '复制到剪贴板' }}</button>
+          <button class="btn btn-ghost" :disabled="sampling || preview.state === 'copying'" @click="previewReport">{{ sampling ? '正在生成…' : '重新生成' }}</button>
+          <button class="btn" :disabled="sampling || preview.state === 'copying' || preview.outdated" @click="copyReport">{{ preview.state === 'copying' ? '正在复制…' : '复制到剪贴板' }}</button>
         </div>
       </div>
     </Modal>

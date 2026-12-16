@@ -23,7 +23,8 @@ from .domain.message import Mention, Reply, Segment, Text
 
 # 微信用来标记「这是一个选中的提及」的分隔符（U+2005 见得多，U+200B 也见过）
 MENTION_SEPARATORS = "\u2005\u200b"
-_MENTION_RE = re.compile(rf"@([^\s@{MENTION_SEPARATORS}]{{1,64}})[{MENTION_SEPARATORS}]")
+# 空格可以是名字的一部分；不能越过下一个 @、换行或分隔符拼接候选。
+_MENTION_RE = re.compile(rf"[@＠]([^@＠\r\n{MENTION_SEPARATORS}]{{1,64}})[{MENTION_SEPARATORS}]")
 # 标记字符只用于识别，进不了客户端可见的文本
 _MARKER_CLEANUP = str.maketrans("", "", MENTION_SEPARATORS)
 
@@ -79,10 +80,9 @@ def resolve_from_names(names: dict, name: str) -> int:
     `names` 是 wxid → 显示名 的映射（发送者本人视角的名字表）。重名的人不止一个时
     无法确定 @ 的是谁，宁可保留文本也不指错人。
     """
-    target = (name or "").strip()
-    if not target:
+    if not name or not name.strip():
         return 0
-    hits = [wxid for wxid, shown in names.items() if shown == target]
+    hits = [wxid for wxid, shown in names.items() if shown == name]
     if len(hits) != 1:
         return 0
     return ob_ids.contact_id(hits[0])

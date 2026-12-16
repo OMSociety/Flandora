@@ -17,7 +17,7 @@
 ``tools/sync_version.py`` 写进 ``installer/version.iss``。用法：
 
     python build.py              打包（前端产物比源码旧时自动重建；要求工作区干净）
-    python build.py --skip-web   不重建前端，按现有 flandora/webui/dist 打包
+    python build.py --skip-web   仅复用不比源码旧的前端产物
     python build.py --allow-dirty 工作区有未提交改动时也打包（build-info.json 标 dirty）
     python build.py --check      只校验不打包（版本、随包资源、前端产物、安装脚本清单）
 """
@@ -36,6 +36,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent
 PKG_SRC = ROOT / "flandora"
@@ -110,7 +111,6 @@ FFMPEG_FILES = (
     "LICENSE.txt",
 )
 FFMPEG_TARGET = ROOT / "tools" / "ffmpeg"
-FFMPEG_CACHE = BUILD / FFMPEG_ARCHIVE
 
 # pip 走清华源，国内直连 PyPI 常常超时
 PIP_MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
@@ -124,42 +124,6 @@ EXE_SUFFIX = ".exe" if sys.platform == "win32" else ""
 
 def step(msg: str) -> None:
     print(f"\n=== {msg} ===", flush=True)
-
-
-def clean() -> None:
-    stash = _stash_ffmpeg_cache()
-    for p in [DIST, BUILD]:
-        if p.exists():
-            shutil.rmtree(p, ignore_errors=True)
-    _restore_ffmpeg_cache(stash)
-    for sub in [PKG_SRC, MANAGER_SRC, TOOLS_SRC]:
-        for d in sub.rglob("__pycache__"):
-            shutil.rmtree(d, ignore_errors=True)
-
-
-def _ffmpeg_cache_dir() -> Path:
-    return BUILD / "ffmpeg"
-
-
-def _stash_ffmpeg_cache() -> Path | None:
-    """clean() 删 build/ 之前把下载好的 FFmpeg 挪出去，省下一次 77 MB 下载。"""
-    cache = _ffmpeg_cache_dir()
-    if not cache.is_dir():
-        return None
-    stash = Path(tempfile.mkdtemp(prefix="flandora-ffmpeg-"))
-    shutil.move(str(cache), str(stash / "ffmpeg"))
-    return stash
-
-
-def _restore_ffmpeg_cache(stash: Path | None) -> None:
-    if stash is None:
-        return
-    cache = _ffmpeg_cache_dir()
-    if cache.exists():
-        shutil.rmtree(cache, ignore_errors=True)
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(stash / "ffmpeg"), str(cache))
-    shutil.rmtree(stash, ignore_errors=True)
 
 
 def _sha256(path: Path) -> str:
@@ -189,14 +153,14 @@ def _download(url: str, target: Path) -> None:
     partial.replace(target)
 
 
-def prepare_ffmpeg() -> Path:
+def prepare_ffmpeg(target: Path) -> None:
     """把官方 LGPL 共享构建的 FFmpeg 放到 tools/ffmpeg（源码运行与载荷共用）。
 
     压缩包缓存在 build/ffmpeg，命中就不必再下载；每次都核 sha256，换版本时改
     常量即可，坏包不会静默进发布物。
     """
     step("准备 FFmpeg（LGPL 共享构建）")
-    cache_dir = _ffmpeg_cache_dir()
+    cache_dir = BUILD / "ffmpeg"
     cache_dir.mkdir(parents=True, exist_ok=True)
     archive = cache_dir / FFMPEG_ARCHIVE
     if archive.is_file() and _sha256(archive) == FFMPEG_SHA256:
@@ -211,18 +175,18 @@ def prepare_ffmpeg() -> Path:
             raise SystemExit(
                 f"FFmpeg 压缩包校验不通过：期望 {FFMPEG_SHA256}，实际 {digest}；请检查网络或代理。"
             )
-    target = FFMPEG_TARGET
-    if target.exists():
-        shutil.rmtree(target)
     target.mkdir(parents=True)
+    FFMPEG_TARGET.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive) as zf:
         root = zf.namelist()[0].split("/", 1)[0]
         for name in FFMPEG_FILES:
-            with zf.open(f"{root}/{name}") as src, (target / Path(name).name).open("wb") as out:
+            output = target / Path(name).name
+            with zf.open(f"{root}/{name}") as src, output.open("xb") as out:
                 shutil.copyfileobj(src, out)
+            # 源码运行只同步清单中的文件，载荷不从开发机目录递归取件。
+            shutil.copy2(output, FFMPEG_TARGET / output.name)
     size = sum(item.stat().st_size for item in target.iterdir()) / 1048576
     print(f"  就绪：{target}（{len(FFMPEG_FILES)} 个文件，{size:.1f} MB）")
-    return target
 
 
 def run(cmd: list[str], cwd: Path | None = None) -> None:
@@ -244,6 +208,7 @@ def pyi(
     src: Path,
     name: str,
     workdir: Path,
+    stage: Path,
     onefile: bool = True,
     windowed: bool = False,
     extra_args: list[str] | None = None,
@@ -257,11 +222,11 @@ def pyi(
         "--name",
         name,
         "--workpath",
-        str(BUILD / f"work-{name}"),
+        str(stage / f"work-{name}"),
         "--distpath",
-        str(DIST),
+        str(stage),
         "--specpath",
-        str(BUILD / "specs"),
+        str(stage / "specs"),
     ]
     if onefile:
         cmd.append("--onefile")
@@ -281,10 +246,7 @@ def _stamp(mtime: float) -> str:
 
 
 def _newest_frontend_mtime() -> float:
-    """前端源码的最新修改时间：``src`` 整棵树 + 构建入口与依赖清单。
-
-    依赖清单也算进来：升级 vite 或插件后即使没动 ``src``，产物也应该重建。
-    """
+    """前端源码、构建入口、依赖清单与 Vite 插件输入的最新修改时间。"""
     newest = 0.0
     for path in (WEBUI_FRONTEND / "src").rglob("*"):
         if path.is_file():
@@ -295,7 +257,24 @@ def _newest_frontend_mtime() -> float:
     for path in entries:
         if path.is_file():
             newest = max(newest, path.stat().st_mtime)
+    for path in (
+        WEBUI_FRONTEND / "scripts" / "releaseNotes.mjs",
+        ROOT / "assets" / "icon.svg",
+        ROOT / "CHANGELOG.md",
+        PKG_SRC / "__init__.py",
+    ):
+        if not path.is_file():
+            raise SystemExit(f"缺少前端构建输入：{path}")
+        newest = max(newest, path.stat().st_mtime)
     return newest
+
+
+def _frontend_problem(index: Path, newest: float) -> str | None:
+    if not index.is_file():
+        return f"缺少前端产物 {index}"
+    if index.stat().st_mtime < newest:
+        return f"{index} {_stamp(index.stat().st_mtime)} 旧于源码 {_stamp(newest)}"
+    return None
 
 
 def ensure_webui_dist(skip_web: bool = False) -> None:
@@ -306,32 +285,13 @@ def ensure_webui_dist(skip_web: bool = False) -> None:
 
     判据是 ``dist/index.html`` 的 mtime 与前端源码最新 mtime 的比较：产物比源码旧
     就重建。只按「文件在不在」判断会把改完前端没重新构建的旧界面打进安装包。
-    ``--skip-web`` 显式跳过重建，但会把两边的 mtime 打出来，便于确认打的是哪一版。
+    ``--skip-web`` 跳过重建；缺失或过期时停止。
     """
     index = WEBUI_DIST / "index.html"
     newest_src = _newest_frontend_mtime()
 
-    if skip_web:
-        if not index.is_file():
-            raise SystemExit(
-                f"--skip-web 要求 {index} 已经存在；先去掉 --skip-web 跑一次，"
-                "或自行执行 cd webui-frontend && npm run build"
-            )
-        behind = newest_src - index.stat().st_mtime
-        verdict = (
-            f"产物比源码旧 {int(behind)} 秒，按 --skip-web 原样打包"
-            if behind > 0
-            else "产物不比源码旧"
-        )
-        print(
-            f"--skip-web：按现有前端产物打包\n"
-            f"  dist/index.html       {_stamp(index.stat().st_mtime)}\n"
-            f"  最新前端源码          {_stamp(newest_src)}\n"
-            f"  判定：{verdict}"
-        )
-        return
-
-    if index.is_file() and index.stat().st_mtime >= newest_src:
+    problem = _frontend_problem(index, newest_src)
+    if not problem:
         print(
             f"webui/dist 是最新的：{index}\n"
             f"  dist/index.html       {_stamp(index.stat().st_mtime)}\n"
@@ -339,12 +299,9 @@ def ensure_webui_dist(skip_web: bool = False) -> None:
         )
         return
 
-    if index.is_file():
-        print(
-            f"webui/dist 比前端源码旧，重新构建\n"
-            f"  dist/index.html       {_stamp(index.stat().st_mtime)}\n"
-            f"  最新前端源码          {_stamp(newest_src)}"
-        )
+    if skip_web:
+        raise SystemExit(f"{problem}，请去掉 --skip-web 重新构建")
+    print(problem)
     step("构建面板前端")
     npm = shutil.which("npm")
     if npm is None:
@@ -361,8 +318,9 @@ def ensure_webui_dist(skip_web: bool = False) -> None:
             f"面板前端构建失败（退出码 {exc.returncode}）。\n"
             f"请自行排查：cd {WEBUI_FRONTEND} && npm install && npm run build"
         ) from exc
-    if not index.is_file():
-        raise SystemExit(f"前端构建后仍未生成 {index}，请检查 vite 配置。")
+    problem = _frontend_problem(index, _newest_frontend_mtime())
+    if problem:
+        raise SystemExit(f"前端构建后校验失败：{problem}，请检查 vite 配置。")
 
 
 def bridge_extras() -> list[str]:
@@ -413,19 +371,20 @@ def bridge_extras() -> list[str]:
     return extras
 
 
-def build_bridge() -> None:
+def build_bridge(stage: Path) -> None:
     step(f"打包 {EXE_BRIDGE}{EXE_SUFFIX}")
     pyi(
         ROOT / "run_bridge.py",
         EXE_BRIDGE,
         ROOT,
+        stage,
         onefile=True,
         windowed=False,
         extra_args=bridge_extras(),
     )
 
 
-def build_keytool() -> None:
+def build_keytool(stage: Path) -> None:
     step(f"打包 {EXE_KEYTOOL}{EXE_SUFFIX}")
     extras = [
         "--paths",
@@ -435,11 +394,17 @@ def build_keytool() -> None:
         "frida",
     ]
     pyi(
-        TOOLS_SRC / "keytool.py", EXE_KEYTOOL, ROOT, onefile=True, windowed=False, extra_args=extras
+        TOOLS_SRC / "keytool.py",
+        EXE_KEYTOOL,
+        ROOT,
+        stage,
+        onefile=True,
+        windowed=False,
+        extra_args=extras,
     )
 
 
-def build_manager() -> None:
+def build_manager(stage: Path) -> None:
     step(f"打包 {EXE_MANAGER}{EXE_SUFFIX}")
     extras = [
         # 管理器复用 flandora.single_instance 与 flandora.stop_request 两个轻模块；
@@ -456,6 +421,7 @@ def build_manager() -> None:
         MANAGER_SRC / "main.py",
         EXE_MANAGER,
         MANAGER_SRC,
+        stage,
         onefile=True,
         windowed=True,
         extra_args=extras,
@@ -611,6 +577,50 @@ def dirty_build_problem(commit: str, dirty: bool, allow_dirty: bool) -> str | No
     )
 
 
+_DOC_LINK = re.compile(r"\]\((?P<url><[^>\n]+>|[^\s)]+)(?=\s|\))")
+_REPOSITORY = "https://github.com/OMSociety/Flandora"
+
+
+def _document_links(payload: Path, *, rewrite: bool = False) -> list[str]:
+    """发行文档的内联链接：随包目标必须存在，纯源码目标可在组装时转为版本链接。"""
+    problems = []
+    root = payload.resolve()
+
+    def replace(match: re.Match[str]) -> str:
+        url = match["url"].strip("<>")
+        parts = urlsplit(url)
+        pinned = re.match(rf"{re.escape(_REPOSITORY)}/(tree|blob)/v([^/]+)/(.+)", url)
+        if pinned:
+            if pinned[2] != VERSION:
+                problems.append(f"{doc.relative_to(root)} 的源码链接版本不是 v{VERSION}：{url}")
+            return match[0]
+        if parts.scheme or parts.netloc or not parts.path:
+            return match[0]
+        target = (doc.parent / unquote(parts.path)).resolve()
+        if target.is_relative_to(root):
+            if target.exists():
+                return match[0]
+            rel = target.relative_to(root)
+            # 不把漏装的文档或图片改成网络链接来掩盖组装错误。
+            if rewrite and rel.parts[0] not in {"docs", "README.md", "LICENSE", "data"}:
+                source = (ROOT / rel).resolve()
+                if source.is_relative_to(ROOT) and source.exists():
+                    kind = "tree" if source.is_dir() else "blob"
+                    path = quote(rel.as_posix())
+                    return f"]({_REPOSITORY}/{kind}/v{VERSION}/{path}{url[len(parts.path) :]}"
+        problems.append(f"{doc.relative_to(root)} 的本地链接缺少载荷内目标：{url}")
+        return match[0]
+
+    for doc in (root / "README.md", *(root / "docs").rglob("*.md")):
+        if not doc.is_file():
+            continue
+        text = doc.read_text(encoding="utf-8")
+        updated = _DOC_LINK.sub(replace, text)
+        if rewrite and updated != text:
+            doc.write_text(updated, encoding="utf-8", newline="\n")
+    return problems
+
+
 def verify_payload(payload: Path) -> list[str]:
     """载荷自检：必需条目与安装脚本引用的文件都在里面；返回问题清单。
 
@@ -636,15 +646,13 @@ def verify_payload(payload: Path) -> list[str]:
         target = payload / rel
         if not target.is_file():
             problems.append(f"安装脚本引用的文件不在载荷里：{target}")
-    return problems
+    return problems + _document_links(payload)
 
 
-def assemble_zip() -> Path:
+def assemble_zip(stage: Path, *, allow_dirty: bool) -> Path:
     step("组装发布 zip")
-    rel = DIST / PKG_NAME
-    if rel.exists():
-        shutil.rmtree(rel)
-    (rel / "data").mkdir(parents=True)
+    rel = stage / PKG_NAME
+    rel.mkdir()
 
     # 1) exe：管理器与桥接在根目录，取钥器收进 tools/
     (rel / "tools").mkdir(parents=True, exist_ok=True)
@@ -655,17 +663,13 @@ def assemble_zip() -> Path:
     }
     for name, target_dir in layout.items():
         fname = f"{name}{EXE_SUFFIX}"
-        src = DIST / fname
+        src = stage / fname
         if not src.exists():
             raise SystemExit(f"缺少打包产物 {src}")
         shutil.copy2(src, target_dir / fname)
 
     # 2) 表情解码用的 FFmpeg：LGPL 共享构建，落在 tools/ffmpeg
-    ffmpeg = prepare_ffmpeg()
-    shutil.copytree(ffmpeg, rel / "tools" / "ffmpeg")
-
-    # 3) 可写数据目录：首次启动时程序会在这里生成 config.json
-    (rel / "data").mkdir(parents=True, exist_ok=True)
+    prepare_ffmpeg(rel / "tools" / "ffmpeg")
 
     # 3) README
     readme = ROOT / "README.md"
@@ -679,9 +683,15 @@ def assemble_zip() -> Path:
     # 5) docs（已知限制与验证记录、第三方许可）
     if DOCS_SRC.is_dir():
         shutil.copytree(DOCS_SRC, rel / "docs")
+    link_errors = _document_links(rel, rewrite=True)
+    if link_errors:
+        raise SystemExit("发行文档链接无效：\n  " + "\n  ".join(link_errors))
 
     # 6) 身份信息：写进载荷根，随后与其余条目一起自检
     info, document = write_build_info(rel)
+    problem = dirty_build_problem(document["commit"], document["dirty"], allow_dirty)
+    if problem:
+        raise SystemExit(problem)
     state = "含未提交改动" if document["dirty"] else "干净"
     print(f"  身份信息：{info.name}（{document['commit'][:12]}，{state}）")
 
@@ -693,53 +703,68 @@ def assemble_zip() -> Path:
         f"载荷自检通过：{len(REQUIRED_PAYLOAD)} 个必需条目 + {len(installer_sources())} 条安装脚本引用"
     )
 
-    # 7) 打包 zip：data/ 是用户的运行时目录，不进发布包
-    zip_path = DIST / f"{PKG_NAME}.zip"
+    # 8) 打包 zip：data/ 是用户的运行时目录，不进发布包
+    zip_path = stage / f"{PKG_NAME}.zip"
     _zip_payload(rel, zip_path)
     print(f"\n生成：{zip_path} ({zip_path.stat().st_size / 1024 / 1024:.2f} MB)")
 
     return zip_path
 
 
-def payload_data_stash() -> Path:
-    """载荷里 data/ 的暂存位置：放系统临时目录，clean() 清 dist/ 与 build/ 都碰不到。"""
-    return Path(tempfile.gettempdir()) / f"flandora-payload-data-{PKG_NAME}"
+def _guard_destination() -> None:
+    """旧暂存可能是独一份运行数据，不能按版本号猜测它属于哪个实例。"""
+    protected = [
+        path
+        for path in Path(tempfile.gettempdir()).iterdir()
+        if path.name.casefold().startswith("flandora-payload-data-flandora-v")
+    ]
+    target = DIST / PKG_NAME
+    data = target / "data"
+    if target.is_symlink() or target.is_junction():
+        protected.append(target)
+    elif (
+        data.is_symlink()
+        or data.is_junction()
+        or (data.exists() and (not data.is_dir() or any(data.iterdir())))
+    ):
+        protected.append(data)
+    if protected:
+        raise SystemExit(
+            "发现运行数据或未处理的暂存，请先核实并保全，未覆盖：\n  "
+            + "\n  ".join(map(str, protected))
+        )
 
 
-def _stash_payload_data() -> bool:
-    """打包前把上一份载荷的 data/ 挪到一边，返回是否真挪了。
-
-    dist 在开发机上同时是正在跑的实例：clean() 一删就会把配置、微信口令与消息
-    存档一起抹掉。挪出去、重建完再挪回来，用户不必每次重配。
-    """
-    data = DIST / PKG_NAME / "data"
-    if not data.is_dir() or not any(data.iterdir()):
-        # 空目录没有可保留的内容；搬来搬去会让放回步骤把「空」误判成丢失
-        return False
-    stash = payload_data_stash()
-    if stash.exists():
-        shutil.rmtree(stash)
-    stash.parent.mkdir(parents=True, exist_ok=True)
+def _publish(stage: Path) -> None:
+    """旧输出永不进入会自动清理的目录；切换中断也能按打印位置找回。"""
+    _guard_destination()
+    # 若旧安装包被占用，先让文件切换失败，不挪动仍可用的载荷目录。
+    names = (f"{PKG_NAME}.zip", f"{PKG_NAME}-setup.exe", PKG_NAME)
+    previous = [DIST / name for name in names if (DIST / name).exists()]
+    moved: list[tuple[Path, Path]] = []
     try:
-        shutil.move(str(data), str(stash))
+        if previous:
+            backup = Path(tempfile.mkdtemp(prefix=".previous-", dir=DIST))
+            print(f"同版旧输出保留在 {backup}", flush=True)
+            for path in previous:
+                moved.append((path, path.rename(backup / path.name)))
+        for name in names:
+            path = stage / name
+            if path.exists():
+                moved.append((path, path.rename(DIST / name)))
     except OSError as exc:
-        # 有实例正开着时文件被占用、挪不动：退回复制，至少把内容留在暂存区
-        print(f"  提示：{data} 正被占用（{exc}），改为复制暂存")
-        shutil.copytree(data, stash, dirs_exist_ok=True)
-        shutil.rmtree(data, ignore_errors=True)
-    return True
-
-
-def _restore_payload_data() -> bool:
-    """把暂存的 data/ 放回载荷，返回是否真放回。"""
-    stash = payload_data_stash()
-    if not stash.is_dir():
-        return False
-    target = DIST / PKG_NAME / "data"
-    if target.exists():
-        shutil.rmtree(target)
-    shutil.move(str(stash), str(target))
-    return any(target.iterdir())
+        # 载荷目录最后就位，回退时只有新生成的压缩包与安装包会移回临时目录。
+        errors = []
+        for original, current in reversed(moved):
+            try:
+                if original.exists():
+                    raise FileExistsError(original)
+                current.rename(original)
+            except OSError as error:
+                errors.append(f"{current} -> {original}：{error}")
+        if errors:
+            raise SystemExit("切换失败，以下输出需手动恢复：\n  " + "\n  ".join(errors)) from exc
+        raise
 
 
 def _zip_payload(rel: Path, zip_path: Path) -> Path:
@@ -748,15 +773,13 @@ def _zip_payload(rel: Path, zip_path: Path) -> Path:
     `data/` 是用户的运行时目录，里面是配置、口令与存档，不进发布包。
     """
     data_dir = rel / "data"
-    if zip_path.exists():
-        zip_path.unlink()
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(zip_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
         for path in sorted(rel.rglob("*")):
             if not path.is_file():
                 continue
             if data_dir in path.parents:
                 continue
-            zf.write(path, path.relative_to(DIST).as_posix())
+            zf.write(path, path.relative_to(rel.parent).as_posix())
     return zip_path
 
 
@@ -786,7 +809,7 @@ def find_iscc() -> Path | None:
     return Path(found) if found else None
 
 
-def build_installer() -> Path | None:
+def build_installer(stage: Path) -> Path | None:
     """编译 setup exe。没装 Inno Setup 就跳过：zip 本身已是可用产物。"""
     step("编译安装程序（setup exe）")
     iscc = find_iscc()
@@ -801,8 +824,10 @@ def build_installer() -> Path | None:
         raise SystemExit(f"缺少安装脚本 {ISS}")
     if not VERSION_ISS.is_file():
         raise SystemExit(f"缺少 {VERSION_ISS}：先跑 python tools/sync_version.py")
-    run([str(iscc), str(ISS)], cwd=ISS.parent)
-    setup = DIST / f"{PKG_NAME}-setup.exe"
+    run(
+        [str(iscc), f"/DStagePayloadDir={stage / PKG_NAME}", f"/O{stage}", str(ISS)], cwd=ISS.parent
+    )
+    setup = stage / f"{PKG_NAME}-setup.exe"
     if not setup.is_file():
         raise SystemExit(f"ISCC 执行完毕但没有生成 {setup}")
     print(f"\n生成：{setup} ({setup.stat().st_size / 1024 / 1024:.2f} MB)")
@@ -893,14 +918,13 @@ def check_only() -> int:
 
     print("\n=== 前端产物 ===")
     index = WEBUI_DIST / "index.html"
-    if not index.is_file():
-        message = f"缺少前端产物 {index}：先 cd webui-frontend && npm run build"
+    issue = _frontend_problem(index, _newest_frontend_mtime())
+    if issue:
+        message = f"{issue}：先 cd webui-frontend && npm run build"
         problems.append(message)
-        print(f"  MISSING  {message}")
+        print(f"  FAIL   {message}")
     else:
-        newest = _newest_frontend_mtime()
-        state = "不比源码旧" if index.stat().st_mtime >= newest else "旧于源码，打包时会重建"
-        print(f"  OK     {index} {_stamp(index.stat().st_mtime)}（{state}）")
+        print(f"  OK     {index} {_stamp(index.stat().st_mtime)}（不比源码旧）")
 
     print("\n=== 品牌图标 ===")
     icon_issues = icon_problems()
@@ -952,42 +976,36 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--skip-web",
         action="store_true",
-        help="跳过前端重建，按现有 flandora/webui/dist 打包（会打印 mtime 依据）",
+        help="跳过前端重建，要求已有产物不比源码旧",
     )
     args = parser.parse_args(argv)
 
     if args.check:
         return check_only()
 
-    if not args.skip_web:
-        commit, dirty = git_state()
-        problem = dirty_build_problem(commit, dirty, args.allow_dirty)
-        if problem is not None:
-            raise SystemExit(problem)
+    commit, dirty = git_state()
+    problem = dirty_build_problem(commit, dirty, args.allow_dirty)
+    if problem is not None:
+        raise SystemExit(problem)
 
     t0 = time.time()
-    stashed = _stash_payload_data()
-    clean()
-    DIST.mkdir(parents=True, exist_ok=True)
+    _guard_destination()
     ensure_webui_dist(skip_web=args.skip_web)
     install_pyinstaller()
-    build_bridge()
-    build_keytool()
-    build_manager()
-    zip_path = assemble_zip()
-    if stashed:
-        # 暂存没放回来就等于把用户的配置、微信口令与消息存档弄丢了，宁可打包失败也要喊出来
-        if not _restore_payload_data():
-            raise SystemExit(
-                f"载荷的 data/ 暂存在 {payload_data_stash()}，没能放回 {DIST / PKG_NAME / 'data'}"
-            )
-        print("  已保留上次的 data/（配置、口令与存档）")
-    setup_path = build_installer()
+    DIST.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".build-", dir=DIST) as tmp:
+        stage = Path(tmp)
+        build_bridge(stage)
+        build_keytool(stage)
+        build_manager(stage)
+        zip_path = assemble_zip(stage, allow_dirty=args.allow_dirty)
+        setup_path = build_installer(stage)
+        _publish(stage)
     # 这里不要用 emoji：Windows 控制台默认 GBK 编码，编码失败会让打包成功却以退出码 1 结束
     print(f"\n[完成] 打包完成，耗时 {time.time() - t0:.1f}s")
-    print(f"   portable：{zip_path}")
+    print(f"   portable：{DIST / zip_path.name}")
     if setup_path is not None:
-        print(f"   安装程序：{setup_path}")
+        print(f"   安装程序：{DIST / setup_path.name}")
     return 0
 
 

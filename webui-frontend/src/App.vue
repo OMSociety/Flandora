@@ -1,21 +1,24 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick, provide } from 'vue'
 import Sidebar from './components/Sidebar.vue'
 import AppIcon from './components/AppIcon.vue'
 import BrandMark from './components/BrandMark.vue'
 import ToastContainer from './components/ToastContainer.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
+import ReleaseNotes from './components/ReleaseNotes.vue'
 import Login from './pages/Login.vue'
 import { get } from './api'
 import { wsState, connectWS, closeWS, on } from './ws'
 import { startStatusPolling, stopStatusPolling, refreshStatus, setMessages, setLogs, addMessage, addLog, currentStatus } from './store'
 import { runtimeFacts } from './pages/runtimeFacts'
 import { PAGE_MAP, pageFromHash } from './pages/index.js'
-import { canLeave, leavePromptOpen, resolveLeave } from './composables/useDirtyGuard'
+import { canLeave, leavePromptOpen, resolveLeave, waitingForSave } from './composables/useDirtyGuard'
 import { useTheme } from './useTheme'
 import { pushOverlay, popOverlay } from './overlayStack'
 
 const drawerOverlayId = Symbol('drawer')
+const notes = ref(null)
+provide('openReleaseNotes', () => notes.value?.showHistory())
 
 const tab = ref(pageFromHash(window.location.hash))
 const drawerOpen = ref(false)
@@ -27,36 +30,43 @@ const bridge = computed(() => runtimeFacts(currentStatus.value).bridge)
 const wsLabel = computed(() => ({ connected: '实时连接正常', reconnecting: '正在重新连接', closed: '实时连接已断开' }[wsState.state] || '正在连接服务'))
 const wsClass = computed(() => ({ connected: 'connected', reconnecting: 'reconnecting', closed: 'disconnected' }[wsState.state] || 'connecting'))
 
-// 用户选「留在本页」时把地址栏拨回当前页：被拦下的那个 hash 已经进了历史，
-// 不还原就会出现「地址栏换了页、内容没换」的错位。
-function restoreHash() {
-  const hash = `#/${tab.value}`
-  if (window.location.hash !== hash) window.location.hash = `/${tab.value}`
-}
-
-async function changePage(id) {
-  if (id !== tab.value && !(await canLeave())) {
-    restoreHash()
-    return
+let acceptedHash = window.location.hash
+let navigation = 0
+function restorePage() {
+  // 单击侧栏并不改地址；只有尚未接纳的历史跳转才需要恢复。
+  if (pageFromHash(location.hash) !== tab.value) {
+    history.replaceState(history.state, '', acceptedHash || location.pathname + location.search)
   }
-  tab.value = id
-  window.location.hash = `/${id}`
+}
+async function changePage(id) {
   drawerOpen.value = false
+  if (id === tab.value) return
+  const turn = ++navigation
+  const allowed = await canLeave()
+  if (turn !== navigation) return
+  if (!allowed) return restorePage()
+  tab.value = id
+  acceptedHash = `#/${id}`
+  window.location.hash = acceptedHash
 }
 function openAbout() {
   window.location.hash = '/config?section=about'
   drawerOpen.value = false
 }
-async function onHashChange() {
+async function onHashChange(event) {
   const hash = window.location.hash
   // #main-content 这类页内锚点不是路由，交给浏览器自己滚动，不能重置当前页面。
   if (hash && !hash.startsWith('#/')) return
+  const turn = ++navigation
   const next = pageFromHash(hash)
-  if (next === tab.value) return
-  if (!(await canLeave())) {
-    restoreHash()
-    return
-  }
+  // 分区按钮通过 replaceState 更新地址，不触发 hashchange。第一次跨页时
+  // oldURL 才是最后确认的完整地址，后续连按前进、后退不能把待决页当成来源。
+  const previous = event.oldURL ? new URL(event.oldURL).hash : acceptedHash
+  if (pageFromHash(previous) === tab.value) acceptedHash = previous
+  const allowed = next === tab.value || await canLeave()
+  if (turn !== navigation) return
+  if (!allowed) return restorePage()
+  acceptedHash = hash
   tab.value = next
 }
 function toggleSidebar() {
@@ -191,10 +201,12 @@ onBeforeUnmount(() => {
       </header>
 
       <main id="main-content" class="page" tabindex="-1">
+        <p v-if="waitingForSave" class="banner" role="status">等待保存结果，完成后再切换页面。</p>
         <component :is="page.component" />
       </main>
     </div>
     <ToastContainer />
+    <ReleaseNotes ref="notes" :defer="tab === 'wizard' || drawerOpen || leavePromptOpen" />
     <ConfirmDialog
       :open="leavePromptOpen"
       title="离开当前页面？"

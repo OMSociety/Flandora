@@ -29,6 +29,8 @@ if str(MANAGER_DIR) not in sys.path:
 import bridge  # noqa: E402
 import paths  # noqa: E402
 
+from flandora.config import ConfigStore  # noqa: E402
+
 
 def _write_config(config: Path, payload) -> None:
     text = payload if isinstance(payload, str) else json.dumps(payload)
@@ -58,12 +60,19 @@ def test_falls_back_to_defaults(tmp_path, monkeypatch):
     _write_config(config, ["不是字典"])
     assert paths.read_config_ports() == defaults
 
-    # 字符串、布尔、越界都不是端口：不许 int("8001")，也不许把 True 当 1
+    # 桥接按数字解析字符串；布尔值不能当 1。
     _write_config(config, {"ob_server_port": "8001", "web_port": True})
-    assert paths.read_config_ports() == defaults
+    assert paths.read_config_ports() == (8001, defaults[1])
 
     _write_config(config, {"ob_server_port": 0, "web_port": 70000})
     assert paths.read_config_ports() == defaults
+
+
+def test_payload_uses_the_same_field_rules_as_the_bridge(tmp_path):
+    config = tmp_path / "config.json"
+    _write_config(config, {"ob_server_port": "8123", "web_port": "5123"})
+    settings = ConfigStore(str(config), generate=False).settings
+    assert paths.read_config_ports(config) == (settings.OB_SERVER_PORT, settings.WEB_PORT)
 
 
 def test_bridge_takes_ports_from_config(tmp_path, monkeypatch):
@@ -77,8 +86,8 @@ def test_bridge_takes_ports_from_config(tmp_path, monkeypatch):
     assert (proc.ob_port, proc.web_port) == (8123, 5123)
 
 
-def test_port_literals_stay_in_the_defaults():
-    """7999/4950 只该出现在 paths.py 的 DEFAULT_* 上，别处一律用读回来的端口。"""
+def test_port_defaults_only_come_from_the_bridge():
+    """默认值只在桥接字段表里声明，管理器不维护另一份。"""
     named: dict[str, int] = {}
     for path in sorted(MANAGER_DIR.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -89,18 +98,16 @@ def test_port_literals_stay_in_the_defaults():
                     for target in node.targets:
                         if isinstance(target, ast.Name):
                             named[f"{path.name}:{target.id}"] = value
-    assert named == {
-        "paths.py:DEFAULT_OB_PORT": 7999,
-        "paths.py:DEFAULT_WEB_PORT": 4950,
-    }, named
+    assert not named
 
     bridge_src = (MANAGER_DIR / "bridge.py").read_text(encoding="utf-8")
     assert "read_config_ports" in bridge_src
     # 打开网页面板要按读回来的端口拼地址，不能写死默认端口
-    tray_src = (MANAGER_DIR / "tray.py").read_text(encoding="utf-8")
-    assert "127.0.0.1" in tray_src
-    for hardcoded in ("7999", "4950"):
-        assert hardcoded not in tray_src, hardcoded
+    for launcher in ("tray.py", "main.py"):
+        src = (MANAGER_DIR / launcher).read_text(encoding="utf-8")
+        assert "paths.panel_address()" in src
+        for hardcoded in ("7999", "4950"):
+            assert hardcoded not in src, hardcoded
 
 
 if __name__ == "__main__":

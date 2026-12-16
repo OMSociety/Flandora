@@ -6,6 +6,7 @@
 import json
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 from typing import Any
 
 
@@ -46,8 +47,8 @@ def call(
         # 401 / 400 这类也带着 OneBot 形状的 JSON，能读就读，读不出就报状态码。
         try:
             raw = e.read().decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001 - 读错误体失败不该盖住原始状态码
-            raise TransportError(f"桥接返回 HTTP {e.code}") from e
+        except (HTTPException, OSError) as read_error:
+            raise TransportError(f"桥接返回 HTTP {e.code}，响应读取中断") from read_error
         if e.code == 401:
             raise TransportError("桥接拒绝了令牌（401），检查 FLANDORA_MCP_TOKEN") from e
         payload = _parse(raw)
@@ -58,6 +59,8 @@ def call(
         raise TransportError(f"连不上 {endpoint}：{e.reason}") from e
     except TimeoutError as e:
         raise TransportError(f"{endpoint} 在 {timeout}s 内没有响应") from e
+    except (HTTPException, OSError) as e:
+        raise TransportError("桥接通信中断，未取得完整响应") from e
 
     payload = _parse(raw)
     if payload.get("status") != "ok":

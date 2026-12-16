@@ -138,17 +138,24 @@ def test_get_contact_handle_reports_unknown_id(isolated_ids):
     assert "未知的 id" in resp["message"]
 
 
+def test_reverse_lookup_never_registers_a_handle(isolated_ids):
+    oid = isolated_ids.contact_id("known")
+    mapping = isolated_ids.contact_ids()
+    for value in ("known", str(oid)):
+        resp = _call({"action": "get_contact_handle", "params": {"id": value}})
+        assert resp["data"] == {"handle": "known", "id": oid}
+    resp = _call({"action": "get_contact_handle", "params": {"id": "unknown"}})
+    assert resp["retcode"] == action_catalog.RETCODE_NOT_FOUND
+    assert mapping.items() == isolated_ids.ContactIds(mapping.path).items() == {"known": oid}
+
+
 def test_get_contact_id_needs_a_handle(isolated_ids):
     resp = _call({"action": "get_contact_id", "params": {"handle": "   "}})
     assert resp["status"] == "failed"
     assert resp["retcode"] == action_catalog.RETCODE_BAD_PARAM
 
 
-def test_no_declared_parameter_is_left_unread_by_the_dispatcher():
-    """目录里声明的参数都该被派发代码读：没人读的开关会让客户端以为它起作用了。
-
-    ``no_cache`` 曾在五个查询动作上声明，而派发层从来没读过它——客户端以为拿到的是
-    新鲜数据，实际与默认行为完全一样。
-    """
+def test_action_catalog_does_not_advertise_no_cache():
+    """查询动作没有强制刷新语义，参数表不能向客户端承诺 no_cache。"""
     for spec in action_catalog.ACTIONS:
         assert "no_cache" not in [p.name for p in spec.params], spec.name

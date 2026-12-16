@@ -9,7 +9,7 @@
 | 层 | 包 | 负责 | 不负责 |
 |---|---|---|---|
 | 入口 | `run_bridge.py`、`flandora/main.py` | 装日志、取机器人身份、抢单实例互斥量、起面板与桥接线程、账号切换兜底 | 业务判断 |
-| 面板 | `flandora/webui/`（`app.py` 组合根、`deps.py` 取用层、`auth.py` 会话、`api/*` 12 组路由器、`monitor.py` 的 `/ws`） | HTTP、会话、静态前端、给界面推状态 | 读本地库、动微信 |
+| 面板 | `flandora/webui/`（`app.py` 组合根、`deps.py` 取用层、`auth.py` 会话、`api/` 业务路由器、`monitor.py` 的 `/ws`） | HTTP、会话、静态前端、给界面推状态 | 读本地库、动微信 |
 | 管理器 | `manager/`（`main.py` 入口、`paths.py` 路径与端口、`bridge.py` 桥接起停、`tray.py` 托盘图标与菜单） | 单实例锁、托盘菜单、按状态起停桥接、开机自启的读写入口 | 收发消息、业务判断 |
 | 运行时 | `flandora/runtime/`（`lifecycle.py`、`runtime.py`、`events.py`） | 起停阶段与暂停、发送器/桥接/本地库/入口占用的持有、事件总线与日志中继 | 任何协议或平台细节 |
 | 领域 | `flandora/domain/`（`message.py`、`content.py`、`send.py`、`store.py`、`window.py`） | 「一条消息是什么」的类型与约束、出站动作、收件库与发送器的访问协议 | 配置、日志、OneBot 字段名 |
@@ -88,14 +88,11 @@ wx_source.build_source()            按 poll_seconds 轮询本地库
 `main.start_bridge()`：
 
 1. `LIFECYCLE.begin_start()` 抢到 STARTING（已在跑则直接返回）。
-2. `ONEBOT_SERVER.start()`：在专用事件循环里起网络管理器，等到所有服务端入口都在监听才返回；
-   绑不上端口就返回 False 并清理干净。
-3. 起 `sender-init` 线程（隔离桌面模式下先拉起微信）与 `bridge` 线程；后者
-   `LIFECYCLE.mark_running()` 后进收件循环。
+2. `ONEBOT_SERVER.start()` 在专用事件循环里起网络管理器。未能监听时记录错误，收件线程仍可启动。
+3. 先起 `bridge` 线程，`LIFECYCLE.mark_running()` 后进收件循环，收件源初始化成功后才报告就绪。另起 `sender-init` 线程初始化发送器。每轮有独立的取消信号，上一轮迟到的结果不能覆盖新发送器。
 
 `main.stop_bridge()`：`begin_stop()` → 等桥接线程退出（最多 5 秒）→ `ONEBOT_SERVER.stop()`
-（关入口、停管理器、关事件循环、释放占用）→ `mark_stopped()`。顺序是刻意的：先让收件停，
-避免它往已经关掉的网络推事件。
+（关入口、停管理器、关事件循环、释放占用）。两边都确认退出才 `mark_stopped()`；否则保留 STOPPING，控制接口返回 409。后续启停请求会复查旧线程，不会并行启动下一轮。
 
 `LIFECYCLE.pause()` 只把心跳与状态回报切成「已暂停/离线」，收件与推送照常；`resume()` 复原。
 在线判定只有一处：`RUNTIME.online_flags()`，心跳与 `get_status` 都读它。
@@ -114,7 +111,7 @@ wx_source.build_source()            按 poll_seconds 轮询本地库
 
 停桥接分两步：管理器把 `Global\Flandora_Stop` 事件置位；桥接侧 `flandora/stop_request.py`
 的守候线程接住后依次 `stop_bridge()`、关隔离桌面上的微信、`webui.app.request_shutdown()`，
-让 uvicorn 自己收尾退出，然后置 `shutdown` 结束 `main()`。管理器最多等 10 秒，超时才强杀进程。
+随后置 `shutdown`、清理进程号文件、刷新日志并退出进程。管理器通知失败或等待 10 秒超时才尝试强制停止。停止未获确认时保留托盘，不继续重启。
 
 强杀那一步按端口找占用者：7999 与 4950 上还在监听的进程都会被 `taskkill /F` 结束（管理器
 自己的进程除外）。这两个端口是桥接的专用端口，配置里改过端口就以配置为准。
@@ -124,7 +121,7 @@ wx_source.build_source()            按 poll_seconds 轮询本地库
 
 ## 面板
 
-`webui/app.py` 的 `create_app()` 按固定顺序装：鉴权中间件 → 12 组业务路由器 → `/ws` →
+`webui/app.py` 的 `create_app()` 按固定顺序装：鉴权中间件 → `webui/api/__init__.py` 的 `ROUTER_MODULES` 登记的业务路由器 → `/ws` →
 静态前端（`flandora/webui/dist`，缺失时返回 503 并给构建命令）。
 
 每个 `webui/api/<组>.py` 导出：

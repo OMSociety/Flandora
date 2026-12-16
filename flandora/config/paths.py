@@ -36,15 +36,15 @@ def default_data_dir() -> str:
 
 def find_config_path() -> str:
     """按优先级找 config.json；都没有时返回默认数据目录下的路径（不创建文件）。"""
-    candidates: list[str] = []
+    default = os.path.join(default_data_dir(), "config.json")
+    if os.environ.get("FLANDORA_DATA_DIR", "").strip():
+        # 显式数据根也是首次写入的位置，不能借用程序旁另一实例的配置。
+        return default
+    candidates = [default]
     if getattr(sys, "frozen", False):
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
-        candidates += [
-            os.path.join(exe_dir, "data", "config.json"),
-            os.path.join(exe_dir, "config.json"),
-        ]
+        candidates.append(os.path.join(exe_dir, "config.json"))
     candidates += [
-        os.path.join(default_data_dir(), "config.json"),
         os.path.join(_repo_dir(), "config.json"),
         os.path.join(os.getcwd(), "config.json"),
     ]

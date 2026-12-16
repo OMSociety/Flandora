@@ -97,13 +97,88 @@ def close_logging() -> None:
     _stream = None
 
 
+def _backup_index(path: str) -> int:
+    return int(path.rsplit(".", 1)[-1])
+
+
+def rotated_logs(path: str) -> list[str]:
+    """按轮转编号从新到旧列出历史文件；手工改名的文件不在清理范围内。"""
+    prefix = os.path.basename(path) + "."
+    backups = []
+    with os.scandir(os.path.dirname(path) or ".") as entries:
+        for entry in entries:
+            if not entry.name.startswith(prefix):
+                continue
+            suffix = entry.name[len(prefix) :]
+            if (
+                suffix.isascii()
+                and suffix.isdecimal()
+                and not suffix.startswith("0")
+                and entry.is_file(follow_symlinks=False)
+            ):
+                backups.append(entry.path)
+    return sorted(backups, key=_backup_index)
+
+
+def _prune_locked(path: str, keep: int, failures: list) -> dict:
+    removed = freed = 0
+    try:
+        backups = rotated_logs(path)
+    except OSError as exc:
+        failures.append((path, exc))
+        backups = []
+    for backup in backups:
+        # 编号中间可有缺口，高于上限的文件不会再参与自动轮转。
+        if _backup_index(backup) <= keep:
+            continue
+        try:
+            size = os.path.getsize(backup)
+            os.remove(backup)
+        except OSError as exc:
+            failures.append((backup, exc))
+            continue
+        removed += 1
+        freed += size
+    return {"removed_files": removed, "freed_bytes": freed, "failed_files": len(failures)}
+
+
+def _report_failures(failures: list) -> None:
+    # 轮转锁内不记日志，防止重入 handler 干扰正在清理的文件序列。
+    for path, exc in failures:
+        logging.getLogger("flandora").warning("清理历史日志失败（%s）：%s", path, exc)
+
+
+def clean_old_logs(path: str, keep: int) -> dict:
+    handler = current_handler()
+    failures = []
+    if handler is not None:
+        handler.acquire()
+    try:
+        result = _prune_locked(path, keep, failures)
+    finally:
+        if handler is not None:
+            handler.release()
+    _report_failures(failures)
+    return result
+
+
 def apply_log_policy(max_mb: int, backup_count: int) -> None:
-    """把策略改到运行中的 handler 上，只影响「下一份怎么写」。"""
-    if _handler is None:
+    """与轮转互斥地更新策略，保留数下调时一并清理多余历史文件。"""
+    handler = current_handler()
+    if handler is None:
         setup_logging()
         return
-    _handler.maxBytes = int(max_mb) * 1024 * 1024
-    _handler.backupCount = int(backup_count)
+    failures = []
+    handler.acquire()
+    try:
+        previous = handler.backupCount
+        handler.maxBytes = int(max_mb) * 1024 * 1024
+        handler.backupCount = int(backup_count)
+        if handler.backupCount < previous:
+            _prune_locked(handler.baseFilename, handler.backupCount, failures)
+    finally:
+        handler.release()
+    _report_failures(failures)
 
 
 def on_settings_changed(settings: Settings, changed: frozenset) -> None:

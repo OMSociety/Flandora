@@ -35,8 +35,8 @@ Flandora 是面向微信 PC 客户端的 Windows 桥接程序：只读解密聊�
 
 1. 从 [Releases](https://github.com/OMSociety/Flandora/releases) 取发布包，二选一：
 
-   - `Flandora-v1.3.0-setup.exe`：安装包，默认装到 `%LOCALAPPDATA%\Programs\Flandora`，安装时可勾选开机自启与桌面快捷方式；卸载时问一句是否删掉 `data\`，默认保留。
-   - `Flandora-v1.3.0.zip`：便携包，解压到任意目录即可，`data\` 会生成在 `Flandora.exe` 旁边。
+   - `Flandora-v1.3.1-setup.exe`：安装包，默认装到 `%LOCALAPPDATA%\Programs\Flandora`，安装时可勾选开机自启与桌面快捷方式。卸载默认保留 `data\`，静默卸载也保留。若明确选择删除，卸载器会在移除程序文件后删除运行数据；无法确认删除干净时会提示检查残留路径。
+   - `Flandora-v1.3.1.zip`：便携包，解压到任意目录即可，`data\` 会生成在 `Flandora.exe` 旁边。
 
    装卸期间若托盘里还有 Flandora 的图标，安装程序会提示先从「退出程序」退掉它，不会替你结束进程。
 
@@ -49,6 +49,8 @@ Flandora 是面向微信 PC 客户端的 Windows 桥接程序：只读解密聊�
 完成配置后即可连接客户端。
 
 ## 文档
+
+发布包内的说明可以本地阅读。仅在源码中提供的资料（如 Python 示例和工程约定）链接到 GitHub 上对应的版本标签，需联网查看。
 
 | 想看什么 | 去哪 |
 | --- | --- |
@@ -72,7 +74,7 @@ Flandora 是面向微信 PC 客户端的 Windows 桥接程序：只读解密聊�
 
 本工具通过自动化方式驱动你自己登录的微信客户端收发消息，这类用法可能与微信的用户协议冲突。请只用自己的号，并自行承担账号被限制或封禁的风险。项目为独立工具，与腾讯公司无任何关联，不承诺可用性与送达率；微信改版导致接口失效属官方行为，不在担保范围内。使用产生的一切后果由使用者自行承担。
 
-发布包内 [docs/third-party-licenses/](docs/third-party-licenses/README.md) 收录了随包分发组件的许可证原文。
+第三方组件各有适用的许可。发布包内的[第三方声明索引](docs/third-party-licenses/README.md)列出随附的许可文本、署名和来源说明。
 
 ## 鸣谢与致谢
 

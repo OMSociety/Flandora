@@ -86,6 +86,7 @@ def test_hand_typed_at_stays_text(isolated_ids, monkeypatch):
 
     assert [seg["type"] for seg in pushed[0]["message"]] == ["text"]
     assert _text_of(pushed[0]) == "@芙兰朵露Flandre 晚上好"
+    assert not pushed[0]["is_mentioned"]
 
 
 def test_group_message_without_mention_is_reported(isolated_ids, monkeypatch):
@@ -172,29 +173,41 @@ def test_quote_of_the_bot_with_a_real_mention_adds_only_one_at(isolated_ids, mon
     assert [seg["type"] for seg in pushed[0]["message"]] == ["reply", "at", "text"]
 
 
-def test_is_mentioned_uses_self_nickname_from_local_db():
-    """@ 识别的昵称取自本地通讯录里自己那行，不来自配置。"""
+def test_only_resolved_mentions_of_self_set_the_flag(isolated_ids, monkeypatch):
     bridge = _make_bridge()
-    RUNTIME.store = _StubStore("芙兰朵露")
-    assert bridge._is_mentioned({**GROUP_MSG, "content": "@芙兰朵露 在吗"}) is True
-    assert bridge._is_mentioned({**GROUP_MSG, "content": "＠芙兰朵露 在吗"}) is True
-    assert bridge._is_mentioned(dict(GROUP_MSG)) is False
+    pushed = _capture(monkeypatch)
+    isolated_ids.SELF.set_wxid("wxid_me")
+    RUNTIME.store = _StubStore("小林", names={"wxid_me": "小林", "wxid_other": "小林同学"})
+    for content in ("@小林 在吗", "＠小林 在吗", "@小林同学\u2005在吗", "@小林\u200b在吗"):
+        bridge.emit_message({**GROUP_MSG, "content": content})
+    assert [ev["is_mentioned"] for ev in pushed] == [False, False, False, True]
+    assert pushed[2]["message"][0]["data"]["qq"] == isolated_ids.contact_id("wxid_other")
+    assert pushed[3]["message"][0]["data"]["qq"] == pushed[3]["self_id"]
 
 
-def test_is_mentioned_is_false_when_nickname_unavailable():
-    """读不到自己昵称时不做误判，也不能崩。"""
-    bridge = _make_bridge()
-    assert bridge._is_mentioned({**GROUP_MSG, "content": "@芙兰朵露 在吗"}) is False
-    RUNTIME.store = _StubStore("")
-    assert bridge._is_mentioned({**GROUP_MSG, "content": "@芙兰朵露 在吗"}) is False
+def test_spaced_mention_requires_unique_name_and_separator(isolated_ids, monkeypatch):
+    pushed = _capture(monkeypatch)
+    isolated_ids.SELF.set_wxid("wxid_me")
+    names = {"wxid_me": "Ann Lee", "wxid_other": "李"}
+    RUNTIME.store = _StubStore("Ann Lee", names=names)
+    _make_bridge().emit_message({**GROUP_MSG, "content": "前@Ann Lee\u2005见 @李\u200b后"})
+    assert [seg["type"] for seg in pushed[0]["message"]] == ["text", "at", "text", "at", "text"]
+    assert pushed[0]["is_mentioned"]
+    assert _text_of(pushed[0]) == "前见 后"
+    for store in (None, _StubStore("Ann Lee", names={**names, "peer": "Ann Lee"})):
+        RUNTIME.store = store
+        _make_bridge().emit_message({**GROUP_MSG, "content": "@Ann Lee\u2005见 @Ann Lee"})
+        assert not pushed[-1]["is_mentioned"]
+        assert _text_of(pushed[-1]) == "@Ann Lee见 @Ann Lee"
 
 
 def test_should_ignore_drops_messages_from_the_bot_itself():
-    """防自回环：按登录 wxid 与自己的昵称两路挡住自己发的消息。"""
+    """防自回环依赖账号标识与方向，显示名不能确定发言人。"""
     bridge = _make_bridge()
     RUNTIME.store = _StubStore("芙兰朵露", my_wxid="wxid_me")
     assert bridge.should_ignore({"talkerId": "wxid_me", "content": "自己发的"}) is True
-    assert bridge.should_ignore({"sourceName": "芙兰朵露", "content": "和自己聊天"}) is True
+    assert bridge.should_ignore({"outgoing": True, "content": "和自己聊天"}) is True
+    assert bridge.should_ignore({"sender": "wxid_me", "content": "群里自己发的"}) is True
     assert (
         bridge.should_ignore({"talkerId": "wxid_other", "sourceName": "张三", "content": "在吗"})
         is False

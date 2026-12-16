@@ -55,7 +55,7 @@
     "isolated_desktop": true,
     "_comment_isolated_desktop": "让微信跑在一张独立的 Windows 桌面上，这样向它投递输入时切换的前台是那张桌面的，用户自己的桌面完全不受打扰，发送通道因此可以长期开着。这是默认值。前提是微信必须由本程序启动（Windows 上微信单实例互斥，用户自己先开了微信时隔离实例只会停在登录页）；隔离桌面用户看不见，首次登录要在 面板 里看实况截图、用手机扫码或确认完成；发送期间微信不显示在用户屏幕上（这正是目的）。设为 false 则微信由用户自己启动，发送时它会短暂到前台、发完归还。",
     "isolated_desktop_name": "FlandoraSandbox",
-    "_comment_isolated_desktop_name": "隔离桌面的名字，一般不用改；要同时跑多份互不干扰的实例时才需要区分。",
+    "_comment_isolated_desktop_name": "隔离桌面的名字，一般不用改。同一台电脑只支持一个桥接实例，改名或换端口不能多开。请填写非空名称，不能使用 Default、Winlogon、Disconnect，也不能包含反斜线或空字符。",
     "wechat_exe": "",
     "_comment_wechat_exe": "微信主程序路径（Weixin.exe）。留空 = 自动探测常见安装位置。装到不常见的位置时手填完整路径，例如 D:\\Program Files\\Tencent\\Weixin\\Weixin.exe。",
     "log_max_mb": 8,

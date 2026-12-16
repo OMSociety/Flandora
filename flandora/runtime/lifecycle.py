@@ -50,12 +50,14 @@ class Lifecycle:
     """桥接生命周期状态机；本类是这些状态的唯一写者。"""
 
     def __init__(self) -> None:
+        # 启停事务可以等线程、端口；快照与工作线程只拿下面的短锁。
+        self.transition = threading.RLock()
         self._lock = threading.Lock()
         self._state = RunState.STOPPED
         self._started_at: float | None = None
         self._paused = False
-        # 运行请求事件：begin_start 置位、begin_stop 清零，供收件循环与等待方判断去留
-        self._run_requested = threading.Event()
+        self._cancelled = threading.Event()
+        self._cancelled.set()
         self._thread: threading.Thread | None = None
 
     def begin_start(self) -> bool:
@@ -66,7 +68,8 @@ class Lifecycle:
             self._state = RunState.STARTING
             self._paused = False
             self._started_at = time.time()
-            self._run_requested.set()
+            # 不复用旧事件：仍在等待的工作线程绝不能因下一轮启动而复活。
+            self._cancelled = threading.Event()
             return True
 
     def mark_running(self) -> None:
@@ -84,26 +87,37 @@ class Lifecycle:
             if self._state in (RunState.STOPPED, RunState.STOPPING):
                 return False
             self._state = RunState.STOPPING
-            self._run_requested.clear()
+            self._cancelled.set()
             return True
 
     def mark_stopped(self) -> None:
         """STOPPING → STOPPED：收尾完成、桥接线程已退出（或确认没起）之后调用。"""
         with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("收件线程仍在运行，不能标为已停止")
             self._state = RunState.STOPPED
             self._started_at = None
             self._paused = False
-            self._run_requested.clear()
+            self._cancelled.set()
             self._thread = None
+
+    def cancellation(self) -> threading.Event:
+        """供任务在启动时捕获一次；只等待或读取，不由任务置位。"""
+        with self._lock:
+            return self._cancelled
 
     def should_continue(self) -> bool:
         """收件循环是否该继续；``begin_stop`` 之后立刻为 False。"""
-        return self._run_requested.is_set()
+        return not self.cancellation().is_set()
 
     def attach_thread(self, thread: threading.Thread) -> None:
         """登记承载桥接循环的线程，供 :meth:`join` 收尾。"""
         with self._lock:
             self._thread = thread
+
+    def has_reader(self) -> bool:
+        with self._lock:
+            return self._thread is not None
 
     def join(self, timeout: float) -> bool:
         """等桥接线程退出；超时或没有登记线程时如实返回 False。"""

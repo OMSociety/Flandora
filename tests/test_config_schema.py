@@ -164,6 +164,62 @@ def test_numbers_are_range_checked_and_never_fall_back_silently():
     assert "web_port" in cleaned.warnings[0]
 
 
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("web_port", 65535.9),
+        ("ob_server_port", 1.1),
+        ("ob_heartbeat_seconds", 0.9),
+        ("ob_heartbeat_seconds", False),
+        ("log_backup_count", True),
+        ("log_backup_count", 3.5),
+        ("log_max_mb", 2.5),
+        ("wx_backfill_seconds", float("inf")),
+        ("wx_poll_seconds", "NaN"),
+        ("wx_poll_seconds", float("inf")),
+        ("wx_poll_seconds", True),
+        ("web_public_host", "example.invalid:4950"),
+        ("web_public_host", "127.0.0.1:4950"),
+        ("web_public_host", "[::1]:4950"),
+        ("web_public_host", "not::ipv6"),
+        ("web_public_host", "[host]"),
+        ("web_public_host", "256.0.0.1"),
+        ("isolated_desktop_name", "  dEfAuLt "),
+        ("isolated_desktop_name", "WINLOGON"),
+        ("isolated_desktop_name", "Disconnect"),
+        ("isolated_desktop_name", "a\\b"),
+        ("isolated_desktop_name", "a\0b"),
+        ("isolated_desktop_name", " "),
+    ],
+)
+def test_invalid_field_warns_on_load_and_cannot_be_saved(tmp_path, key, value):
+    cleaned = fields.clean_field(key, value)
+    assert cleaned.value == fields.default_of(key)
+    assert key in cleaned.warnings[0]
+    path = tmp_path / "config.json"
+    store = ConfigStore(str(path), generate=False)
+    with pytest.raises(fields.ConfigError):
+        store.update({key: value})
+    assert not path.exists()
+
+
+def test_accepted_number_and_host_forms():
+    for key, value, expected in (
+        ("web_port", 65535.0, 65535),
+        ("ob_server_port", " 7999 ", 7999),
+        ("ob_heartbeat_seconds", "0", 0),
+        ("ob_heartbeat_seconds", 5, 5),
+        ("log_backup_count", "20", 20),
+        ("wx_poll_seconds", "0.1", 0.1),
+        ("web_public_host", "example.invalid", "example.invalid"),
+        ("web_public_host", "192.0.2.1", "192.0.2.1"),
+        ("web_public_host", "[2001:db8::1]", "2001:db8::1"),
+        ("web_public_host", "2001:db8::1", "2001:db8::1"),
+        ("isolated_desktop_name", "FlandoraSandbox2", "FlandoraSandbox2"),
+    ):
+        assert fields.clean_field(key, value, strict=True).value == expected
+
+
 def test_group_map_rejects_other_types_in_strict_mode():
     assert fields.clean_field("group_name_map", None).value == {}
     assert fields.clean_field("group_name_map", {"123@chatroom": "群"}).value == {

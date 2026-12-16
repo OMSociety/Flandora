@@ -398,20 +398,31 @@ def clear_result() -> None:
     _remove_quietly(result_path())
 
 
-def read_result() -> dict | None:
-    """读取安装脚本留下的结果；字段来自暂存数据，只按白名单返回。"""
+def read_result(*, strict: bool = False) -> dict | None:
+    """展示时忽略不可用的结果；涉及删除时必须区分没有记录和无法确认状态。"""
     try:
         with open(result_path(), encoding="utf-8") as fh:
             raw = json.load(fh)
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         return None
-    if not isinstance(raw, dict) or raw.get("phase") not in {
+    except (OSError, ValueError, RecursionError) as exc:
+        if strict:
+            raise UpdateError("无法读取更新结果，请确认更新状态后再清理") from exc
+        return None
+    result = _validated_result(raw)
+    if strict and not result:
+        raise UpdateError("更新结果格式异常，请确认更新状态后再清理")
+    return result
+
+
+def _validated_result(raw: object) -> dict | None:
+    if not isinstance(raw, dict) or raw.get("phase") not in (
         "installing",
         "restarting",
         "success",
         "failed",
         "rolled_back",
-    }:
+    ):
         return None
     version = raw.get("version")
     token = raw.get("token")
@@ -423,7 +434,7 @@ def read_result() -> dict | None:
         or not re.fullmatch(r"[a-zA-Z0-9_-]+", token)
         or not isinstance(pid, int)
         or isinstance(pid, bool)
-        or pid <= 0
+        or not 0 < pid <= 0xFFFFFFFF
     ):
         return None
     message = raw.get("message")
@@ -449,23 +460,34 @@ def _process_alive(pid: int) -> bool:
         api.CloseHandle.argtypes = [wintypes.HANDLE]
         handle = api.OpenProcess(0x1000, False, pid)
         if not handle:
-            return ctypes.get_last_error() == 5
+            # 只有 ERROR_INVALID_PARAMETER 能确认该 PID 不存在。查询失败时
+            # 按仍在运行处理，不能让清理动作抢走更新脚本正在用的文件。
+            return ctypes.get_last_error() != 87
         try:
             code = wintypes.DWORD()
-            return bool(api.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259)
+            return not api.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == 259
         finally:
             api.CloseHandle(handle)
     try:
         os.kill(pid, 0)
-    except OSError:
+    except ProcessLookupError:
         return False
+    except (OSError, OverflowError):
+        return True
     return True
 
 
-def transaction_active() -> bool:
+def transaction_active(*, strict: bool = False) -> bool:
     """脚本已进入交接且仍在运行时，不清理它拥有的文件。"""
-    result = read_result()
-    return bool(result and result["phase"] == "restarting" and _process_alive(result["pid"]))
+    result = read_result(strict=True) if strict else read_result()
+    if not result or result["phase"] not in ("installing", "restarting"):
+        return False
+    try:
+        return _process_alive(result["pid"])
+    except OSError as exc:
+        if strict:
+            raise UpdateError("无法确认更新脚本是否已退出，暂不能清理更新文件") from exc
+        return True
 
 
 def _remove_quietly(path: str) -> None:

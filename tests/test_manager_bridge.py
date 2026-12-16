@@ -28,6 +28,14 @@ class _FakeChild:
     def poll(self):
         return None if self.running else 0
 
+    def terminate(self):
+        self.running = False
+
+    def wait(self, timeout):
+        if self.running:
+            raise subprocess.TimeoutExpired("bridge", timeout)
+        return 0
+
 
 class _FakeStopRequest:
     def __init__(self, child: _FakeChild | None = None, *, fail: bool = False):
@@ -52,6 +60,8 @@ class _FakeStopRequest:
 def ports(monkeypatch):
     monkeypatch.setattr(paths, "read_config_ports", lambda: (7999, 4950))
     monkeypatch.setattr(bridge_mod, "port_is_listening", lambda _port: False)
+    monkeypatch.setattr(bridge_mod, "find_listening_pid", lambda _port: None)
+    monkeypatch.setattr(bridge_mod, "pid_alive", lambda _pid: False)
 
 
 def test_port_is_listening_sees_a_real_listener():
@@ -173,14 +183,71 @@ def test_stop_falls_back_to_killing_when_the_event_fails(ports, monkeypatch):
     child = _FakeChild()
     bridge.process = child
     monkeypatch.setattr(bridge_mod, "_stop_request", lambda: _FakeStopRequest(child, fail=True))
-    monkeypatch.setattr(
-        bridge_mod.BridgeProcess, "_terminate", lambda _self, proc, timeout: "已停止（PID 4321）"
-    )
-    monkeypatch.setattr(bridge_mod, "find_listening_pid", lambda _port: None)
     ok, message = bridge.stop(timeout=0.3)
     assert ok is True
     assert "发送停止请求失败" in message
-    assert "已停止（PID 4321）" in message
+    assert "已停止" in message
+    assert bridge.process is None and not child.running
+
+
+@pytest.mark.parametrize("failure", ["denied", "timeout"])
+def test_failed_child_shutdown_keeps_the_process_handle(ports, monkeypatch, failure):
+    bridge = bridge_mod.BridgeProcess()
+    child = _FakeChild()
+    bridge.process = child
+    monkeypatch.setattr(bridge_mod, "_stop_request", lambda: _FakeStopRequest())
+
+    def terminate():
+        if failure == "denied":
+            raise OSError("拒绝访问")
+
+    monkeypatch.setattr(child, "terminate", terminate)
+    monkeypatch.setattr(child, "kill", lambda: None, raising=False)
+    ok, message = bridge.stop(timeout=0)
+    assert not ok and "4321" in message
+    assert bridge.process is child and bridge.is_running()
+
+
+@pytest.mark.parametrize(
+    "code, alive, listening, success",
+    [
+        (1, True, True, False),
+        (0, True, False, False),
+        (0, False, True, False),
+        (0, False, False, True),
+    ],
+)
+def test_forced_stop_checks_exit_code_process_and_ports(
+    ports, monkeypatch, code, alive, listening, success
+):
+    bridge = bridge_mod.BridgeProcess()
+    called = []
+
+    def fake_run(cmd, **kwargs):
+        called.append(cmd)
+        return subprocess.CompletedProcess(cmd, code)
+
+    monkeypatch.setattr(
+        bridge_mod, "_stop_request", lambda: type("NoSignal", (), {"request": lambda: False})
+    )
+    monkeypatch.setattr(bridge_mod, "port_is_listening", lambda _port: not called or listening)
+    monkeypatch.setattr(bridge_mod, "find_listening_pid", lambda _port: 777)
+    monkeypatch.setattr(bridge_mod, "pid_alive", lambda pid: not called or alive)
+    monkeypatch.setattr(bridge_mod.subprocess, "run", fake_run)
+    ok, message = bridge.stop()
+    assert ok is success
+    assert len(called) == 1
+    if code:
+        assert "退出码 1" in message
+    if not success:
+        assert "已停止" not in message and "已终止" not in message
+
+
+def test_restart_refuses_to_start_after_an_unconfirmed_stop(ports, monkeypatch):
+    bridge = bridge_mod.BridgeProcess()
+    monkeypatch.setattr(bridge, "stop", lambda: (False, "停止未确认"))
+    monkeypatch.setattr(bridge, "start", lambda: pytest.fail("不能重启"))
+    assert bridge.restart() == (False, "停止未确认")
 
 
 def test_restart_reports_both_steps(ports, monkeypatch):
@@ -216,8 +283,8 @@ def test_force_kill_reports_failure(monkeypatch):
         raise OSError("拒绝访问")
 
     monkeypatch.setattr(subprocess, "run", boom)
-    message = bridge_mod.BridgeProcess._force_kill(777)
-    assert "777" in message and "失败" in message
+    ok, message = bridge_mod.BridgeProcess._force_kill(777)
+    assert not ok and "777" in message and "失败" in message
 
 
 def test_start_reports_a_bridge_that_exits_immediately(ports, monkeypatch, tmp_path):

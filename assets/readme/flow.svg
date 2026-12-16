@@ -1,3 +1,4 @@
+<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="420" viewBox="0 0 1200 420" role="img" aria-labelledby="map-title map-desc">
   <title id="map-title">Flandora 运行链路</title>
   <desc id="map-desc">微信 PC 客户端与本机数据库构成收件侧，隔离桌面与 UI 自动化构成发送侧；两侧在 Flandora 内合流，对外只暴露 OneBot v11 的入口（WS 服务端、HTTP 服务端、反向 WS、HTTP 上报）与面板。</desc>
@@ -5,9 +6,6 @@
   <defs>
     <marker id="arrow-right" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
       <path d="M0 0 L10 5 L0 10 z" fill="#8ea99b"/>
-    </marker>
-    <marker id="arrow-left" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M10 0 L0 5 L10 10 z" fill="#8ea99b"/>
     </marker>
     <linearGradient id="map-rule" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#07c160"/>
@@ -72,9 +70,9 @@
 
   <g stroke="#8ea99b" stroke-width="1.5">
     <line x1="266" y1="231" x2="326" y2="231" marker-end="url(#arrow-right)"/>
-    <line x1="326" y1="293" x2="266" y2="293" marker-end="url(#arrow-left)"/>
+    <line x1="326" y1="293" x2="266" y2="293" marker-end="url(#arrow-right)"/>
     <line x1="762" y1="231" x2="842" y2="231" marker-end="url(#arrow-right)"/>
-    <line x1="842" y1="293" x2="762" y2="293" marker-end="url(#arrow-left)"/>
+    <line x1="842" y1="293" x2="762" y2="293" marker-end="url(#arrow-right)"/>
   </g>
   <g class="mono" fill="#7f9a8c" font-size="10" letter-spacing="1.2" text-anchor="middle">
     <text x="296" y="222">收件</text>

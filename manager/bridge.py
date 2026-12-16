@@ -199,7 +199,7 @@ class BridgeProcess:
             return False, "桥接没有起来，看一眼「打开日志」"
 
     def stop(self, timeout: float = STOP_TIMEOUT) -> tuple[bool, str]:
-        """请桥接自己退出；超过 ``timeout`` 秒还在就按端口找 PID 强杀。"""
+        """通知成功时给桥接 ``timeout`` 秒收尾，通知失败则直接尝试兜底。"""
         with self._lock:
             self.refresh_ports()
             if not self._child_alive() and not self._ports_listening():
@@ -210,7 +210,7 @@ class BridgeProcess:
                 signalled = False
                 note = f"发送停止请求失败：{exc}"
             else:
-                note = "桥接没有响应，已强制结束"
+                note = "等待桥接退出超时" if signalled else "发送停止请求失败"
 
             if signalled:
                 deadline = time.monotonic() + timeout
@@ -219,48 +219,64 @@ class BridgeProcess:
                         return True, "已停止桥接"
                     time.sleep(0.2)
 
-            # 兜底：超时后仍活着的进程直接结束（桥接不响应停止请求时走这里）
-            notes: list[str] = [note]
+            # 子进程的句柄留给 poll 确认退出；仍活着时不要对同一 PID 重复操作。
+            failures: list[str] = []
+            child_pid = None
             if self._child_alive():
-                notes.append(self._terminate(self.process, 3.0))
-                self.process = None
+                child_pid = self.process.pid
+                ok, detail = self._terminate(self.process, 3.0)
+                if not ok:
+                    failures.append(detail)
             others = {
                 pid
                 for pid in (find_listening_pid(self.ob_port), find_listening_pid(self.web_port))
-                if pid is not None and pid != os.getpid() and pid_alive(pid)
+                if pid not in {None, os.getpid(), child_pid} and pid_alive(pid)
             }
             for pid in sorted(others):
-                notes.append(self._force_kill(pid))
-            return True, "；".join(item for item in notes if item)
+                ok, detail = self._force_kill(pid)
+                if not ok:
+                    failures.append(detail)
+                elif pid_alive(pid):
+                    failures.append(f"PID {pid} 仍在运行")
+            if self.is_running():
+                failures.append("子进程尚未退出或端口仍被占用")
+            if failures:
+                return False, "；".join(["无法确认桥接已退出", note, *failures])
+            return True, f"{note}；已停止桥接"
 
     def restart(self) -> tuple[bool, str]:
-        _, first = self.stop()
+        ok, first = self.stop()
+        if not ok:
+            return False, first
         time.sleep(0.5)
         ok, second = self.start()
         return ok, f"{first} → {second}"
 
     # ---------- 内部 ----------
     @staticmethod
-    def _terminate(proc: subprocess.Popen, timeout: float) -> str:
+    def _terminate(proc: subprocess.Popen, timeout: float) -> tuple[bool, str]:
         pid = proc.pid
         try:
             proc.terminate()
-            proc.wait(timeout=timeout)
-            return f"已停止（PID {pid}）"
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            return f"已强制终止（PID {pid}）"
-        except Exception as exc:  # noqa: BLE001
-            return f"停止 PID {pid} 失败：{exc}"
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=timeout)
+            return True, ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"停止 PID {pid} 失败：{exc}"
 
     @staticmethod
-    def _force_kill(pid: int) -> str:
+    def _force_kill(pid: int) -> tuple[bool, str]:
         try:
-            subprocess.run(
+            done = subprocess.run(
                 ["taskkill", "/F", "/PID", str(pid)],
                 capture_output=True,
                 timeout=5,
             )
-            return f"已终止占用端口的进程（PID {pid}）"
-        except Exception as exc:  # noqa: BLE001
-            return f"终止 PID {pid} 失败：{exc}"
+            if done.returncode:
+                return False, f"终止 PID {pid} 失败（退出码 {done.returncode}）"
+            return True, ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"终止 PID {pid} 失败：{exc}"

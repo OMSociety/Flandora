@@ -69,7 +69,13 @@ def api_contacts():
     add("filehelper", "文件传输助手", "private")
 
     for oid, name in ob_ids.name_snapshot().items():
-        add(str(oid), name, "group" if str(oid).endswith("@chatroom") else "private")
+        handle = ob_ids.handle_of(oid)
+        kind = (
+            "unknown"
+            if handle is None
+            else ("group" if handle.endswith("@chatroom") else "private")
+        )
+        add(str(oid), name, kind)
     return {"contacts": contacts}
 
 

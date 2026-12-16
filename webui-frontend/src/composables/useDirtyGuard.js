@@ -1,9 +1,9 @@
-import { onBeforeUnmount, ref } from 'vue'
+import { nextTick, onBeforeUnmount, ref } from 'vue'
 
 /**
  * 未保存改动的离开守卫。
  *
- * 状态放在模块级：`App.vue` 的导航拦截与页面组件（目前是节点配置）登记脏值的
+ * 状态放在模块级：`App.vue` 的导航拦截与页面组件（节点配置、系统设置）登记脏值的
  * 是两个组件，必须看到同一份事实，否则一边判断干净、另一边还在编辑。
  * 页面卸载时由 `useDirtyGuard` 自清，避免上一个页面的脏值拦住下一次导航。
  * 浮层栈由确认框自己（`Modal`）管，这里只管「要不要拦」与「用户选了哪边」。
@@ -18,9 +18,11 @@ export const leavePromptOpen = ref(false)
 let pendingResolve = null
 let pendingPromise = null
 let unloadBound = false
+let activeSave = null
+export const waitingForSave = ref(false)
 
 function onBeforeUnload(event) {
-  if (!dirty.value) return
+  if (!dirty.value && !activeSave) return
   // 原生提示只负责拦住刷新与关标签页；它的文案改不了，站内导航走确认框。
   event.preventDefault()
   event.returnValue = ''
@@ -61,7 +63,7 @@ export function markDirty() {
  */
 export function clearDirty() {
   dirty.value = false
-  unbindUnload()
+  if (!activeSave) unbindUnload()
   closePrompt(true)
 }
 
@@ -69,8 +71,12 @@ export function clearDirty() {
  * 现在能不能离开当前页面。有脏值时弹确认框，返回用户的选择；
  * 重复调用复用同一个待决 Promise，连点导航不会叠出两个确认框。
  */
-export function canLeave() {
-  if (!dirty.value) return Promise.resolve(true)
+export async function canLeave() {
+  while (activeSave) {
+    waitingForSave.value = true
+    if (!(await activeSave)) return false
+  }
+  if (!dirty.value) return true
   if (pendingPromise) return pendingPromise
   leavePromptOpen.value = true
   pendingPromise = new Promise((resolve) => { pendingResolve = resolve })
@@ -84,6 +90,24 @@ export function resolveLeave(leave) {
 
 /** 页面组件用它登记与清除自己的脏值；组件卸载时自动清掉。 */
 export function useDirtyGuard() {
-  onBeforeUnmount(clearDirty)
-  return { dirty, markDirty, clearDirty, canLeave }
+  let resolveSave
+  function beginSave() {
+    activeSave = new Promise(resolve => { resolveSave = resolve })
+    bindUnload()
+  }
+  async function finishSave(ok) {
+    // PUT 后还要回读规范值；待各分区重新上报脏值，再决定是否需要确认。
+    await nextTick()
+    if (!resolveSave) return
+    resolveSave(ok)
+    resolveSave = null
+    activeSave = null
+    waitingForSave.value = false
+    if (!dirty.value) unbindUnload()
+  }
+  onBeforeUnmount(() => {
+    finishSave(false)
+    clearDirty()
+  })
+  return { dirty, markDirty, clearDirty, canLeave, beginSave, finishSave }
 }

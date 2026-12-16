@@ -70,8 +70,19 @@ def api_select_window(payload: dict):
     # 持久化到 config.json（HOT 字段，订阅者会同步重绑窗口）
     try:
         deps.config_store().update({"wechat_hwnd": hwnd})
-    except Exception as e:
-        log.error(f"[面板] 保存窗口绑定失败: {e}")
+    except Exception:
+        log.exception("[面板] 保存窗口绑定失败")
+        events.notify_status()
+        current = sender.window_handle()
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": f"窗口选择已应用，但保存失败。当前绑定：{current or '无'}，重启后将按原配置选择窗口。",
+                "current_hwnd": current,
+                "saved_hwnd": int(config.WECHAT_HWND or 0),
+            },
+            500,
+        )
 
     log.info(f"[面板] 微信窗口已绑定 hwnd={hwnd or '自动'}")
     events.notify_status()

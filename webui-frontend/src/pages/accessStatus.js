@@ -1,3 +1,5 @@
+import { previewIssue } from './runtimeFacts.js'
+
 // 本地账号记录不是登录证明；本地库视图存在也不代表消息已送达。
 export function accessStatus(wizard, desktop, runtime) {
   const saved = wizard.db_key || {}
@@ -17,13 +19,13 @@ export function accessStatus(wizard, desktop, runtime) {
   if (!runtime || !desktop) return show('暂时无法确认接入状态', '请检查服务连接，恢复后会自动更新。')
   if (conflict) return show('账号不一致', '请核对当前微信和已保存的账号。原配置已保留。')
   if (!desktop.enabled) return show('请在本机核对微信', '隔离桌面未开启，无法从面板确认登录状态。')
-  if (!desktop.running && !desktop.exe_found) return show('未找到微信程序', '请确认已安装微信，并检查「系统设置 → 高级」中的程序路径。')
-  if (!desktop.running) return show('微信尚未启动', '启动微信后请核对登录账号。')
-  if (desktop.state === 'absent') return show('等待微信窗口', '隔离桌面已启动。')
+  if (desktop.process_state === 'exited' && desktop.exe_found === false) return show('未找到微信程序', '请确认已安装微信，并检查「系统设置 → 高级」中的程序路径。')
+  const issue = previewIssue(desktop)
+  if (issue) return show(issue.title, issue.hint)
   if (desktop.state === 'login') return show('等待微信登录', '请按微信提示完成身份验证，登录后状态自动更新。')
   if (!chat) return show('暂时无法确认登录状态', '请核对微信窗口，无需重置配置。')
   if (saved.error) return show('无法读取已保存的配置', '请查看下方错误，先核对本机环境。')
-  if (!saved.present && wizard.keytool_running) return show('微信已登录，基础配置尚未完成', '若长时间无进展，可取消任务并查看「诊断信息与维护」。')
+  if (!saved.present && wizard.keytool_running) return show(desktop.login_evidence === 'uia' ? '微信已登录，基础配置尚未完成' : '基础配置尚未完成', '若长时间无进展，可取消任务并查看「诊断信息与维护」。')
   if (!saved.present) return show('尚未配置基础接入', '请核对微信账号，再完成「基础配置」。')
   if (!matched) return show('等待账号确认', '尚未确认已保存的配置与当前账号一致。')
   if (!runtime.running) return show('桥接未运行', '可在仪表盘启动桥接，无需重新配置。')

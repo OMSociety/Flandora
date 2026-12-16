@@ -1,8 +1,7 @@
 """SDK 的错误类型。
 
-调用方只需要记住一条分界线：**桥接说「这个动作失败了」是 `ApiError`（服务端连得上、
-业务拒绝），连不上或连接断了是 `TransportError`**。前者通常重试无用、要改参数或换动作，
-后者重试可能有用。
+桥接明确返回动作失败是 `ApiError`，通信失败或响应异常是 `TransportError`。
+只读查询可以在连接恢复后重试。发送结果不明时先核对会话，不能据此自动重发。
 """
 
 from __future__ import annotations
@@ -13,11 +12,11 @@ class FlandoraError(Exception):
 
 
 class TransportError(FlandoraError):
-    """连不上桥接、请求超时、连接被关闭。"""
+    """连不上桥接、请求超时、连接被关闭或响应格式异常。"""
 
 
 class ApiError(FlandoraError):
-    """桥接回了一个失败的响应（status=failed 或 HTTP 非 2xx）。"""
+    """桥接明确返回动作失败，包含 OneBot 返回码和错误说明。"""
 
     def __init__(self, action: str, retcode: int, message: str, response: dict | None = None):
         self.action = action

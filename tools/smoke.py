@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -94,7 +95,7 @@ def describe_ports(states: list[tuple[str, int, bool, int | None]]) -> list[str]
     ]
 
 
-def autostart_report() -> tuple[list[str], list[str]]:
+def autostart_report(payload: Path | None = None) -> tuple[list[str], list[str]]:
     """开机自启项现状；返回（描述行，问题）。"""
     try:
         from flandora import autostart
@@ -102,13 +103,23 @@ def autostart_report() -> tuple[list[str], list[str]]:
         return [], [f"读不到自启模块：{e}"]
     status = autostart.status()
     command = status.get("command")
+    candidate = status.get("candidate_command")
+    if payload is not None:
+        # 验收脚本从源码启动，不能拿源码管理器入口冒充待验收载荷的入口。
+        exe = payload.resolve() / autostart.MANAGER_EXE
+        candidate = f'"{exe}"' if exe.is_file() else None
     lines = [
         f"自启项：{'已设置' if status.get('enabled') else '未设置'}",
-        f"指向：{command or '（找不到管理器入口）'}",
+        f"指向：{command or '（无）'}",
+        f"预期：{candidate or '（找不到管理器入口）'}",
     ]
     problems: list[str] = []
-    if status.get("enabled") and command:
-        # status.command 由 manager_command 生成：带引号的 exe 或解释器 + 脚本路径。
+    if status.get("enabled"):
+        if not candidate:
+            problems.append("找不到预期的管理器入口")
+        elif command != candidate:
+            problems.append("已登记的自启命令与预期入口不一致")
+        command = command or ""
         match = re.fullmatch(r'\s*"([^"\r\n]+)"(?:\s+"([^"\r\n]+)")?\s*', command)
         if match:
             targets = [target for target in match.groups() if target is not None]
@@ -120,7 +131,7 @@ def autostart_report() -> tuple[list[str], list[str]]:
         for target in targets:
             if not Path(target).is_file():
                 problems.append(f"自启项指向的文件不存在：{target}")
-    if status.get("reason"):
+    if payload is None and status.get("reason"):
         lines.append(f"说明：{status['reason']}")
     return lines, problems
 
@@ -146,21 +157,70 @@ def build_check() -> tuple[str, bool]:
     return (detail or "没有输出"), False
 
 
-def stop_and_wait(timeout: float = 30.0) -> tuple[bool, str]:
-    """向桥接发停止信号，等端口释放与进程退出。"""
+@contextmanager
+def _watch_process(pid: int):
+    """用同一只进程句柄核对程序路径和退出，避免 PID 复用或无权查询时误判。"""
+    if not paths.IS_WINDOWS:
+        raise OSError("仅 Windows 支持进程核验")
+    import _winapi
+    import ctypes
+    from ctypes import wintypes
+
+    image = ctypes.WinDLL("kernel32", use_last_error=True).QueryFullProcessImageNameW
+    image.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    image.restype = wintypes.BOOL
+    # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+    handle = _winapi.OpenProcess(0x1000 | 0x100000, False, pid)
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        length = wintypes.DWORD(len(buf))
+        if not image(handle, 0, buf, ctypes.byref(length)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        def exited() -> bool:
+            return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
+
+        yield Path(buf.value), exited
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def stop_and_wait(payload: Path, timeout: float = 30.0) -> tuple[bool, str]:
+    """停止事件全机共用，只有两个监听端口都能归到目标载荷时才允许发送。"""
     from flandora import stop_request
 
-    if not stop_request.request():
-        return False, "发送停止信号失败（命名事件不可用）"
-    ob_port, web_port = paths.read_config_ports()
-    start = time.monotonic()
-    while True:
-        states = port_states(ob_port, web_port)
-        if not any(listening for _label, _port, listening, _pid in states):
-            return True, f"{time.monotonic() - start:.1f}s 内两个端口都已释放"
-        if time.monotonic() - start >= timeout:
-            return False, f"{timeout:.0f}s 内端口没有全部释放"
-        time.sleep(0.3)
+    try:
+        ports = paths.read_config_ports(payload / "data" / "config.json")
+        before = port_states(*ports)
+        pid = before[0][3]
+        if len(set(ports)) != 2 or not pid or before[1][3] != pid:
+            return False, "未验证：停止前两个端口没有可确认的同一监听进程"
+        with _watch_process(pid) as (image, exited):
+            target = payload / "Flandora-Bridge.exe"
+            if not target.is_file() or image.resolve() != target.resolve() or exited():
+                return False, "未验证：监听进程与目标桥接不符或已退出"
+            if not stop_request.request():
+                return False, "发送停止信号失败（命名事件不可用）"
+            start = time.monotonic()
+            while True:
+                released = not any(bridge.port_is_listening(port) for port in ports)
+                stopped = exited()
+                elapsed = time.monotonic() - start
+                if (released and stopped) or elapsed >= timeout:
+                    port_result = "端口已释放" if released else "端口未释放"
+                    process_result = "进程已退出" if stopped else "进程未退出"
+                    return (
+                        released and stopped,
+                        f"{elapsed:.1f}s：{port_result}，{process_result}（PID {pid}）",
+                    )
+                time.sleep(0.3)
+    except (OSError, ValueError) as exc:
+        return False, f"未验证：无法核实载荷配置或进程状态（{exc}）"
 
 
 def git_head() -> str:
@@ -187,34 +247,38 @@ def main(argv: list[str] | None = None) -> int:
     from flandora import __version__
 
     payload = args.payload or (ROOT / "dist" / f"Flandora-v{__version__}")
-    ob_port, web_port = paths.read_config_ports()
-
-    results: list[tuple[bool, str, list[str]]] = []
+    results: list[tuple[bool | None, str, list[str]]] = []
 
     problems = identity_problems(payload, git_head())
     results.append(
         (not problems, f"交付物身份（{payload.name}）", problems or ["提交与 sha256 都与记录一致"])
     )
 
-    results.append((True, "运行态端口", describe_ports(port_states(ob_port, web_port))))
+    try:
+        ports = paths.read_config_ports(payload / "data" / "config.json")
+        results.append((None, "运行态端口", describe_ports(port_states(*ports))))
+    except (OSError, ValueError) as exc:
+        results.append((False, "运行态端口", [f"未验证：{exc}"]))
 
-    lines, problems = autostart_report()
-    results.append((not problems, "开机自启项", problems or lines))
+    lines, problems = autostart_report(payload)
+    results.append((not problems, "开机自启项", lines + problems))
 
     summary, ok = build_check()
     results.append((ok, "打包自检", [summary]))
 
     if args.live:
-        ok, detail = stop_and_wait()
+        ok, detail = stop_and_wait(payload)
         results.append((ok, "停止桥接并收尾", [detail]))
 
-    failed = 0
+    checked = failed = 0
     for ok, title, lines in results:
-        print(f"[{'OK' if ok else 'FAIL'}] {title}")
+        state = "INFO" if ok is None else "OK" if ok else "FAIL"
+        print(f"[{state}] {title}")
         for line in lines:
             print(f"       {line}")
-        failed += 0 if ok else 1
-    print(f"\n{len(results)} 项检查，{failed} 项失败")
+        checked += ok is not None
+        failed += ok is False
+    print(f"\n{checked} 项检查，{failed} 项失败")
     return 0 if failed == 0 else 1
 
 

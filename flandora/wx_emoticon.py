@@ -5,7 +5,7 @@
     key = MD5(f"{seed}{wxid}EMOTICON").digest()      # iv 与 key 相同
     plaintext = AES-128-CBC-decrypt(key, iv=key, ciphertext)   # PKCS#7
 
-解出来的明文有两种：GIF/PNG/JPEG 本体，或 ``wxgf`` 容器（HEVC 帧，交给随包的
+解出来的明文有两种：GIF/PNG/JPEG/WebP 本体，或 ``wxgf`` 容器（HEVC 帧，交给随包的
 ``tools\ffmpeg\ffmpeg.exe`` 解码）。``wxgf`` 里是多帧就整段交给 ffmpeg 合成 GIF，
 码流自带的帧间隔原样保留；单帧则只取一帧出 PNG。
 `HttpResource` 下的小图不带加密外壳，读到明文图片直接用。
@@ -22,7 +22,7 @@ import re
 import threading
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageSequence
 
 from . import wechat_account, wx_image, wx_image_key, wxgf
 from .wx_crypto import aes_cbc_decrypt
@@ -229,15 +229,48 @@ def start_seed_scan(sample: Path, wxid: str) -> bool:
     return True
 
 
+_IMAGE_FORMATS = {"gif": "GIF", "png": "PNG", "jpg": "JPEG", "webp": "WEBP"}
+_IMAGE_ERRORS = (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError)
+
+
+def _verify_png(data: bytes) -> None:
+    # Pillow 即使缺失末尾的 IEND 校验码也可能解出像素。
+    if not data.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"):
+        raise ValueError("缺少完整 PNG 结束块")
+    with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+        image.verify()
+
+
+def _validate_image(data: bytes, ext: str) -> None:
+    """只让目标格式的解码器读入像素；动图还要检查首帧之后的帧。"""
+    fmt = _IMAGE_FORMATS[ext]
+    if ext == "webp" and data[8:12] != b"WEBP":
+        raise EmoticonError("表情解码失败：RIFF 容器不是 WebP")
+    try:
+        if ext == "png":
+            _verify_png(data)
+        with Image.open(io.BytesIO(data), formats=[fmt]) as image:
+            for frame in ImageSequence.Iterator(image):
+                frame.load()
+    except _IMAGE_ERRORS as exc:
+        raise EmoticonError(f"表情 {fmt} 解码失败") from exc
+
+
 def _png_frames(blob: bytes) -> list:
     """按 PNG 签名切出 ffmpeg 吐回来的帧序列。"""
     starts = [i for i in range(len(blob)) if blob.startswith(PNG_MAGIC, i)]
     if not starts:
-        raise EmoticonError("HEVC 里没有解出帧")
+        raise EmoticonError("HEVC 解码失败：没有输出 PNG 帧")
     frames = []
     for index, start in enumerate(starts):
         end = starts[index + 1] if index + 1 < len(starts) else len(blob)
-        frames.append(Image.open(io.BytesIO(blob[start:end])))
+        data = blob[start:end]
+        try:
+            _verify_png(data)
+            with Image.open(io.BytesIO(data), formats=["PNG"]) as frame:
+                frames.append(frame.copy())
+        except _IMAGE_ERRORS as exc:
+            raise EmoticonError(f"表情第 {index + 1} 帧 PNG 解码失败") from exc
     return frames
 
 
@@ -264,22 +297,21 @@ def decode_gif(hevc: bytes) -> bytes:
     自己逐帧取出来再拼 GIF 只能写死一个间隔，快慢就与原图对不上了。
     """
     blob = _run_ffmpeg(hevc, ["-filter_complex", GIF_PALETTE, "-loop", "0", "-f", "gif", "pipe:1"])
-    if not blob.startswith(b"GIF8"):
-        raise EmoticonError("ffmpeg 没有输出 GIF")
+    _validate_image(blob, "gif")
     return blob
 
 
 def to_image_bytes(plain: bytes) -> tuple[bytes, str]:
     """明文 → 可直接发出去的图片字节与扩展名。"""
-    if plain.startswith(b"\x89PNG") or plain.startswith(b"GIF8") or plain.startswith(b"\xff\xd8"):
-        ext = (
-            "png"
-            if plain.startswith(b"\x89PNG")
-            else ("gif" if plain.startswith(b"GIF8") else "jpg")
-        )
-        return plain, ext
-    if plain.startswith(b"RIFF"):
-        return plain, "webp"
+    for prefix, ext in (
+        (b"\x89PNG", "png"),
+        (b"GIF8", "gif"),
+        (b"\xff\xd8", "jpg"),
+        (b"RIFF", "webp"),
+    ):
+        if plain.startswith(prefix):
+            _validate_image(plain, ext)
+            return plain, ext
     try:
         info = wxgf.parse(plain)
     except wxgf.DecodeError as exc:
@@ -291,8 +323,13 @@ def to_image_bytes(plain: bytes) -> tuple[bytes, str]:
         # 头部标的是单帧、码流里其实不止一帧：按动图补齐，别悄悄丢掉后面的帧
         return decode_gif(info["hevc"]), "gif"
     buffer = io.BytesIO()
-    frames[0].save(buffer, format="PNG")
-    return buffer.getvalue(), "png"
+    try:
+        frames[0].save(buffer, format="PNG")
+    except _IMAGE_ERRORS as exc:
+        raise EmoticonError("表情 PNG 编码失败") from exc
+    data = buffer.getvalue()
+    _validate_image(data, "png")
+    return data, "png"
 
 
 def retire_stale_cache(target_dir: Path) -> None:
@@ -343,12 +380,23 @@ def image_for(
         # 多个收件线程可能同时首次取件；仅串行初始化，不锁住解码或等待。
         with _CACHE_LOCK:
             retire_stale_cache(target_dir)
-        for ext in ("gif", "png", "jpg", "webp"):
+        invalid_cache = False
+        for ext in _IMAGE_FORMATS:
             cached = target_dir / f"{name}.{ext}"
-            if cached.is_file() and cached.stat().st_size > 0:
-                return str(cached)
+            try:
+                data = cached.read_bytes()
+            except FileNotFoundError:
+                continue
+            try:
+                _validate_image(data, ext)
+            except EmoticonError:
+                invalid_cache = True
+                continue
+            return str(cached)
         source = find_cache(name, root)
         if source is None:
+            if invalid_cache:
+                raise EmoticonError("表情缓存解码失败，且未找到可重新生成的源文件")
             raise EmoticonError("本地没有这个表情的缓存文件")
         plain = source.read_bytes()
         if not looks_like_image(plain):

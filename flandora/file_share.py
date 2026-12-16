@@ -13,6 +13,7 @@ import threading
 from urllib.parse import quote
 
 from . import config
+from .runtime.runtime import RUNTIME, WebListener
 
 MAX_ENTRIES = 512
 
@@ -53,10 +54,11 @@ def url_for(token: str, name: str) -> str:
     主机取 ``web_public_host``（客户端在别的机器上时填桥接的局域网地址），留空时用面板
     绑定地址；绑定全部网卡或未设时回落 127.0.0.1。
     """
-    host = (config.WEB_PUBLIC_HOST or config.WEB_BIND_HOST or "").strip()
+    listener = RUNTIME.web_listener or WebListener.configured()
+    host = (config.WEB_PUBLIC_HOST or listener.host or "").strip()
     if host in ("", "0.0.0.0", "::"):
         host = "127.0.0.1"
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    scheme = "https" if config.WEBUI_TLS else "http"
-    return f"{scheme}://{host}:{config.WEB_PORT}/files/{token}/{quote(name or 'file')}"
+    scheme = "https" if listener.tls else "http"
+    return f"{scheme}://{host}:{listener.port}/files/{token}/{quote(name or 'file')}"

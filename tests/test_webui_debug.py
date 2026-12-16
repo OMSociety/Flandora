@@ -1,6 +1,8 @@
 import asyncio
 import json
 
+import pytest
+
 from flandora import action_catalog, ob_store
 from flandora.webui.api import debug as debug_api
 
@@ -28,14 +30,16 @@ def test_invoke_rejects_empty_action():
     assert b"action" in response.body
 
 
-def test_invoke_rejects_non_object_params():
-    response = asyncio.run(debug_api.api_debug_invoke({"action": "get_status", "params": ["x"]}))
+@pytest.mark.parametrize("params", [["x"], [], False, 0, "", None])
+def test_invoke_rejects_non_object_params(params):
+    response = asyncio.run(debug_api.api_debug_invoke({"action": "get_status", "params": params}))
     assert response.status_code == 400
     assert b"params" in response.body
 
 
-def test_invoke_passes_echo_and_reports_success(isolated_ids):
-    result = asyncio.run(debug_api.api_debug_invoke({"action": "get_login_info", "params": {}}))
+@pytest.mark.parametrize("extras", [{}, {"params": {}}])
+def test_invoke_passes_echo_and_reports_success(isolated_ids, extras):
+    result = asyncio.run(debug_api.api_debug_invoke({"action": "get_login_info", **extras}))
     assert result["ok"] is True
     assert result["response"]["echo"] == "webui"
     assert "user_id" in result["response"]["data"]

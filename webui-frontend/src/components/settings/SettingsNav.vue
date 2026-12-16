@@ -35,7 +35,7 @@ const emit = defineEmits(['select'])
 @media(max-width:1000px) { .settings-nav small { display:none; } }
 @media(max-width:767px) {
   .settings-nav { display:flex; gap:5px; width:100%; overflow-x:auto; position:static; padding:5px; }
-  .settings-nav button { width:auto; flex-shrink:0; padding:8px 11px; }
+  .settings-nav button { width:auto; min-height:44px; flex-shrink:0; padding:8px 11px; }
   .settings-nav button > .app-icon:last-child, .settings-nav small { display:none; }
   .settings-nav strong { font-size:11px; }
 }

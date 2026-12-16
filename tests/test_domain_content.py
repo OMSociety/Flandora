@@ -19,6 +19,8 @@ MD5_REF = "0123456789abcdef0123456789abcdef"
 
 def test_plain_text_is_text():
     assert classify("今天下午开会") == (ContentKind.TEXT, ())
+    for text in ("[图片] 周一改到周二", "[表情] 已确认", '[图片] md5="不是摘要"'):
+        assert classify(text) == (ContentKind.TEXT, ())
 
 
 def test_image_placeholder_is_image():

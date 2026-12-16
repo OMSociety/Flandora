@@ -3,11 +3,15 @@
 真起一个本地 HTTP 假服务端（标准库 http.server），不碰真桥接。
 """
 
+import io
 import json
 import os
 import sys
 import threading
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MCP_ROOT = os.path.join(REPO_ROOT, "mcp", "python")
@@ -156,6 +160,44 @@ def test_unreachable_bridge_is_tool_error():
     )
     assert result["isError"] is True
     assert "连不上桥接" in result["content"][0]["text"]
+
+
+@pytest.mark.parametrize("failure", [IncompleteRead(b"{"), ConnectionResetError()])
+def test_response_read_failure_keeps_cause(monkeypatch, failure):
+    class BrokenResponse(io.BytesIO):
+        def read(self):
+            raise failure
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: BrokenResponse())
+    with pytest.raises(server.client.TransportError) as exc:
+        server.client.call("http://127.0.0.1:1/", "", "get_status")
+    assert exc.value.__cause__ is failure
+
+
+def test_truncated_response_is_one_tool_failure_then_ping(monkeypatch):
+    calls = []
+
+    def truncate(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        calls.append(json.loads(body)["action"])
+        self.send_response(200)
+        self.send_header("Content-Length", "200")
+        self.end_headers()
+        self.wfile.write(b'{"status":')
+
+    monkeypatch.setattr(_Handler, "do_POST", truncate)
+    stdin = io.StringIO(
+        '{"id":1,"method":"tools/call","params":{"name":"invoke_action",'
+        '"arguments":{"action":"send_group_msg","params":{"group_id":7,"message":"测试"}}}}\n'
+        '{"id":2,"method":"ping"}\n'
+    )
+    stdout = io.StringIO()
+    with FakeBridge() as bridge:
+        server.serve(make_config("write", bridge.url), stdin, stdout)
+    error, ping = map(json.loads, stdout.getvalue().splitlines())
+    assert error["id"] == 1 and error["result"]["isError"] is True
+    assert ping["id"] == 2 and ping["result"] == {}
+    assert calls == ["send_group_msg"]
 
 
 def test_unknown_action_never_reaches_the_bridge():

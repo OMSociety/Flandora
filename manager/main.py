@@ -37,11 +37,14 @@ def acquire_single_instance():
 
 def open_running_panel() -> None:
     """管理器已经在托盘里：桥接在跑就把面板叫出来，否则什么也不做。"""
-    _, web_port = paths.read_config_ports()
+    try:
+        web_port, address = paths.panel_address()
+    except (OSError, ValueError):
+        return
     if not bridge_mod.port_is_listening(web_port):
         return
     if paths.IS_WINDOWS:
-        os.startfile(f"http://127.0.0.1:{web_port}")  # noqa: S606
+        os.startfile(address)  # noqa: S606
 
 
 def main() -> int:

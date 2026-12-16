@@ -13,6 +13,7 @@
 
 import ctypes
 import os
+import re
 from ctypes import wintypes
 
 # 微信登录界面的窗口类名。未登录时微信只存在这个窗口，而它的标题同样是
@@ -22,12 +23,7 @@ LOGIN_WINDOW_CLASS = "mmui::LoginWindow"
 
 # 登录态判定按内容而非类名：掉线时登录布局承载在 mmui::MainWindow 里
 # （类名与已登录主窗口相同），只比类名会把登录界面当成主界面。
-LOGIN_TEXT_MARKERS = (
-    "login_layout",
-    "login_step_layout",
-    "请重新登录",
-    "为了你的账号安全",
-)
+LOGIN_LAYOUT_IDS = ("login_layout", "login_step_layout")
 CHAT_UI_MARKERS = ("通讯录", "聊天", "搜索")
 
 # 内容扫描的边界：够覆盖登录布局与聊天界面，且不会在异常窗口上失控。
@@ -36,6 +32,13 @@ SCAN_MAX_NODES = 500
 
 # 桌面对象的完整访问权（OpenDesktopW / CreateDesktopW 的第五个参数）
 DESKTOP_ALL_ACCESS = 0x000F01FF
+WECHAT_PROCESSES = ("weixin.exe", "wechat.exe")
+MAIN_WINDOW_TITLES = ("微信", "Weixin", "WeChat")
+MAIN_WINDOW_CLASS = re.compile(r"Qt[0-9]+QWindowIcon")
+_KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_KERNEL32.OpenProcess.restype = wintypes.HANDLE
+_USER32 = ctypes.WinDLL("user32", use_last_error=True)
+_USER32.OpenDesktopW.restype = wintypes.HANDLE
 
 
 def join_thread_to_desktop(desktop_name: str) -> bool:
@@ -61,114 +64,206 @@ def join_thread_to_desktop(desktop_name: str) -> bool:
         user32.CloseDesktop(hdesk)
 
 
-def _process_name(pid: int) -> str:
-    """按 PID 取进程可执行文件名（如 WeChat.exe）。"""
-    kernel32 = ctypes.windll.kernel32
-    h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not h:
-        return ""
+def _process_details(pid: int) -> tuple[str, float] | None:
+    """同一进程句柄取路径与创建时间，避免 PID 复用时拼接出两个实例的身份。"""
+    if not 0 < pid <= 0xFFFFFFFF:
+        raise OSError("无效的窗口进程 ID")
+    kernel = _KERNEL32
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:  # ERROR_INVALID_PARAMETER：PID 已不存在
+            return None
+        raise ctypes.WinError(error)
+    handle = wintypes.HANDLE(handle)
     try:
-        buf = ctypes.create_unicode_buffer(260)
-        size = wintypes.DWORD(260)
-        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-            return os.path.basename(buf.value)
-    except Exception:
-        pass
-    finally:
-        kernel32.CloseHandle(h)
-    return ""
-
-
-def _process_start_time(pid: int) -> float:
-    """进程启动时间（epoch 秒），失败返回 0。"""
-    kernel32 = ctypes.windll.kernel32
-    h = kernel32.OpenProcess(0x1000, False, pid)
-    if not h:
-        return 0
-    try:
-        ct, et, kt, ut = (
-            wintypes.FILETIME(),
-            wintypes.FILETIME(),
-            wintypes.FILETIME(),
-            wintypes.FILETIME(),
-        )
-        if kernel32.GetProcessTimes(
-            h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)
+        created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+        if not kernel.GetProcessTimes(
+            handle,
+            ctypes.byref(created),
+            ctypes.byref(exited),
+            ctypes.byref(kernel_time),
+            ctypes.byref(user_time),
         ):
-            # FILETIME: 100ns 间隔，自 1601-01-01
-            return ((ct.dwHighDateTime << 32) | ct.dwLowDateTime) / 1e7 - 11644473600
-    except Exception:
-        pass
+            raise ctypes.WinError(ctypes.get_last_error())
+        start = ((created.dwHighDateTime << 32) | created.dwLowDateTime) / 1e7 - 11644473600
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buf))
+        ok = kernel.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size))
+        error = ctypes.get_last_error()
+        code = wintypes.DWORD()
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if code.value != 259:  # STILL_ACTIVE
+            return None
+        if not ok:
+            raise ctypes.WinError(error)
+        if not os.path.basename(buf.value) or start <= 0:
+            raise OSError("无法核实进程身份")
+        return buf.value, start
     finally:
-        kernel32.CloseHandle(h)
-    return 0
+        kernel.CloseHandle(handle)
 
 
-def enum_wechat_windows(desktop_name: str = "") -> list[dict]:
-    """枚举所有疑似微信主窗口。
+def process_identity(pid: int) -> tuple[str, float] | None:
+    """返回小写进程名和创建时间；已退出返回 None，无法核实抛 OSError。"""
+    details = _process_details(pid)
+    if details is None:
+        return None
+    path, start = details
+    return os.path.basename(path).lower(), start
 
-    判定：顶层可见窗口，标题含「微信/WeChat」，且类名像 Qt 窗口或进程是
-    WeChat.exe/Weixin.exe（过滤浏览器标签页等同名窗口）。
 
-    `desktop_name` 非空时改在指定 Desktop 上枚举（隔离桌面模式）——那些窗口在
-    当前桌面的 `EnumWindows` 里根本不可见，必须走 `EnumDesktopWindows`。
-    """
-    user32 = ctypes.windll.user32
-    results = []
+def isolated_windows(desktop_name: str) -> list[dict]:
+    """取指定桌面的微信顶层窗，包括隐藏和无标题窗口；不返回不完整的快照。"""
+    if not desktop_name or "\0" in desktop_name:
+        raise OSError("未指定有效的隔离桌面")
+    user = _USER32
+    handle = user.OpenDesktopW(desktop_name, 0, False, 0x0001)  # DESKTOP_READOBJECTS
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    desktop = wintypes.HANDLE(handle)
+    handles = []
 
-    EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def collect(hwnd, _lparam):
+        handles.append(hwnd)
+        return True
 
-    def _cb(hwnd, _lparam):
-        try:
-            # 隔离桌面上的窗口不可见，不能按可见性过滤
-            if not desktop_name and not user32.IsWindowVisible(hwnd):
-                return True
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length == 0:
-                return True
-            tbuf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, tbuf, length + 1)
-            title = tbuf.value
-            if not any(kw in title for kw in ("微信", "WeChat")):
-                return True
-            cbuf = ctypes.create_unicode_buffer(256)
-            user32.GetClassNameW(hwnd, cbuf, 256)
-            class_name = cbuf.value
+    try:
+        # ctypes 回调内的异常不会传给调用方；在回调外读取属性并核验归属。
+        # 空桌面可能返回 FALSE 且不设置错误码，不能沿用其他 API 的错误码。
+        ctypes.set_last_error(0)
+        if not user.EnumDesktopWindows(desktop, collect, 0):
+            error = ctypes.get_last_error()
+            if error or handles:
+                raise ctypes.WinError(error)
+            return []
+        results = []
+        owners = {}
+        for hwnd in handles:
+            window = wintypes.HWND(hwnd)
+            cls = ctypes.create_unicode_buffer(256)
+            if not user.GetClassNameW(window, cls, len(cls)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            # 默认桌面还有大量无关的系统窗口，无法查询它们的进程不影响微信候选。
+            if (
+                desktop_name == "Default"
+                and not MAIN_WINDOW_CLASS.fullmatch(cls.value)
+                and cls.value
+                not in (
+                    LOGIN_WINDOW_CLASS,
+                    "mmui::MainWindow",
+                    "WeChatMainWndForPC",
+                    "WeChatLoginWndForPC",
+                )
+            ):
+                continue
             pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            proc = _process_name(pid.value)
-            # 过滤：Qt 窗口类名或微信进程名，避免误收浏览器标签页
-            if not (("QWindowIcon" in class_name) or proc.lower() in ("wechat.exe", "weixin.exe")):
-                return True
+            thread = user.GetWindowThreadProcessId(window, ctypes.byref(pid))
+            if not thread or not pid.value:
+                raise OSError("无法核实隔离桌面窗口归属")
+            if pid.value not in owners:
+                owners[pid.value] = _process_details(pid.value)
+            details = owners[pid.value]
+            if details is None:
+                raise OSError("枚举隔离桌面时窗口进程已退出")
+            path, start = details
+            process = os.path.basename(path).lower()
+            if process not in WECHAT_PROCESSES:
+                continue
+            ctypes.set_last_error(0)
+            length = user.GetWindowTextLengthW(window)
+            if not length and ctypes.get_last_error():
+                raise ctypes.WinError(ctypes.get_last_error())
+            title = ctypes.create_unicode_buffer(length + 2)
+            ctypes.set_last_error(0)
+            copied = user.GetWindowTextW(window, title, len(title))
+            if not copied and ctypes.get_last_error():
+                raise ctypes.WinError(ctypes.get_last_error())
+            if copied > length:
+                raise OSError("枚举隔离桌面时窗口标题已变化")
             rect = wintypes.RECT()
-            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            if not user.GetWindowRect(window, ctypes.byref(rect)):
+                raise ctypes.WinError(ctypes.get_last_error())
             results.append(
                 {
                     "hwnd": hwnd,
                     "pid": pid.value,
-                    "title": title,
-                    "class_name": class_name,
-                    "process": proc,
-                    "start_time": _process_start_time(pid.value),
-                    "iconic": bool(user32.IsIconic(hwnd)),
+                    "process": process,
+                    "start_time": start,
+                    "exe_path": path,
+                    "class_name": cls.value,
+                    "title": title.value,
                     "rect": [rect.left, rect.top, rect.right, rect.bottom],
+                    "visible": bool(user.IsWindowVisible(window)),
+                    "iconic": bool(user.IsIconic(window)),
                 }
             )
-        except Exception:
-            pass
-        return True
+            owner = wintypes.DWORD()
+            if (
+                user.GetWindowThreadProcessId(window, ctypes.byref(owner)) != thread
+                or owner.value != pid.value
+            ):
+                raise OSError("枚举隔离桌面时窗口归属已变化")
+        for pid, details in owners.items():
+            if _process_details(pid) != details:
+                raise OSError("枚举隔离桌面时进程身份已变化")
+        return results
+    finally:
+        user.CloseDesktop(desktop)
 
-    if desktop_name:
-        hdesk = user32.OpenDesktopW(desktop_name, 0, False, 0x000F01FF)
-        if not hdesk:
-            return results
-        try:
-            user32.EnumDesktopWindows(hdesk, EnumWindowsProc(_cb), 0)
-        finally:
-            user32.CloseDesktop(hdesk)
-    else:
-        user32.EnumWindows(EnumWindowsProc(_cb), 0)
-    return results
+
+def is_main_window(window: dict) -> bool:
+    return bool(
+        window["title"].strip() in MAIN_WINDOW_TITLES
+        and MAIN_WINDOW_CLASS.fullmatch(window["class_name"])
+    )
+
+
+def select_isolated(windows: list[dict]) -> tuple[dict | None, str, int]:
+    """返回唯一可操作的主窗、选择状态与主窗总数（包括隐藏和最小化）。"""
+    if not windows:
+        return None, "absent", 0
+    # 图片查看器与主窗口同进程同类名，不能用面积或枚举顺序消歧。
+    candidates = []
+    for window in windows:
+        if window["process"].lower() not in WECHAT_PROCESSES:
+            continue
+        if not window["hwnd"] or window["pid"] <= 0 or window["start_time"] <= 0:
+            return None, "unknown", 0
+        if is_main_window(window):
+            candidates.append(window)
+    count = len(candidates)
+    if not count:
+        return None, "unrecognized", 0
+    visible = [w for w in candidates if w["visible"]]
+    if not visible:
+        return None, "hidden", count
+    available = [w for w in visible if not w["iconic"]]
+    if not available:
+        return None, "minimized", count
+    if len(available) != 1:
+        return None, "ambiguous", count
+    selected = available[0]
+    left, top, right, bottom = selected["rect"]
+    if right <= left or bottom <= top:
+        return None, "unknown", count
+    return selected, "selected", count
+
+
+def default_wechat_windows() -> list[dict]:
+    """按桌面核实存活线索；隐藏、无标题窗口也可能占用单实例。"""
+    return [w for w in isolated_windows("Default") if w["process"] in WECHAT_PROCESSES]
+
+
+def enum_wechat_windows() -> list[dict]:
+    """默认桌面的可选主窗；不向面板暴露本地安装路径。"""
+    return [
+        {k: v for k, v in w.items() if k not in ("exe_path", "visible")}
+        for w in default_wechat_windows()
+        if w["visible"] and w["title"].strip() in MAIN_WINDOW_TITLES
+    ]
 
 
 def flash_window(hwnd: int, count: int = 5) -> bool:
@@ -239,13 +334,22 @@ def state_of(w) -> str:
                 return
             budget[0] -= 1
             try:
-                blob = f"{child.AutomationId or ''} {child.Name or ''}"
+                aid = child.AutomationId or ""
             except Exception:
-                blob = ""
-            if any(mk in blob for mk in LOGIN_TEXT_MARKERS):
+                aid = ""
+            # Name 包含消息、会话摘要与草稿。登录只认布局标识或登录窗口类，
+            # 不把相同的登录提示词当成脱离布局的证据。
+            try:
+                child_class = child.ClassName
+            except Exception:
+                child_class = ""
+            if aid in LOGIN_LAYOUT_IDS or child_class == LOGIN_WINDOW_CLASS:
                 found["login"] = True
                 return
             try:
+                kind = getattr(child, "ControlTypeName", "")
+                if kind in ("ListItemControl", "DocumentControl", "TextControl"):
+                    continue
                 if child.Name in CHAT_UI_MARKERS:
                     found["chat"] = True
             except Exception:

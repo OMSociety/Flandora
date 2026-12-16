@@ -144,6 +144,43 @@ def test_reset_keeps_disclaimer(accepted):
     assert st["current"] == wizard_mod.STEP_DBKEY
 
 
+@pytest.mark.parametrize(
+    ("payload", "accepted", "valid"),
+    [
+        ([], False, False),
+        (None, False, False),
+        ({}, False, False),
+        ({"disclaimer_accepted": None}, False, False),
+        ({"disclaimer_accepted": "yes"}, False, False),
+        ({"disclaimer_accepted": 1}, False, False),
+        ({"disclaimer_accepted": False}, False, True),
+        ({"disclaimer_accepted": True}, True, True),
+    ],
+)
+def test_first_status_load_tolerates_progress_shape_and_field_types(
+    tmp_path, monkeypatch, caplog, payload, accepted, valid
+):
+    from flandora.webui.api.wizard import api_wizard_status
+
+    (tmp_path / wizard_mod.DISCLAIMER_FILE).write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(wizard_mod, "_wizard", None)
+    monkeypatch.setattr(wizard_mod.Wizard, "_restore_key_steps", lambda self: None)
+    monkeypatch.setattr(wizard_mod.Wizard, "dbkey_status", lambda self: {})
+    monkeypatch.setattr(wizard_mod.Wizard, "imagekey_status", lambda self: {})
+    with config.temporary(str(tmp_path / "config.json")):
+        response = api_wizard_status()
+
+    assert response["ok"] is True
+    assert response["disclaimer_accepted"] is accepted
+    expected = wizard_mod.STEP_DBKEY if accepted else wizard_mod.STEP_DISCLAIMER
+    assert response["current"] == expected
+    if valid:
+        assert "格式无效" not in response["steps"][wizard_mod.STEP_DISCLAIMER]["message"]
+    else:
+        assert "重新确认" in response["steps"][wizard_mod.STEP_DISCLAIMER]["message"]
+        assert "重新确认" in caplog.text
+
+
 # ===== 取钥器的命令行与落点 =====
 
 

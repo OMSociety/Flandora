@@ -7,14 +7,10 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-
-DEFAULT_OB_PORT = 7999
-DEFAULT_WEB_PORT = 4950
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -31,9 +27,23 @@ def install_dir() -> Path:
 
 
 BRIDGE_DIR = install_dir()
-DATA_DIR = BRIDGE_DIR / "data"
+
+
+def ensure_bridge_importable() -> None:
+    """源码形态下 flandora/ 和 manager/ 同级；冻结形态直接用包内模块。"""
+    root = str(BRIDGE_DIR)
+    if not getattr(sys, "frozen", False) and root not in sys.path:
+        sys.path.insert(0, root)
+
+
+ensure_bridge_importable()
+from flandora.config import ConfigStore, fields, paths  # noqa: E402
+
+CONFIG_FILE = Path(paths.find_config_path())
+DATA_DIR = CONFIG_FILE.parent
 BRIDGE_LOG = DATA_DIR / "flandora.log"
-CONFIG_FILE = DATA_DIR / "config.json"
+DEFAULT_OB_PORT = fields.default_of("ob_server_port")
+DEFAULT_WEB_PORT = fields.default_of("web_port")
 
 
 def bridge_exe() -> Path:
@@ -48,29 +58,32 @@ def bridge_main() -> Path:
     return exe if exe.exists() else (BRIDGE_DIR / "run_bridge.py")
 
 
-def _port_from(raw: dict, key: str, fallback: int) -> int:
-    value = raw.get(key)
-    if isinstance(value, bool) or not isinstance(value, int):
-        return fallback
-    return value if 1 <= value <= 65535 else fallback
+def _read_network(config_file: Path) -> tuple[int, int, bool]:
+    """一份只读快照；仅校验管理器用到的字段，不初始化 OneBot 网络。"""
+    raw = ConfigStore(str(config_file), generate=False).read_raw()
+
+    def value(key: str):
+        return fields.clean_field(key, raw.get(key, fields.default_of(key))).value
+
+    return value("ob_server_port"), value("web_port"), value("webui_tls")
 
 
-def read_config_ports() -> tuple[int, int]:
-    """读桥接的 data/config.json，返回 (OneBot 端口, 面板端口)。
-
-    文件不存在、不是 JSON、值不合法都退回默认值：校验归桥接自己
-    （flandora/config/fields.py），管理器只按同一份文件走。
-    """
+def read_config_ports(config_file: Path | None = None) -> tuple[int, int]:
+    """管理器启动探测容许配置损坏；显式指定载荷的验收调用需报告读盘错误。"""
     try:
-        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001  —— 读不到就按默认端口
+        ob, web, _ = _read_network(config_file or CONFIG_FILE)
+    except (OSError, ValueError):
+        if config_file is not None:
+            raise
         return DEFAULT_OB_PORT, DEFAULT_WEB_PORT
-    if not isinstance(raw, dict):
-        return DEFAULT_OB_PORT, DEFAULT_WEB_PORT
-    return (
-        _port_from(raw, "ob_server_port", DEFAULT_OB_PORT),
-        _port_from(raw, "web_port", DEFAULT_WEB_PORT),
-    )
+    return ob, web
+
+
+def panel_address() -> tuple[int, str]:
+    """端口和协议来自同一次读取；读不到配置时不能猜测使用 HTTP。"""
+    _, port, tls = _read_network(CONFIG_FILE)
+    scheme = "https" if tls else "http"
+    return port, f"{scheme}://127.0.0.1:{port}"
 
 
 def python_for_scripts() -> Path:
@@ -84,14 +97,3 @@ def python_for_scripts() -> Path:
         if windowed.exists():
             return windowed
     return exe
-
-
-def ensure_bridge_importable() -> None:
-    """把安装根放进 sys.path，让管理器用得上 ``flandora`` 包里的模块。
-
-    源码形态下 ``flandora/`` 与 ``manager/`` 是兄弟目录，不放进来就 import 不到；
-    打包形态下 PyInstaller 已经把包收进 exe，这一步是空操作。
-    """
-    root = str(BRIDGE_DIR)
-    if root not in sys.path:
-        sys.path.insert(0, root)

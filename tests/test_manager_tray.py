@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import types
 from pathlib import Path
@@ -52,9 +53,6 @@ class _FakeProcess:
     def is_running(self) -> bool:
         return self.running
 
-    def refresh_ports(self):
-        return 7999, 4950
-
     def start(self):
         self.starts += 1
         self.running = True
@@ -71,8 +69,10 @@ class _FakeProcess:
 
 
 @pytest.fixture()
-def icon(monkeypatch):
+def icon(monkeypatch, tmp_path):
     monkeypatch.setattr(tray_mod.pystray, "Icon", _FakeIcon)
+    monkeypatch.setattr(tray_mod, "enable_dark_menus", lambda: False)
+    monkeypatch.setattr(tray_mod.paths, "CONFIG_FILE", tmp_path / "config.json")
     return _FakeIcon
 
 
@@ -115,20 +115,48 @@ def test_open_panel_when_stopped_says_why(icon, monkeypatch):
     assert any("没有在跑" in message for _title, message in tray._icon.notifications)
 
 
-def test_open_panel_opens_the_configured_port(icon, monkeypatch):
+@pytest.mark.parametrize(
+    "tls,port,scheme",
+    [
+        (False, 5001, "http"),
+        (True, 5002, "https"),
+        ("on", "5003", "https"),
+        ("false", "5004", "http"),
+    ],
+)
+def test_both_launchers_open_the_configured_panel(icon, monkeypatch, tls, port, scheme):
+    tray_mod.paths.CONFIG_FILE.write_text(
+        json.dumps({"web_port": port, "webui_tls": tls}), encoding="utf-8"
+    )
     opened = []
     monkeypatch.setattr(tray_mod.os, "startfile", lambda url: opened.append(url))
-    monkeypatch.setattr(tray_mod.bridge_mod, "port_is_listening", lambda _port: True)
+    checked = []
+    monkeypatch.setattr(
+        tray_mod.bridge_mod, "port_is_listening", lambda p: checked.append(p) or True
+    )
     monkeypatch.setattr(tray_mod.paths, "IS_WINDOWS", True)
     tray = tray_mod.ManagerTray(_FakeProcess(True))
     tray._open_panel()
-    assert opened == ["http://127.0.0.1:4950"]
+    manager_main.open_running_panel()
+    assert checked == [int(port)] * 2
+    assert opened == [f"{scheme}://127.0.0.1:{port}"] * 2
 
 
-def test_second_launch_does_not_pass_extraction_directory_to_browser(monkeypatch):
+def test_broken_config_does_not_open_a_guessed_address(icon, monkeypatch):
+    tray_mod.paths.CONFIG_FILE.write_text("{", encoding="utf-8")
+    monkeypatch.setattr(tray_mod.os, "startfile", lambda url: pytest.fail(url))
+    monkeypatch.setattr(
+        tray_mod.bridge_mod, "port_is_listening", lambda port: pytest.fail(str(port))
+    )
+    tray = tray_mod.ManagerTray(_FakeProcess(True))
+    tray._open_panel()
+    manager_main.open_running_panel()
+    assert "无法读取面板地址" in tray._icon.notifications[0][1]
+
+
+def test_second_launch_does_not_pass_extraction_directory_to_browser(icon, monkeypatch):
     """重复启动时管理器立即退出，浏览器不能继承随之失效的解包环境。"""
     monkeypatch.setattr(manager_main, "acquire_single_instance", lambda: (None, True))
-    monkeypatch.setattr(manager_main.paths, "read_config_ports", lambda: (7999, 4950))
     monkeypatch.setattr(manager_main.paths, "IS_WINDOWS", True)
     monkeypatch.setattr(manager_main.bridge_mod, "port_is_listening", lambda _port: True)
     monkeypatch.setattr(sys, "frozen", True, raising=False)
@@ -161,6 +189,15 @@ def test_quit_stops_the_bridge_before_dropping_the_icon(icon):
     tray._quit()
     assert process.stops == 1
     assert tray._icon.stopped is True
+
+
+def test_quit_keeps_icon_and_notifies_when_bridge_cannot_stop(icon, monkeypatch):
+    process = _FakeProcess(True)
+    monkeypatch.setattr(process, "stop", lambda: (False, "停止未确认"))
+    tray = tray_mod.ManagerTray(process)
+    tray._quit()
+    assert not tray._icon.stopped and _items(tray)["停止桥接"].enabled
+    assert tray._icon.notifications == [("Flandora 管理器", "停止未确认")]
 
 
 def test_launch_starts_the_bridge_and_refreshes_the_menu(icon):

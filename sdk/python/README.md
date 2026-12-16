@@ -12,23 +12,28 @@ python -m pip install -e sdk\python
 | 客户端 | 走什么 | 适合 |
 | --- | --- | --- |
 | `FlandoraHttp` | `ob_networks` 里的 `http_server` | 一问一答的脚本、定时任务 |
-| `FlandoraWS` | `ws_server`（正向）或机器人框架的地址（反向） | 要收事件的常驻程序 |
-| `AsyncFlandoraWS` | 同上，asyncio 版 | asyncio 框架、并发调用 |
+| `FlandoraWS` | 主动连接桥接监听的 `ws_server`（正向） | 要收事件的常驻程序、多线程调用 |
+| `AsyncFlandoraWS` | 主动连接 `ws_server`，asyncio 版 | 同一事件循环内并发调用 |
+
+反向 WebSocket 由机器人框架监听，桥接通过 [`ws_client` 入口](../../docs/config.md#网络入口)主动连接它。SDK 不提供反向监听服务。
 
 ```python
 from flandora_sdk import FlandoraWS, MessageChain
 
 client = FlandoraWS("ws://127.0.0.1:7999", token="")
-print(client.get_login_info())  # {'user_id': 123456, 'nickname': '...'}
 
 
 @client.on("message")
 def handle(event):
     if event["message_type"] == "group" and event.get("is_mentioned"):
-        client.send_group_msg(event["group_id"], MessageChain().at(event["user_id"]).text(" 收到"))
+        result = client.send_group_msg(event["group_id"], MessageChain().at(event["user_id"]).text(" 收到"))
+        if result.get("failed_segments"):
+            print("请核对会话：", result["failed_details"])
 
 
-client.run_forever()
+with client:
+    print(client.get_login_info())
+    client.run_forever()
 ```
 
 HTTP 版本：
@@ -57,6 +62,12 @@ async def main():
 
 asyncio.run(main())
 ```
+
+两个 WebSocket 客户端都在第一次调用动作或运行 `run_forever()` 时开始接收。建议先注册回调。每条连接按 `echo` 分发响应；并发调用、回调里再次调用动作和 `run_forever()` 可以共用这条连接。超时或取消后迟到的响应会被丢弃，不会当成事件。
+
+同一连接的事件按顺序执行回调，同步版用独立线程，异步版用独立任务。动作返回时，先前的回调不一定已结束。回调抛出的普通异常记入日志；耗时工作请移出回调，尤其不要阻塞 asyncio 事件循环。
+
+`run_forever()` 遇到正常关闭会返回，异常断线则抛 `TransportError`。同步版设置 `reconnect=True` 后，`run_forever()` 遇到对端关闭或拨号失败会每隔 `reconnect_interval` 秒重试连接，直到 `close()`；它不会重发动作。希望首次拨号也参与重试时，请直接调用 `run_forever()`，不要先用 `with` 或 `connect()` 拨号。
 
 ## 查询会话与历史
 
@@ -93,14 +104,17 @@ with FlandoraHttp("http://127.0.0.1:5700/") as client:
 from flandora_sdk import ApiError, TransportError
 
 try:
-    client.send_group_msg(123456, "hi")
-except ApiError as e:  # 桥接回了一段失败响应：动作没实现、参数不对、群名没映射……
-    print(e.retcode, e.message)  # 1404 未实现 / 1405 未知动作 / 1406 查不到
-except TransportError as e:  # 连不上、超时、连接被关
-    print("稍后重试", e)
+    result = client.send_group_msg(123456, "hi")
+except ApiError as e:
+    print("桥接报告失败，请核对会话：", e.retcode, e.message)
+except TransportError as e:
+    print("发送结果不明，请先核对会话，不要直接重发：", e)
+else:
+    if result.get("failed_segments"):
+        print("部分消息段未获确认或被跳过，请核对会话：", result["failed_details"])
 ```
 
-分界线只有一条：**服务端连得上但动作失败是 `ApiError`，连不上或断了是 `TransportError`**。
+`ApiError` 表示桥接明确返回动作失败，可检查 `retcode` 和 `message`。`TransportError` 表示连接失败、超时、断线或响应格式异常（例如 `retcode` 不是有效整数）。只读查询可在恢复连接后按需重试。发送超时不代表未执行；多段消息即使返回成功也可能有部分失败，先核对目标会话和失败明细，再决定是否补发个别段。
 
 ## 消息段
 
@@ -108,7 +122,7 @@ except TransportError as e:  # 连不上、超时、连接被关
 `MessageChain` 把它们串起来，`str(chain)` 就是 CQ 码。反过来 `from_cq("[CQ:at,qq=42] 在吗")` 得到段数组。
 转义规则与服务端一致（`&` `[` `]` `,` 四个字符），往返不丢内容。
 
-`client.send_*` 接受三种形态：段数组、`MessageChain`、CQ 字符串。字符串里没有 `[CQ:` 就整条当文本。
+`send_private_msg`、`send_group_msg` 和 `send_msg` 接受段数组、`MessageChain`、CQ 字符串。需要原样发送字符串时传 `auto_escape=True`，例如 `client.send_private_msg(123456, "[CQ:at,qq=42] &amp;", auto_escape=True)` 不会触发提及或解码实体。段数组与 `MessageChain` 仍按结构化消息处理。
 
 ## 批量发群
 
@@ -118,15 +132,20 @@ from flandora_sdk import FlandoraHttp, send_group_broadcast
 with FlandoraHttp("http://127.0.0.1:5700/") as client:
     results = send_group_broadcast(client, [111, 222, 333], "维护通知：今晚 23:00 重启", delay=1.0)
     for group_id, outcome in results:
-        print(group_id, "发送失败或未确认" if isinstance(outcome, Exception) else "客户端已发送")
+        if isinstance(outcome, Exception):
+            print(group_id, "发送失败或未确认，请核对会话", outcome)
+        elif outcome.get("failed_segments"):
+            print(group_id, "请核对会话", outcome["failed_details"])
+        else:
+            print(group_id, "客户端已发送")
 ```
 
-单个群失败（比如群名还没映射）只会落在那一条结果里，不影响后面的群。
+`send_group_broadcast` 只支持 `FlandoraHttp` 和 `FlandoraWS`；传入 `AsyncFlandoraWS` 会在发送前抛 `TypeError`，请改为逐群 `await client.send_group_msg(...)`。单个群失败只会落在那一条结果里，不影响后面的群。
 
 ## 动作目录
 
 `flandora_sdk.list_actions()` 返回动作目录（含未实现的，带 `wip` 说明原因），
-`implemented_actions()` 只留已接通的。这份快照由 `tools/gen_sdk_catalog.py` 从
+`implemented_actions()` 只留已接通的。修改返回值不会影响后续查询。这份快照由 `tools/gen_sdk_catalog.py` 从
 `flandora/action_catalog.py` 生成，`tests/test_sdk_catalog.py` 会核对它没过期。
 
 ## 已知边界

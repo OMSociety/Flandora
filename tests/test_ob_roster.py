@@ -166,7 +166,7 @@ def test_group_list_returns_member_counts(tmp_path, monkeypatch, isolated_ids):
     rows = {ob_ids.handle_of(g["group_id"]): g for g in resp["data"]}
     assert rows["111@chatroom"]["group_name"] == "测试群"
     assert rows["111@chatroom"]["member_count"] == 3
-    assert rows["111@chatroom"]["max_member_count"] == 3
+    assert rows["111@chatroom"]["max_member_count"] == 0
 
 
 def test_group_info_and_member_info(tmp_path, monkeypatch, isolated_ids):
@@ -177,6 +177,7 @@ def test_group_info_and_member_info(tmp_path, monkeypatch, isolated_ids):
     assert info["status"] == "ok"
     assert info["data"]["group_name"] == "测试群"
     assert info["data"]["member_count"] == 3
+    assert info["data"]["max_member_count"] == 0
     assert info["data"]["announcement"] == "今晚八点开会"
 
     uid = ob_ids.contact_id("wxid_zhangsan")

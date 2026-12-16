@@ -1,7 +1,7 @@
 # AGENTS.md — Flandora Agent 宪法
 
 适用范围：本仓库全部目录；子目录另有 AGENTS.md 时，以更接近改动点的那份为准。
-最后更新：2026-12-15
+最后更新：2026-12-16
 
 ## 项目概览
 
@@ -56,7 +56,7 @@
 | 依赖漏洞扫描 | `$env:PYTHONUTF8=1; python -m pip_audit -r flandora/requirements.txt`（清单带中文注释，Windows 代码页下不设 UTF-8 会解码失败） |
 | 起桥接（源码） | `python run_bridge.py` |
 | 起管理器（源码，托盘） | `python manager/main.py` |
-| 装前端依赖 | `cd webui-frontend; npm install` |
+| 首次准备前端 | `Push-Location webui-frontend; npm ci; npx playwright install chromium; Pop-Location` |
 | 跑前端测试 | `cd webui-frontend; npm test`（Playwright 自动在 4175 起 vite，无需手工起服务） |
 | 构建前端 | `cd webui-frontend; npm run build`（产物写入 `flandora/webui/dist`） |
 | 打包前校验 | `python build.py --check`（版本号、载荷目录、`--add-data`、前端产物、安装脚本清单） |
@@ -133,17 +133,17 @@ run_bridge.py -> flandora.main
 ## 数据流
 
 `wx_source` 轮询微信本地库（`wlog` 增量）→ `wx_store` 只读查询配合 `wx_crypto` 解密 → `bridge_core`
-组装 OneBot 事件（群消息带 `is_mentioned`；撤回与拍一拍先摘成 `notice`，不进消息流）→ `ob_protocol` 整形 → `ob_network` 按入口推给已连接的客户端，其中每条连接建立时推 `lifecycle(connect)`、停止时推 `disable`，心跳按 `ob_heartbeat_seconds` 定时推；
+组装 OneBot 事件（群消息带 `is_mentioned`；撤回与拍一拍先摘成 `notice`，不进消息流）→ `ob_protocol` 整形 → `ob_network` 按入口推给已连接的客户端。可接收事件的 WS 连接建立时逐条推 `lifecycle(connect)`，停止时向事件接收端推 `disable`，心跳按 `ob_heartbeat_seconds` 定时推。
 发送方向由 `senders` 选出的 `uia_sender` 准备文字、群提及、图片或文件，复核目标会话和草稿后，向微信窗口中的唯一「发送」按钮投递一次点击。只有目标输入框已空且有本次发送的证据时才判为成功；结果不明不重发。见[发送控件与隔离桌面](docs/known-limits-desktop.md#正文输入与发送确认)。
 
 启停方向：`main.start_bridge()` 先 `OneBotServer.start()` 再起桥接线程，`stop_bridge()` 先
 `LIFECYCLE.begin_stop()` 让收件循环退出（最多等 5 秒）再 `OneBotServer.stop()` 释放端口，最后
-`LIFECYCLE.mark_stopped()`。暂停（`LIFECYCLE.pause()`）只把心跳与状态回报切成「已暂停/离线」，
+确认两者退出后才 `LIFECYCLE.mark_stopped()`。超时保留 STOPPING，不能启动并行的下一轮。暂停（`LIFECYCLE.pause()`）只把心跳与状态回报切成「已暂停/离线」，
 收件与推送照常。
 
 管理器停桥接走两步：`manager/bridge.py` 先把 `Global\Flandora_Stop` 事件置位，桥接侧
 `flandora/stop_request.py` 的守候线程接住后依次 `stop_bridge()`、关隔离桌面上的微信、
-`webui.app.request_shutdown()`，让 uvicorn 自己收尾退出；等满 10 秒还没退，管理器才强杀进程。
+`webui.app.request_shutdown()`，随后刷新日志并退出进程。通知失败或等待 10 秒仍未退出时管理器尝试强制停止；未确认停止时保留托盘，不继续重启。
 
 ## 修改契约
 
@@ -210,8 +210,8 @@ run_bridge.py -> flandora.main
 4. `python tools/check_test_collection.py`（每个 `tests/test_*.py` 都要被 pytest 收到用例）
 5. `python tools/gen_config_example.py --check`（配置示例与字段说明一致）
 6. `python tools/sync_version.py --check`（版本号只在 `flandora/__init__.py` 写一次）
-7. `python build.py --check`（改了打包、安装器或前端产物时必跑）
-8. 改了 `webui-frontend/` 时追加：`cd webui-frontend; npm test` 与 `npm run build`
+7. 首次检出或改了 `webui-frontend/` 时：`Push-Location webui-frontend; npm test; npm run build; Pop-Location`，分别确认测试与构建成功
+8. `python build.py --check`（改了打包、安装器或前端产物时必跑；前端产物缺失或比源码旧时先构建）
 9. 涉及桌面、发送、取钥或更新链路的改动，按 [docs/smoke-test.md](./docs/smoke-test.md) 在真机上走一遍
 
 `.github/workflows/ci.yml` 在 push 到 `main` 与 PR 上跑同一组命令，另加 `package` job（真跑 `build.py`

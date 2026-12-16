@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import sys
 import time
 
@@ -185,20 +186,23 @@ def test_message_ids_reject_bad_input(tmp_path):
         ids.close()
 
 
-def test_outgoing_ids_bind_to_server_ids_in_order(tmp_path):
-    """自己发出的号按发出顺序绑到服务端号：客户端引用机器人消息时靠它回查。"""
+def test_outgoing_ids_bind_by_unique_text_not_order(tmp_path):
+    """回读顺序与发送顺序不必相同，同文多候选不得按先后分配。"""
     ids = MessageIds(str(tmp_path / "msg.db"))
     try:
         now = time.time()
-        first = ids.allocate("wxid_bob")
-        second = ids.allocate("wxid_bob")
-        assert ids.bind_pending_outgoing("wxid_bob", "srv-1", now) == first
-        assert ids.bind_pending_outgoing("wxid_bob", "srv-2", now) == second
+        first = ids.allocate("wxid_bob", text="甲")
+        second = ids.allocate("wxid_bob", text="乙")
+        assert ids.bind_pending_outgoing("wxid_bob", "srv-2", now) is None
+        assert ids.bind_pending_outgoing("wxid_bob", "srv-2", now, text="乙") == second
+        assert ids.bind_pending_outgoing("wxid_bob", "srv-1", now, text="甲") == first
         assert ids.message_by_server("srv-1") == first
         assert ids.message_by_server("srv-2") == second
-        # 两个号都绑完了，没得绑返回 None；别的会话不会捡走这条
-        assert ids.bind_pending_outgoing("wxid_bob", "srv-3", now) is None
-        assert ids.bind_pending_outgoing("wxid_alice", "srv-1", now) is None
+        assert ids.bind_pending_outgoing("wxid_bob", "srv-3", now, text="乙") is None
+        assert ids.bind_pending_outgoing("wxid_alice", "srv-1", now, text="甲") is None
+        ids.allocate("wxid_bob", text="同文")
+        ids.allocate("wxid_bob", text="同文")
+        assert ids.bind_pending_outgoing("wxid_bob", "srv-4", now, text="同文") is None
     finally:
         ids.close()
 
@@ -207,12 +211,15 @@ def test_stale_or_foreign_ids_are_not_bound(tmp_path):
     """隔得太远的、收件消息的号、坏参数，都不吃绑定。"""
     ids = MessageIds(str(tmp_path / "msg.db"))
     try:
-        stale = ids.allocate("wxid_bob")
+        stale = ids.allocate("wxid_bob", text="甲")
         # 本地库回读到的这条与发出时刻差了整整一天：不认领，免得绑到别的消息身上
-        assert ids.bind_pending_outgoing("wxid_bob", "srv-late", time.time() - 86400) is None
+        assert (
+            ids.bind_pending_outgoing("wxid_bob", "srv-late", time.time() - 86400, text="甲")
+            is None
+        )
         assert ids.lookup(stale)["server_id"] == ""
         # 刚刚发出的那条还在，按它自己的时刻就绑得上
-        assert ids.bind_pending_outgoing("wxid_bob", "srv-now", time.time()) == stale
+        assert ids.bind_pending_outgoing("wxid_bob", "srv-now", time.time(), text="甲") == stale
 
         incoming = ids.ensure("wxid_bob", 9, server_id="srv-in", outgoing=False)
         assert ids.bind_pending_outgoing("wxid_bob", "srv-x", time.time()) is None
@@ -227,6 +234,130 @@ def test_stale_or_foreign_ids_are_not_bound(tmp_path):
 
 def test_module_level_bind_takes_the_send_time(isolated_ids):
     """桥接按位置传发出时刻：模块级包装的参数要与 MessageIds 同名同序。"""
-    mid = isolated_ids.allocate_message_id("wxid_bob")
-    assert isolated_ids.bind_pending_outgoing("wxid_bob", "srv-1", time.time()) == mid
+    mid = isolated_ids.allocate_message_id("wxid_bob", text="你好")
+    assert isolated_ids.bind_pending_outgoing("wxid_bob", "srv-1", time.time(), text="你好") == mid
     assert isolated_ids.message_by_server("srv-1") == mid
+
+
+def test_legacy_rows_and_old_history_cursors_survive_reopen(tmp_path):
+    path = str(tmp_path / "legacy.db")
+    now = time.time()
+    legacy = [(1, "room", None, "", 1, now), (2, "room", None, "old", 1, now)]
+    db = sqlite3.connect(path)
+    try:
+        with db:
+            db.execute(
+                "CREATE TABLE msg_ids (message_id INTEGER PRIMARY KEY AUTOINCREMENT, talker TEXT, local_id INTEGER, server_id TEXT, outgoing INTEGER, created REAL)"
+            )
+            db.executemany("INSERT INTO msg_ids VALUES (?, ?, ?, ?, ?, ?)", legacy)
+        ids = MessageIds(path)
+        try:
+            assert ids.bind_pending_outgoing("room", "new", now, text="甲") is None
+            assert ids.message_by_server("old") == 2
+            original = ids.ensure("room", 31, outgoing=True, history=True, server_id="new")
+            sent = ids.allocate("room", text="甲")
+        finally:
+            ids.close()
+        ids = MessageIds(path)
+        try:
+            assert ids.bind_pending_outgoing("room", "new", now, text="甲") == sent
+            assert ids.ensure("room", 31, outgoing=True, history=True, server_id="new") == sent
+        finally:
+            ids.close()
+        ids = MessageIds(path)
+        try:
+            assert ids.lookup(original)["local_id"] == ids.lookup(sent)["local_id"] == 31
+            assert ids.ensure("room", 31, history=True) == sent
+            assert ids.message_by_server("new", talker="another") is None
+            assert (
+                db.execute(
+                    "SELECT * FROM msg_ids WHERE message_id <= 2 ORDER BY message_id"
+                ).fetchall()
+                == legacy
+            )
+        finally:
+            ids.close()
+    finally:
+        db.close()
+
+
+def test_early_readback_requires_one_confirmed_action_and_one_server_id(isolated_ids):
+    ids = isolated_ids.message_ids()
+    now = time.time()
+    prior = ids.allocate("room", text="未确认")
+    with ids.sending("room", ["未确认"]):
+        assert ids.bind_pending_outgoing("room", "new", now, text="未确认") is None
+    assert ids.lookup(prior)["server_id"] == ""
+    with ids.sending("room", ["相同"]) as confirmed:
+        for server in ("s1", "s2"):
+            assert ids.bind_pending_outgoing("room", server, now, text="相同") is None
+        mid = ids.allocate("room", text="相同")
+        confirmed.add(mid)
+    assert ids.lookup(mid)["server_id"] == ""
+    assert ids.bind_pending_outgoing("room", "s1", now, text="相同") is None
+
+
+def test_repeated_readback_of_bound_send_does_not_poison_new_window(tmp_path):
+    path = str(tmp_path / "bound.db")
+    ids = MessageIds(path)
+    now = time.time()
+    try:
+        first = ids.allocate("room", text="同文")
+        assert ids.bind_pending_outgoing("room", "s1", now, text="同文") == first
+    finally:
+        ids.close()
+    ids = MessageIds(path)
+    try:
+        with ids.sending("room", ["同文"]) as confirmed:
+            for server in ("s1", "s2", "s2"):
+                assert ids.bind_pending_outgoing("room", server, now, text="同文") is None
+            second = ids.allocate("room", text="同文")
+            confirmed.add(second)
+        assert ids.message_by_server("s1") == first
+        assert ids.message_by_server("s2") == second
+    finally:
+        ids.close()
+
+
+@pytest.mark.parametrize("earlier", [True, False])
+def test_unconfirmed_text_excludes_replay_across_reopen(tmp_path, earlier):
+    path = str(tmp_path / "uncertain.db")
+    ids = MessageIds(path)
+    now = time.time()
+    try:
+        if earlier:
+            sent = ids.allocate("room", text="同文")
+        with ids.sending("room", ["同文"]):
+            assert ids.bind_pending_outgoing("room", "uncertain", now, text="同文") is None
+        if not earlier:
+            sent = ids.allocate("room", text="同文")
+    finally:
+        ids.close()
+    ids = MessageIds(path)
+    try:
+        assert ids.bind_pending_outgoing("room", "uncertain", now, text="同文") is None
+        assert ids.lookup(sent)["server_id"] == ""
+        other = ids.allocate("other", text="同文")
+        assert ids.bind_pending_outgoing("other", "different", now, text="同文") == other
+    finally:
+        ids.close()
+
+
+def test_overlapping_text_attempts_only_exclude_matching_time_and_body(isolated_ids, monkeypatch):
+    ids = isolated_ids.message_ids()
+    start = time.time()
+    with ids.sending("room", ["同文", "另一条"]) as outer:
+        with ids.sending("room", ["同文"]):
+            assert ids.bind_pending_outgoing("room", "early", start, text="同文") is None
+        other = ids.allocate("room", text="另一条")
+        outer.update([ids.allocate("room", text="同文"), other])
+    assert ids.bind_pending_outgoing("room", "early", start, text="同文") is None
+    assert ids.bind_pending_outgoing("room", "different", start, text="另一条") == other
+
+    later = start + 300
+    monkeypatch.setattr(isolated_ids.time, "time", lambda: later)
+    with ids.sending("room", ["同文"]) as confirmed:
+        fresh = ids.allocate("room", text="同文")
+        confirmed.add(fresh)
+    assert ids.bind_pending_outgoing("room", "late", later, text="同文") == fresh
+    assert ids.bind_pending_outgoing("room", "early", start, text="同文") is None

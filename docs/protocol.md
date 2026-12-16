@@ -42,7 +42,13 @@
 
 名册类查询读的是微信本地库：好友列表只列好友，群成员带 `owner` / `member` 角色。本地库没有的字段（性别、年龄、入群时间、群容量）如实回 `unknown` / `0`。`get_group_info(group_id)` 的 `announcement` 是本机同步到的当前群公告，取不到公告正文时为空字符串；`get_group_list` 不带此字段。
 
-`get_msg` 取的是 Flandora 存档过的消息——每条上报的事件、以及机器人自己发出去的消息，都在 `data/messages.db` 里留了副本，客户端可以用收到的 `message_id` 回查原文。存档不自动清理：`message_id` 是撤回、引用与取原文的长期凭据，静默回收会让老客户端的引用指向不存在的消息。
+`get_msg` 按 `message_id` 查询桥接存档。存档不自动清理；如果存档写入失败或已被手动清理，消息号仍可能有效，但查不到原文。不要据此重发。
+
+一次发送请求可能在微信中形成多条消息。编号按实际确认的发送动作分配，不按输入段数分配：
+
+- 只有一条获确认时，返回这条的 `message_id`。
+- 多条获确认时，`message_id` 回查整次已确认的内容，另有 `message_ids` 按发送顺序列出各条的编号。例如响应的 `data` 为 `{"message_id":43,"message_ids":[41,42]}` 时，查 `43` 可看整次结果，查 `41` 只看第一条。已发媒体在存档中以 `[图片]` 等文字表示，不能据此取回媒体文件。
+- 部分成功时，失败、跳过或未获确认的段不占编号。请检查 `failed_segments` 和 `failed_details`，不要重放整个请求。
 
 ### 会话与历史查询
 
@@ -90,7 +96,7 @@
 | `at` | 群内支持 | 走成员选择弹层：输入 `@`、按昵称筛选、点中唯一匹配项；弹层或草稿无法核实时取消发送，保留未核实的草稿。`@全体成员` 直接拒绝（桌面端没有这个入口） |
 | `image` | 支持 | `base64://`，或只给文件名由桥接到 `client_attachments`（含其 `wechat_images` 子目录）里找；带路径分隔符的值先收窄成文件名，绝对路径不接受 |
 | `face` | 支持 | 有 `file` 当图片发；只有 QQ 表情 id 时映射成微信文本表情（`[微笑]` 等） |
-| `record` | 降级 | 以 mp3 文件发送（对方收到文件卡片，双击可播放） |
+| `record` | 降级 | 以文件卡片发送，不转码。内联数据仅接受可识别的 MP3 或 PCM WAV；本机文件保留原格式 |
 | `video` | 降级 | 以文件形式发送，呈现形态由微信客户端按扩展名决定 |
 | `file` | 支持 | 本机路径、`file://` URI 或 `base64://` 内联（`name` 决定卡片上的文件名）；光给文件名时到 `client_attachments` 里找。`http(s)` URL 不下载，如实回失败 |
 | `share`、`json` | 降级 | 微信桌面端发不出卡片，取其中的标题与链接以文本发送；没有链接的段计入 `failed_segments` |
@@ -110,7 +116,7 @@
 
 跨机部署（客户端与桥接分处两台机器）时，媒体段里的 `file` 只是本机路径，取件看 `url`：地址的主机取自 `web_public_host`（留空按 `web_bind_host` 推断，回环绑定回落 `127.0.0.1`），协议取 `webui_tls` 的设置，`web_bind_host` 要改成 `0.0.0.0` 才对外可达。地址只服务这次登记过的文件，令牌不可猜也不可枚举；文件挪走后返回 404。
 
-被引的是机器人自己发出的消息时，事件带 `reply_to_self: true`，消息段照旧只有 `reply` 与正文：发出去的消息也会进存档（`post_type` 为 `message_sent`），被引消息的 `server_id` 与 `message_id` 绑得上，`reply` 段的 `id` 取得到原文。正文不改写——发消息的人没打的 @ 不会出现在消息里，要不要当成「在跟我说话」由客户端按这个字段决定。接 AstrBot 时的来龙去脉见 [astrbot.md](astrbot.md)。
+确认被引的是机器人自己的消息时，事件带 `reply_to_self: true`。桥接不在正文中补 @。能唯一对应本地回读时，`reply.data.id` 指向被引的那一条，而不是整次请求。仅凭顺序、重复正文或媒体占位符不能确认对应关系，旧存档也不猜测改绑。无法定位时 `id` 为 `0`。接 AstrBot 时的处理见 [astrbot.md](astrbot.md)。
 
 能力边界见 [wip.md](wip.md)；撤回、拍一拍和引用回复的实验记录见 [needs-user.md](needs-user.md)；接 AstrBot 的步骤与能力缺口清单见 [astrbot.md](astrbot.md)。
 
@@ -121,9 +127,9 @@
 | 事件 | 触发 | 字段 |
 | --- | --- | --- |
 | `meta_event` / `heartbeat` | 每隔 `ob_heartbeat_seconds` 秒一次，取 0 关闭 | `interval`、`status.online`（桥接在跑且微信已接入）、`status.good`（发送通道也可用） |
-| `meta_event` / `lifecycle` | 每条连接建立时推 `connect`，桥接停止时推 `disable` | `sub_type`；`connect` 是逐连接发的，后连上的客户端同样收得到 |
+| `meta_event` / `lifecycle` | 可接收事件的 WS 连接建立时逐条推 `connect`，桥接停止时向事件接收端推 `disable` | `sub_type`；纯动作 WS 连接只收动作响应，不接收事件 |
 | `notice` / `group_recall`、`friend_recall` | 微信消息库里出现撤回系统消息 | `user_id`（撤回者）、`operator_id`、`message_id`、`message_id_known` |
-| `notice` / `notify` + `sub_type: poke` | 群里出现拍一拍 | `user_id`（发起者）、`target_id`（被拍的人）、`suffix` 与 `raw_info`（自定义文案，OneBot v11 的段列表）、有群时带 `group_id` |
+| `notice` / `notify` + `sub_type: poke` | 出现拍一拍 | `user_id`（发起者）、`target_id`（被拍的人）、`suffix`（无文案时为空字符串）；仅有文案时附 `raw_info` 段列表，群聊附 `group_id` |
 
 撤回与拍一拍**只走 notice，不作为消息事件推送**：这两类内容在微信里是系统提示行，没有可回复的正文，混在消息流里会让客户端对着一行「XX 撤回了一条消息」生成回复。
 

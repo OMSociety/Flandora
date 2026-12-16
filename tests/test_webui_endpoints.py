@@ -12,7 +12,6 @@
   在所属组的 ``ROUTES`` 里登一档，否则本文件的用例失败，逼着人做决定。
 """
 
-import asyncio
 import logging
 
 import pytest
@@ -123,20 +122,16 @@ def test_control_endpoints_reach_the_bridge_module(monkeypatch, client):
 
     def fake_start():
         calls.append("start")
-        LIFECYCLE.begin_start()
+        return LIFECYCLE.begin_start()
 
     def fake_stop():
         calls.append("stop")
         LIFECYCLE.begin_stop()
         LIFECYCLE.mark_stopped()
+        return True
 
     monkeypatch.setattr(bridge_main, "start_bridge", fake_start)
     monkeypatch.setattr(bridge_main, "stop_bridge", fake_stop)
-
-    async def _no_sleep(_seconds):
-        return None
-
-    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
 
     seen = {}
     for action in ("start", "stop", "restart", "pause", "resume"):

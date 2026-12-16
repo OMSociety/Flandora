@@ -370,6 +370,48 @@ def test_run_keeps_uvicorn_from_reconfiguring_logging(monkeypatch):
     assert captured["port"] == 4950
 
 
+def test_listener_follows_successful_bind_not_pending_settings(saved_config, monkeypatch, caplog):
+    import asyncio
+
+    from flandora import file_share
+    from flandora.runtime import RUNTIME
+    from flandora.webui import deps
+
+    monkeypatch.setattr(deps, "self_identity", lambda: {})
+    caplog.set_level("INFO", logger="flandora")
+
+    class Server:
+        def __init__(self, cfg):
+            self.port = cfg["port"]
+
+        async def startup(self, sockets=None):
+            assert RUNTIME.web_listener is None
+            if self.port == 4999:
+                raise OSError("bind failed")
+            self.started = True
+
+        def run(self):
+            asyncio.run(self.startup())
+            for desired in (5201, 4950, 5201):
+                saved_config.update({"web_port": desired})
+                status = deps.status_payload()
+                web = status["webui"]
+                assert status["web_port"] == web["port"] == self.port
+                assert web["restart_required"] == (desired != self.port)
+                assert (web["pending"] or {}).get("port", self.port) == desired
+                assert f":{self.port}/files/" in file_share.url_for("sample", "demo.txt")
+
+    fake = types.SimpleNamespace(Config=lambda app, **kwargs: kwargs, Server=Server)
+    monkeypatch.setitem(sys.modules, "uvicorn", fake)
+    with pytest.raises(OSError, match="bind failed"):
+        webui_app.run("127.0.0.1", 4999)
+    assert "已监听" not in caplog.text
+    for port in (4950, 5201):
+        webui_app.run("127.0.0.1", port)
+        assert f"已监听 http://127.0.0.1:{port}" in caplog.text
+        assert RUNTIME.web_listener is None
+
+
 def test_request_shutdown_flags_the_running_server():
     class FakeServer:
         should_exit = False
@@ -388,7 +430,10 @@ def test_request_shutdown_without_a_server_is_a_no_op():
     assert webui_app.request_shutdown() is False
 
 
-def test_stop_signal_finishes_the_cleanup_then_ends_the_process(monkeypatch, tmp_path):
+@pytest.mark.parametrize("stopped", [True, False])
+def test_stop_signal_finishes_the_cleanup_then_ends_the_process(
+    monkeypatch, tmp_path, caplog, stopped
+):
     """收到停止请求后：收件 → 隔离桌面 → 面板 → 删 pid → 收进程。"""
     pid_file = tmp_path / "flandora.pid"
     pid_file.write_text("4321", encoding="utf-8")
@@ -396,14 +441,14 @@ def test_stop_signal_finishes_the_cleanup_then_ends_the_process(monkeypatch, tmp
     steps = []
 
     monkeypatch.setattr(bridge_main.stop_request, "wait", lambda timeout_ms=None: True)
-    monkeypatch.setattr(bridge_main, "stop_bridge", lambda: steps.append("bridge"))
+    monkeypatch.setattr(bridge_main, "stop_bridge", lambda: steps.append("bridge") or stopped)
 
     from flandora import wx_desktop
 
     monkeypatch.setattr(
         wx_desktop,
         "manager",
-        lambda: types.SimpleNamespace(stop=lambda: steps.append("desktop")),
+        lambda: types.SimpleNamespace(shutdown=lambda: steps.append("desktop") or True),
     )
     monkeypatch.setattr(webui_app, "request_shutdown", lambda: steps.append("webui") or True)
     monkeypatch.setattr(bridge_main.logging, "shutdown", lambda: steps.append("flush"))
@@ -411,6 +456,7 @@ def test_stop_signal_finishes_the_cleanup_then_ends_the_process(monkeypatch, tmp
 
     bridge_main.watch_stop_signal(shutdown, str(pid_file))
 
+    assert ("收件线程或 OneBot 入口未确认退出" in caplog.text) is not stopped
     assert steps == ["bridge", "desktop", "webui", "flush", ("exit", 0)]
     assert shutdown.is_set()
     assert not pid_file.exists()
@@ -442,6 +488,7 @@ def test_status_does_not_leak_internal_paths(saved, monkeypatch):
     """状态里不展示证书与备份的绝对路径：界面用不到，路径不外泄。"""
     from flandora.webui import deps
 
+    monkeypatch.setattr(deps, "self_identity", lambda: {})
     payload = deps.status_payload()
     webui = payload["webui"]
 

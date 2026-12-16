@@ -14,6 +14,7 @@ import time
 from .. import __version__, config, wechat_account
 from ..ob_network import manager as ob_networks
 from ..runtime import LIFECYCLE, RUNTIME, events
+from ..runtime.runtime import WebListener
 from . import auth
 
 log = logging.getLogger("flandora")
@@ -64,17 +65,19 @@ def status_payload() -> dict:
     counters = events.EVENTS.counters_copy()
     nodes = ob_networks().status()
     clients = sum(n["connections"] for n in nodes)
+    configured = WebListener.configured()
+    listener = RUNTIME.web_listener or configured
     return {
         "running": snap.is_active,
         "paused": snap.paused,
         "uptime_sec": uptime,
         "pid": os.getpid(),
         "version": __version__,
-        "web_port": config.WEB_PORT,
+        "web_port": listener.port,
         "webui": {
-            "host": config.WEB_BIND_HOST,
-            "port": config.WEB_PORT,
-            "tls": bool(config.WEBUI_TLS),
+            **listener._asdict(),
+            "restart_required": listener != configured,
+            "pending": configured._asdict() if listener != configured else None,
             "tls_cert_set": os.path.isfile(config.WEBUI_TLS_CERT_FILE),
             "tls_key_set": os.path.isfile(config.WEBUI_TLS_KEY_FILE),
             "password_set": auth.enabled(),

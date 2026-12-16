@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
 import { createServer } from 'vite'
 
-import { mockApi, statusFixture } from '../tests/fixtures.js'
+import { mockApi, selectedDesktop, statusFixture } from '../tests/fixtures.js'
 
 const frontendDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const outputDir = path.resolve(frontendDir, '../docs/shots')
@@ -17,24 +17,15 @@ if (!version) throw new Error('无法从 flandora/__init__.py 读取版本号')
 const status = {
   ...statusFixture,
   version,
-  uptime_sec: 7650,
   web_port: 4950,
 }
 
 const desktopStatus = {
-  ok: true,
-  enabled: true,
-  running: true,
-  logged_in: true,
-  state: 'chat',
-  desktop: 'FlandoraSandbox',
+  ...selectedDesktop,
   wxid: status.self.wxid,
-  exe_found: true,
   width: 1080,
   height: 720,
   window_id: 'wx-demo',
-  privilege: { blocked: false },
-  error: '',
 }
 
 const shots = [
@@ -48,7 +39,7 @@ const shots = [
         const values = [...document.querySelectorAll('.status-tile strong')].map((el) => el.textContent.trim())
         return values.join('|') === '已登录|已初始化|1 个连接|已检测到'
       })
-      await page.waitForFunction(() => document.querySelector('.metric-grid strong')?.textContent.trim() === '128')
+      await waitForMetrics(page)
     },
   },
   {
@@ -89,10 +80,17 @@ const shots = [
     viewport: { width: 390, height: 844 },
     ready: async (page) => {
       await page.getByText('已检测到发送窗口，发送结果以收发记录为准。', { exact: true }).waitFor()
-      await page.waitForFunction(() => document.querySelector('.metric-grid strong')?.textContent.trim() === '128')
+      await waitForMetrics(page)
     },
   },
 ]
+
+async function waitForMetrics(page) {
+  await page.waitForFunction(() => {
+    const totals = [...document.querySelectorAll('.metric-grid strong')].map(el => el.textContent.trim())
+    return totals.join('|') === '91|151|108' && document.querySelectorAll('.bar-out').length === 24
+  })
+}
 
 const server = await createServer({
   root: frontendDir,
@@ -111,6 +109,7 @@ try {
     const context = await browser.newContext({
       viewport: shot.viewport,
       locale: 'zh-CN',
+      timezoneId: 'Asia/Shanghai',
       colorScheme: 'light',
       reducedMotion: 'reduce',
     })

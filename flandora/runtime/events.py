@@ -11,11 +11,18 @@
 
 import asyncio
 import collections
+import heapq
 import logging
 import threading
 import time
 
 log = logging.getLogger("flandora")
+
+
+def stats_hours(now: float) -> range:
+    """存档精度为秒：含当前秒，向前取 24 个连续的左闭右开区间。"""
+    stop = int(now) + 1
+    return range(stop - 24 * 3600, stop, 3600)
 
 
 class EventBus:
@@ -33,6 +40,9 @@ class EventBus:
         self.logs: collections.deque = collections.deque(maxlen=500)
         self.messages: collections.deque = collections.deque(maxlen=300)
         self.counters = {"recv": 0, "pushed": 0, "sent": 0, "dropped": 0}
+        # 小时边界随查询时刻滚动。按秒合计，最小堆允许不同线程乱序发布。
+        self._sent: collections.Counter[int] = collections.Counter()
+        self._sent_seconds: list[int] = []
         self._lock = threading.Lock()
 
     def set_loop(self, loop):
@@ -57,7 +67,7 @@ class EventBus:
                     if event.get("dir") == "in":
                         self.counters["recv"] += 1
                     elif event.get("dir") == "out":
-                        self.counters["sent"] += 1
+                        self._count_sent(event.get("ts"), 1)
             loop = self.loop
             if loop is not None and self.subs:
                 for q in list(self.subs):
@@ -70,8 +80,36 @@ class EventBus:
 
     def bump(self, key: str, n: int = 1):
         with self._lock:
-            if key in self.counters:
+            if key == "sent":
+                self._count_sent(None, n)
+            elif key in self.counters:
                 self.counters[key] += n
+
+    def _expire_sent(self, start: int):
+        while self._sent_seconds and self._sent_seconds[0] < start:
+            del self._sent[heapq.heappop(self._sent_seconds)]
+
+    def _count_sent(self, ts: float | None, n: int):
+        """与累计发送数在同一把锁下更新，曲线只保留窗口内的秒计数。"""
+        now = time.time()
+        second = int(now if ts is None else ts)
+        self.counters["sent"] += n
+        hours = stats_hours(now)
+        self._expire_sent(hours.start)
+        if hours.start <= second < hours.stop:
+            if second not in self._sent:
+                heapq.heappush(self._sent_seconds, second)
+            self._sent[second] += n
+
+    def hourly_sent(self, hours: range) -> dict[int, int]:
+        with self._lock:
+            self._expire_sent(hours.start)
+            sent = self._sent.copy()
+        buckets = collections.Counter()
+        for second, n in sent.items():
+            if second < hours.stop:
+                buckets[hours[(second - hours.start) // hours.step]] += n
+        return dict(buckets)
 
     def logs_copy(self) -> list[dict]:
         """历史日志的一份拷贝（读取方各自切片，不持有总线内部队列）。"""

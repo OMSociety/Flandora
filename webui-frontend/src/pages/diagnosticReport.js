@@ -29,6 +29,50 @@ function latestIssue(logs) {
   return '现有日志中未见警告或错误'
 }
 
+function label(value, labels) {
+  return typeof value === 'string' && Object.hasOwn(labels, value) ? labels[value] : '待确认'
+}
+
+function count(value, min = 0) {
+  return Number.isSafeInteger(value) && value >= min ? value : '待确认'
+}
+
+export function desktopReport(desktop) {
+  if (desktop?.ok !== true) return '桌面状态：待确认（获取失败）'
+  const { desktop_open, selection, process_state, candidate_count, windows_build, wechat_version, last_capture: shot } = desktop
+  const validVersion = typeof wechat_version === 'string' && /^\d{1,5}(?:\.\d{1,5}){1,3}$/.test(wechat_version)
+  const preview = label(selection, {
+    selected: '已选定', absent: '无窗口', hidden: '已隐藏', minimized: '已最小化',
+    ambiguous: '多个窗口', unrecognized: '无法识别', unknown: '未知',
+  })
+  const lines = [
+    `隔离桌面：${desktop_open === true ? '已打开' : desktop_open === false ? '未打开' : '待确认'}`,
+    `预览窗口：${preview}`,
+    `微信进程：${label(process_state, { running: '运行中', exited: '未运行', unknown: '未知' })}`,
+    `登录依据：${label(desktop.login_evidence, { uia: '控件', size: '尺寸推测' })}`,
+    `Windows 构建：${count(windows_build, 1)}`,
+    `微信版本：${validVersion ? wechat_version : '待确认'}`,
+    `候选窗口数：${count(candidate_count)}`,
+    `当前取帧：${desktop.capture_in_progress === true ? '进行中' : desktop.capture_in_progress === false ? '空闲' : '待确认'}`,
+  ]
+  if (!shot || typeof shot !== 'object' || Array.isArray(shot)) {
+    lines.push(`最近取帧：${shot === null ? '暂无记录' : '待确认'}`)
+  } else {
+    const stage = label(shot.stage, {
+      ok: '完成', busy: '繁忙', timeout: '超时', changed: '窗口变化', draw: '绘制', read: '读取',
+      encode: '编码', switch: '切换桌面', restore: '恢复桌面', occluded: '遮挡', prepare: '准备',
+    })
+    lines.push(
+      `最近取帧：${label(shot.result, { ok: '成功', failed: '失败' })}`,
+      `取帧方法：${label(shot.method, { printwindow: 'PrintWindow', screen: '屏幕取帧' })}`,
+      `取帧阶段：${stage}`,
+      `读取行数：${count(shot.lines)} / ${count(shot.height)}`,
+      `取帧时间：${logTime(shot.ts)}`,
+    )
+  }
+  return lines.join('\n')
+}
+
 export function diagnosticReport(runtime, meta, logs) {
   // 只投影状态判断所需字段，不传连接数、窗口内容或节点详情给展示层。
   const available = !meta.stale && typeof runtime?.running === 'boolean'
@@ -50,7 +94,7 @@ export function diagnosticReport(runtime, meta, logs) {
     `状态采样：${sample}`,
     `程序版本：${validVersion ? version : '待确认'}`,
     `桥接：${facts.bridge}`,
-    `微信窗口：${facts.window}`,
+    `发送器绑定：${facts.window}`,
     `OneBot：${facts.ob}`,
     `收件：${facts.inbound}`,
     `最近异常：${latestIssue(logs)}`,

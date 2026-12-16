@@ -118,13 +118,20 @@ def test_empty_contact_table_is_not_cached(bridge, caplog):
     assert any("通讯录为空" in r.getMessage() for r in caplog.records)
 
 
-def test_mention_gate_uses_the_fresh_nickname(bridge):
-    """改名后同一段文字应当被认成「在叫我」。"""
+def test_mention_gate_uses_the_fresh_nickname(bridge, isolated_ids, monkeypatch):
+    """改名后按新名册识别真提及；标志和消息段应一致。"""
     core, store = bridge
-    assert core._is_mentioned({"content": "@旧名 hello"}) is True
+    isolated_ids.SELF.set_wxid(store.my_wxid)
+    pushed = []
+    monkeypatch.setattr(bridge_core, "push_event", lambda event: pushed.append(event) or 1)
+    data = {"sessionId": "1@chatroom", "sender": "wxid_a", "msgType": "text"}
+    core.emit_message({**data, "content": "@旧名\u2005hello"})
 
     store.nickname_value = "长征LongMarch"
+    store.names[store.my_wxid] = store.nickname_value
     store.contact_revision += 1
 
-    assert core._is_mentioned({"content": "@长征LongMarch hello"}) is True
-    assert core._is_mentioned({"content": "@旧名 hello"}) is False
+    for content in ("@长征LongMarch\u2005hello", "@旧名\u2005hello", "@长征LongMarch hello"):
+        core.emit_message({**data, "content": content})
+    assert [event["is_mentioned"] for event in pushed] == [True, True, False, False]
+    assert [event["message"][0]["type"] for event in pushed] == ["at", "at", "text", "text"]

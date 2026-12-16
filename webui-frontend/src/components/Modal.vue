@@ -65,6 +65,7 @@ onBeforeUnmount(() => {
           <button v-if="dismissible" class="icon-btn" @click="emit('close')" aria-label="关闭对话框"><AppIcon name="X" :size="19" /></button>
         </header>
         <div class="modal-body"><slot /></div>
+        <slot name="footer" />
       </div>
     </div>
   </Teleport>

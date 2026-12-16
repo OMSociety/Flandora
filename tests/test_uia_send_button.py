@@ -12,6 +12,14 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from flandora import uia_sender  # noqa: E402
+from flandora.domain import (  # noqa: E402
+    SegmentKind,
+    SendMedia,
+    SendMention,
+    SendStatus,
+    SendText,
+    execute,
+)
 from flandora.uia_sender import UiaSender, _with_cancel_note  # noqa: E402
 
 
@@ -81,8 +89,8 @@ class _Chat(UiaSender):
     def _input_box(self):
         return self.box
 
-    def _session_summary(self, contact):
-        return self.summary
+    def _session_cells(self):
+        return [SimpleNamespace(Name=f"测试群\n{self.summary}", GetRuntimeId=lambda: (1,))]
 
     def _clipboard_sequence(self):
         return self.sequence
@@ -247,6 +255,141 @@ def test_replaced_draft_blocks_click_even_in_same_chat(chat):
     assert not chat.attempts
     assert chat.box.Value == "用户草稿"
     assert "草稿检查：未发送" in chat.last_error()
+
+
+@pytest.mark.parametrize("title,body", [("测试群", "通知"), ("另一会话", "通知\n周五停课")])
+def test_window_verification_cannot_authorize_a_changed_draft(chat, title, body):
+    def verify():
+        chat.box = _Box(title, body)
+        return True
+
+    chat._verify_send_target = verify
+    assert not chat.send_text("测试群", "通知\n周五停课")
+    assert not chat.attempts
+    assert chat.box.Value == body
+
+
+def test_changed_mention_prefix_blocks_append_before_paste(chat):
+    def copy(text):
+        chat.box.Value = "用户草稿"
+        return True
+
+    chat._copy_text_to_clipboard = copy
+    chat._paste_clipboard = lambda **_: pytest.fail("不得向替换稿追加正文")
+    assert not chat.send_mention_text("测试群", ["甲"], "通知\n周五停课")
+    assert not chat.attempts and chat.box.Value == "用户草稿"
+
+
+@pytest.mark.parametrize("kind", ["text", "image", "file"])
+def test_conflict_aborts_remaining_actions_and_protects_draft_in_next_batch(chat, kind):
+    def replace_once():
+        chat.on_lookup = lambda: None
+        chat.box.Value = "用户草稿"
+
+    chat.on_lookup = replace_once
+    actions = [
+        SendText("甲"),
+        SendText("乙"),
+        SendMedia(SegmentKind.IMAGE, __file__),
+        SendMention((), "丙"),
+    ]
+    outcomes = execute(actions, chat, lambda _: pytest.fail("不应解析后续提及"), "测试群")
+    assert [item.status for item in outcomes] == [SendStatus.FAILED] + [SendStatus.REFUSED] * 3
+    assert outcomes[0].draft_conflict
+    assert [item.label for item in outcomes] == ["文字", "文字", "图片", "文字+@"]
+    assert all("未执行" in item.text for item in outcomes[1:])
+    assert not chat.send(kind)
+    assert not chat.attempts and not chat.clipboard
+    assert chat.box.Value == "用户草稿"
+    chat.box.Value = ""
+    assert chat.send("text")
+
+
+@pytest.mark.parametrize("clear_succeeds", [True, False])
+def test_only_an_uncleared_draft_blocks_following_action_after_button_failure(chat, clear_succeeds):
+    def button():
+        chat._send_button = lambda: _Button()
+        if not clear_succeeds:
+            chat.box.SetValue = lambda _: None
+        return None
+
+    chat._send_button = button
+    first, second = execute([SendText("甲"), SendText("乙")], chat, None, "测试群")
+    assert first.status is SendStatus.FAILED and "按钮定位" in first.text
+    assert first.draft_conflict is not clear_succeeds
+    if clear_succeeds:
+        assert second.status is SendStatus.SENT and chat.attempts == [("发送", "乙")]
+    else:
+        assert second.status is SendStatus.REFUSED and not chat.attempts
+        assert chat.box.Value == "甲"
+
+
+@pytest.mark.parametrize("failure", ["甲", "乙"])
+def test_unconfirmed_click_does_not_repeat_or_erase_other_results(chat, failure):
+    def deliver():
+        if chat.box.Value == failure:
+            chat.box.Value = ""
+            return True
+        return chat.deliver()
+
+    chat.on_button = deliver
+    outcomes = execute([SendText("甲"), SendText("乙")], chat, None, "测试群")
+    assert chat.attempts == [("发送", "甲"), ("发送", "乙")]
+    for text, outcome in zip(("甲", "乙"), outcomes, strict=True):
+        if text == failure:
+            assert outcome.status is SendStatus.FAILED and "结果不确定" in outcome.text
+        else:
+            assert outcome.status is SendStatus.SENT and outcome.text == text
+
+
+@pytest.mark.parametrize("mode", ["open", "switch", "cached", "no-search"])
+def test_visible_names_must_be_unique_even_if_chat_already_open(chat, mode):
+    chat._prepare_target = UiaSender._prepare_target.__get__(chat)
+    chat._session_cells = lambda: [
+        SimpleNamespace(Name="测试群\n甲"),
+        SimpleNamespace(Name="测试群\n乙"),
+    ]
+    chat._post_click = lambda *_: pytest.fail("不应点击重名项")
+    chat._search_and_select = lambda *_: pytest.fail("不应退回搜索首项")
+    if mode == "switch":
+        chat.box.Name = "其他群"
+    if mode == "cached":
+        chat._last_contact = "测试群"
+    chat.search_enabled = mode != "no-search"
+    assert not chat.send("text")
+    assert not chat.attempts and not chat.box.Value
+    assert "同名" in chat.last_error()
+
+
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_changed_session_list_cannot_confirm_send(chat, duplicate):
+    def deliver():
+        new = SimpleNamespace(Name="测试群\n你好", GetRuntimeId=lambda: (2,))
+        old = chat._session_cells()
+        chat._session_cells = lambda: [new, *old] if duplicate else [new]
+        chat.box.Value = ""
+        return True
+
+    chat.on_button = deliver
+    assert not chat.send("text")
+    assert len(chat.attempts) == 1
+    assert "结果不确定" in chat.last_error()
+
+
+@pytest.mark.parametrize(
+    "before, fresh, expected",
+    [
+        ("你 好", False, False),
+        ("你 好", True, True),
+        ("你好", False, False),
+        ("前一条", False, True),
+    ],
+)
+def test_equivalent_summary_requires_fresh_bubble(chat, before, fresh, expected):
+    chat.summary = before
+    chat._matching_bubbles = lambda _: [(17,), (18,)] if fresh and chat.attempts else [(17,)]
+    assert chat.send("text") is expected
+    assert len(chat.attempts) == 1
 
 
 def test_unexpected_text_after_mention_is_not_a_valid_prefix(chat):

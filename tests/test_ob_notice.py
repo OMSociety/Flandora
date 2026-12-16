@@ -107,9 +107,19 @@ def _group_msg(**extra):
     return data
 
 
-def test_revoke_is_pushed_as_notice_not_message(isolated_ids, bridge, monkeypatch):
-    pushed = []
-    monkeypatch.setattr(bridge_core, "push_event", pushed.append)
+@pytest.fixture
+def pushed(monkeypatch):
+    events = []
+
+    def push(event):
+        events.append(event)
+        return 1
+
+    monkeypatch.setattr(bridge_core, "push_event", push)
+    return events
+
+
+def test_revoke_is_pushed_as_notice_not_message(isolated_ids, bridge, pushed):
 
     bridge.emit_message(
         _group_msg(content='"豹豹包" 撤回了一条消息', revoke={"nickname": "豹豹包"})
@@ -122,10 +132,7 @@ def test_revoke_is_pushed_as_notice_not_message(isolated_ids, bridge, monkeypatc
     assert [ev for ev in pushed if ev.get("post_type") == "message"] == []
 
 
-def test_poke_is_pushed_as_notice(isolated_ids, bridge, monkeypatch):
-    pushed = []
-    monkeypatch.setattr(bridge_core, "push_event", pushed.append)
-
+def test_poke_is_pushed_as_notice(isolated_ids, bridge, pushed):
     bridge.emit_message(
         _group_msg(
             content="豹豹包 拍了拍 芙兰朵露",
@@ -135,15 +142,14 @@ def test_poke_is_pushed_as_notice(isolated_ids, bridge, monkeypatch):
 
     assert len(pushed) == 1, pushed
     assert pushed[0]["sub_type"] == "poke"
+    assert pushed[0]["suffix"] == ""
+    assert "raw_info" not in pushed[0]
     assert pushed[0]["user_id"] > 0
     assert pushed[0]["target_id"] > 0
     assert pushed[0]["user_id"] != pushed[0]["target_id"]
 
 
-def test_unknown_system_message_is_still_reported(isolated_ids, bridge, monkeypatch):
-    pushed = []
-    monkeypatch.setattr(bridge_core, "push_event", pushed.append)
-
+def test_unknown_system_message_is_still_reported(isolated_ids, bridge, pushed):
     bridge.emit_message(_group_msg(content="有人加入了群聊"))
 
     assert len(pushed) == 1, pushed

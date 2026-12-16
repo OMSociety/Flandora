@@ -90,37 +90,58 @@ export function stopStatusPolling() {
 // ============ messages (newest first) ============
 export const MSG_CAP = 500
 export const messages = reactive([])
+let messageGeneration = 0
+let liveCount = 0
+
+// 面板事件没有独立 ID。快照与实时流共用这六个字段，群里同一时刻可能有不同人发相同内容。
+function messageKey(m) {
+  return JSON.stringify([m.ts, m.dir, m.kind, m.contact, m.sender || '', m.text])
+}
+
+function replaceMessages(list) {
+  const unique = new Map()
+  for (const m of list) {
+    if (!m || typeof m !== 'object') continue
+    const key = messageKey(m)
+    if (!unique.has(key)) unique.set(key, m)
+    if (unique.size === MSG_CAP) break
+  }
+  messages.splice(0, messages.length, ...unique.values())
+}
 
 export function setMessages(list) {
-  messages.splice(0, messages.length, ...(Array.isArray(list) ? list : []))
+  if (!Array.isArray(list)) return
+  // 重连快照（包括空快照）和用户清空都比在途的 REST 请求优先。
+  messageGeneration++
+  replaceMessages(list)
 }
 
 export function addMessage(m) {
   if (!m || typeof m !== 'object') return
-  const top = messages[0]
-  if (
-    top &&
-    top.ts === m.ts &&
-    top.dir === m.dir &&
-    top.contact === m.contact &&
-    top.text === m.text
-  ) {
-    return
-  }
+  if (messages.some(row => row.ts === m.ts && messageKey(row) === messageKey(m))) return
+  liveCount++
   messages.unshift(m)
   if (messages.length > MSG_CAP) messages.length = MSG_CAP
 }
 
 // 只清空内存里的列表（消息页那个「清空当前列表」）；存档在服务端，删它要在「系统设置 → 存储」里操作。
 export function clearMessages() {
-  messages.splice(0, messages.length)
+  setMessages([])
 }
 
-export async function loadInitialMessages(limit = 200) {
+export async function loadRecentMessages({ limit = 200, retry = false } = {}) {
+  const generation = ++messageGeneration
+  const start = liveCount
   const res = await get(`/api/messages?limit=${limit}`, true)
-  if (res.ok && res.data?.ok !== false && Array.isArray(res.data?.messages) && res.data.messages.length) {
-    // 仅在未被 WS 快照填充时使用 REST 作为初始种子
-    if (messages.length === 0) setMessages(res.data.messages)
+  if (generation !== messageGeneration) return null
+  if (res.ok && res.data?.ok !== false && Array.isArray(res.data?.messages)) {
+    // 进页补齐最近记录，保留更长的已有缓存；主动重试以返回值为准，包括空列表。
+    // 实时消息只从头部插入，不能用长度差计数（达到上限后长度不变）。
+    // 重叠记录以服务端快照中的顺序为准，只有快照尚未收录的实时消息放在最前。
+    const snapshot = res.data.messages
+    const included = new Set(snapshot.filter(Boolean).map(messageKey))
+    const arrivals = messages.slice(0, liveCount - start).filter(m => !included.has(messageKey(m)))
+    replaceMessages([...arrivals, ...snapshot, ...(retry ? [] : messages)])
   }
   return res
 }

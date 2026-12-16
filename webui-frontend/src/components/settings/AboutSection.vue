@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, onBeforeUnmount, watch, inject } from 'vue'
 import { request } from '../../api'
 import { status } from '../../store'
 import AppIcon from '../AppIcon.vue'
@@ -8,6 +8,7 @@ import ConfirmDialog from '../ConfirmDialog.vue'
 const REPO_URL = 'https://github.com/OMSociety/Flandora'
 
 const props = defineProps({ active: Boolean })
+const openReleaseNotes = inject('openReleaseNotes')
 const updateInfo = ref({})
 const action = ref('')
 const retryStatus = ref(false)
@@ -173,8 +174,11 @@ onBeforeUnmount(() => {
         <h4 class="about-sub-title">版本与更新</h4>
         <p class="update-current">当前 <span class="mono">{{ updateInfo.current || status.version || '待确认' }}</span><span v-if="modeText" class="update-sep"> · </span>{{ modeText }}</p>
       </div>
-      <button v-if="retryStatus" class="btn btn-outline btn-sm" :disabled="!!action" @click="loadUpdate">重新读取状态</button>
-      <button v-else class="btn btn-outline btn-sm" :disabled="!!action" @click="run('check')">{{ action === 'check' ? '检查中…' : '检查更新' }}</button>
+      <div class="update-actions">
+        <button class="btn btn-outline btn-sm" :disabled="action === 'install' || action === 'restart'" @click="openReleaseNotes">更新日志</button>
+        <button v-if="retryStatus" class="btn btn-outline btn-sm" :disabled="!!action" @click="loadUpdate">重新读取状态</button>
+        <button v-else class="btn btn-outline btn-sm" :disabled="!!action" @click="run('check')">{{ action === 'check' ? '检查中…' : '检查更新' }}</button>
+      </div>
     </div>
     <p v-if="updateMsg" class="update-msg" :class="{ bad: updateError, busy: action }" role="status">{{ updateMsg }}</p>
     <div v-if="progress" class="download-progress">
@@ -220,6 +224,7 @@ onBeforeUnmount(() => {
 .section-head .card-description { margin-bottom:0; }
 .about-sub-title { font-size:13.5px; font-weight:600; color:var(--text-strong); }
 .update-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-top:18px; }
+.update-actions { display:flex; flex-wrap:wrap; gap:8px; }
 .update-head > div, .update-msg, .update-line span { min-width:0; overflow-wrap:anywhere; }
 .update-current { margin-top:4px; font-size:12px; line-height:1.55; color:var(--muted); }
 .update-current .mono { color:var(--text); }

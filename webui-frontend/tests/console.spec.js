@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { mockApi, updateFixture } from './fixtures.js'
+import { mockApi, selectedDesktop, updateFixture } from './fixtures.js'
 
 // 页面登记表与图标白名单都从页面侧的 Vite 模块图读取：Playwright 运行器不编译 .vue，
 // 而登记表静态引入页面组件。读到的仍是面板真正使用的那份模块，字段与源文件一致。
@@ -38,7 +38,7 @@ test('desktop navigation, theme persistence and dashboard are usable', async ({ 
   await expect(page.locator('.page-heading h1')).toHaveText('仪表盘')
   await expect(page.locator('.version-label')).toHaveCount(0)
   await expect(page.locator('.status-grid article')).toHaveCount(4)
-  await expect(page.locator('.metric-grid strong').first()).toHaveText('128')
+  await expect(page.locator('.metric-grid strong')).toHaveText(['91', '151', '108'])
   await expect(page.locator('.bar-in').first()).toHaveAttribute('height', /.+/)
   await page.screenshot({ path: '../.impeccable/review/desktop.png', fullPage: true })
 
@@ -203,6 +203,8 @@ test('node page adds, toggles and removes OneBot endpoints', async ({ page }) =>
   expect(second.body.ob_networks[1]).toMatchObject({ type: 'http_server', name: 'astrbot', port: 5701, enabled: true })
 
   // 删除走确认弹窗；删空之后 WS 标签页回到「通用设置兜底」的那一行
+  await page.getByRole('button', { name: '删除 astrbot' }).click()
+  await page.getByRole('dialog', { name: '删除入口' }).getByRole('button', { name: '删除', exact: true }).click()
   await page.getByRole('tab', { name: /WS 服务端/ }).click()
   await page.getByRole('button', { name: '删除 default' }).click()
   await page.getByRole('dialog', { name: '删除入口' }).getByRole('button', { name: '删除', exact: true }).click()
@@ -329,31 +331,35 @@ test('desktop refreshes once when login finishes without polling screenshots', a
   await mockApi(page)
   await page.clock.install()
   let state = 'login'
-  let shots = 0
+  const shots = []
   await page.route('**/api/desktop/status', (route) => route.fulfill({
-    contentType: 'application/json',
-    body: JSON.stringify({ ok: true, enabled: true, running: true, exe_found: true, state }),
+    json: { ...selectedDesktop, state, logged_in: state === 'chat', last_capture: shots.length ? {
+      ts: 1700000000 + shots.length, method: 'screen', result: 'ok', stage: 'ok', lines: 100, height: 100,
+    } : null },
   }))
   await page.route('**/api/desktop/screenshot**', (route) => {
-    shots += 1
+    shots.push(new URL(route.request().url()).searchParams.get('reprobe'))
     return route.fulfill({ contentType: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><text y="20">${state}</text></svg>` })
   })
   await page.goto('/#/desktop')
   await expect(page.locator('.shot')).toBeVisible()
-  await expect.poll(() => shots).toBe(1)
+  expect(shots).toEqual([null])
   const loginImage = await page.locator('.shot').getAttribute('src')
   await page.clock.runFor(6000)
-  expect(shots).toBe(1)
+  expect(shots).toEqual([null])
   state = 'chat'
   await page.clock.runFor(3000)
-  await expect.poll(() => shots).toBe(2)
+  await expect.poll(() => shots).toEqual([null, null])
   await expect(page.locator('.shot')).not.toHaveAttribute('src', loginImage)
   await page.clock.runFor(6000)
-  expect(shots).toBe(2)
+  expect(shots).toEqual([null, null])
+  await page.getByRole('button', { name: '刷新微信画面' }).click()
+  await expect.poll(() => shots).toEqual([null, null, '1'])
 })
 
 test('wizard keeps the disclaimer tick across status polling', async ({ page }) => {
-  await openPage(page, 'wizard')
+  await mockApi(page)
+  await page.clock.install()
   // 覆盖成「尚未确认」的初始状态，才能验证勾选不会被轮询清掉。
   await page.route('**/api/wizard/status', (route) => route.fulfill({
     contentType: 'application/json',
@@ -364,13 +370,19 @@ test('wizard keeps the disclaimer tick across status polling', async ({ page }) 
       steps: { disclaimer: { state: 'idle', message: '', log: [] }, dbkey: { state: 'idle', message: '', log: [] }, imagekey: { state: 'idle', message: '', log: [] }, verify: { state: 'idle', message: '', log: [] } },
     }),
   }))
-  await page.reload()
+  await page.goto('/#/wizard')
   const checkbox = page.getByRole('checkbox', { name: /我已阅读并同意/ })
   await checkbox.check()
-  // 轮询间隔 2 秒：等过两轮后勾选仍在，确认按钮仍可点。
-  await page.waitForTimeout(2600)
-  await expect(checkbox).toBeChecked()
-  await expect(page.getByRole('button', { name: '确认并继续', exact: true })).toBeEnabled()
+  for (let round = 0; round < 2; round++) {
+    const responses = ['wizard', 'desktop'].map(name => page.waitForResponse(`**/api/${name}/status`))
+    await page.clock.runFor(2000)
+    for (const response of await Promise.all(responses)) {
+      expect(response.ok()).toBe(true)
+      await response.finished()
+    }
+    await expect(checkbox).toBeChecked()
+    await expect(page.getByRole('button', { name: '确认并继续', exact: true })).toBeEnabled()
+  }
 })
 
 test('skip link moves focus without leaving the current page', async ({ page }) => {

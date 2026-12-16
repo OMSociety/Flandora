@@ -8,12 +8,20 @@ import logging
 import os
 import sys
 import threading
-import time
 
-from . import __version__, config, ob_ids, ob_network, stop_request, update_check, wechat_account
+from . import (
+    __version__,
+    config,
+    ob_ids,
+    ob_network,
+    release_notes,
+    stop_request,
+    update_check,
+    wechat_account,
+)
 from .bridge_core import Flandora
 from .ob_server import ONEBOT_SERVER
-from .runtime import LIFECYCLE, RUNTIME, events
+from .runtime import LIFECYCLE, RUNTIME, RunState, events
 from .senders import create_sender
 from .single_instance import BRIDGE_MUTEX_NAME, acquire_mutex
 
@@ -23,51 +31,87 @@ log = logging.getLogger("flandora")
 # ============ 启动 / 停止 ============
 
 
-def start_bridge():
-    if not LIFECYCLE.begin_start():
+def start_bridge() -> bool:
+    with LIFECYCLE.transition:
+        if LIFECYCLE.snapshot().state is RunState.STOPPING and not _finish_stop(0):
+            return False
+        if not LIFECYCLE.begin_start():
+            return LIFECYCLE.snapshot().is_active
+        cancelled = LIFECYCLE.cancellation()
+        try:
+            if not ONEBOT_SERVER.start():
+                log.error("[OB11] 服务端没起来（端口被占或已在停止中），桥接继续跑但客户端连不上")
+            thread = threading.Thread(
+                target=_bridge_loop, args=(cancelled,), daemon=True, name="bridge"
+            )
+            thread.start()
+            LIFECYCLE.attach_thread(thread)
+        except Exception:
+            LIFECYCLE.begin_stop()
+            RUNTIME.clear_bridge()
+            _finish_stop(5.0)
+            raise
+
+        # 窗口枚举可能阻塞；收件不等它，迟到的结果由本轮取消信号拦下。
+        try:
+            threading.Thread(
+                target=_create_sender_async, args=(cancelled,), daemon=True, name="sender-init"
+            ).start()
+        except RuntimeError:
+            log.exception("[Web] 发送器初始化线程未启动")
+        log.info("[Web] 已启动")
+        return True
+
+
+def _create_sender_async(cancelled: threading.Event):
+    if cancelled.is_set():
         return
+    try:
+        from . import wx_desktop
 
-    # 先把 OB11 服务端拉起来——发消息可能依赖微信窗口搜索，先保证能收消息。
-    # 已在跑时 start() 自己返回 False，这里不需要另设标志。
-    if not ONEBOT_SERVER.start():
-        log.error("[OB11] 服务端没起来（端口被占或已在停止中），桥接继续跑但客户端连不上")
-
-    # create_sender() 会做 UIA 窗口枚举，可能阻塞（微信最小化/锁屏时尤甚），
-    # 放到独立线程避免卡住 _bridge_loop（SSE 收消息）的启动。
-    def _create_sender_async():
-        # 隔离桌面模式下微信由本程序启动，必须先把它拉起来，否则下面找不到窗口
-        try:
-            from . import wx_desktop
-
-            mgr = wx_desktop.manager()
-            if mgr.enabled():
-                log.info("[Web] 隔离桌面模式：正在其上启动微信")
-                if not mgr.start():
-                    log.error("[Web] 隔离桌面启动失败：%s", mgr.status().get("error", ""))
-        except Exception as exc:  # noqa: BLE001
-            log.error(f"隔离桌面启动异常: {exc}")
-        try:
-            RUNTIME.sender = create_sender()
-        except Exception as exc:  # noqa: BLE001
-            log.error(f"创建 UIA 发送器失败: {exc}")
-
-    threading.Thread(target=_create_sender_async, daemon=True, name="sender-init").start()
-
-    thread = threading.Thread(target=_bridge_loop, daemon=True, name="bridge")
-    LIFECYCLE.attach_thread(thread)
-    thread.start()
-    log.info("[Web] 已启动")
+        mgr = wx_desktop.manager()
+        if mgr.enabled() and not cancelled.is_set():
+            log.info("[Web] 隔离桌面模式：正在其上启动微信")
+            if not mgr.start():
+                log.error("[Web] 隔离桌面启动失败：%s", mgr.status().get("error", ""))
+    except Exception as exc:  # noqa: BLE001
+        log.error(f"隔离桌面启动异常: {exc}")
+    if cancelled.is_set():
+        return
+    try:
+        RUNTIME.publish_sender(cancelled, create_sender())
+    except Exception as exc:  # noqa: BLE001
+        log.error(f"创建 UIA 发送器失败: {exc}")
 
 
-def stop_bridge():
-    was_active = LIFECYCLE.begin_stop()
+def stop_bridge() -> bool:
+    requested = LIFECYCLE.cancellation()
+    with LIFECYCLE.transition:
+        # 同轮的另一条停止请求可能等到重启之后才拿到锁，不能停掉新一轮。
+        if requested is not LIFECYCLE.cancellation():
+            return False
+        if LIFECYCLE.snapshot().state is RunState.STOPPED:
+            return True
+        LIFECYCLE.begin_stop()
+        RUNTIME.clear_bridge()
+        return _finish_stop(5.0)
 
-    # 先等收件循环退出，再关 OneBot 入口：反过来的话，收件线程还会往已停的网络推事件
-    if was_active and not LIFECYCLE.join(timeout=5.0):
-        log.warning("[Web] 桥接线程 5 秒内未退出，继续关闭 OneBot 入口")
-    ONEBOT_SERVER.stop()
+
+def _finish_stop(timeout: float) -> bool:
+    """持有启停锁。超时也通知入口下线，但保留收件线程，下一次操作复查两者。"""
+    reader_done = LIFECYCLE.join(timeout)
+    ONEBOT_SERVER.stop(timeout=timeout)
+    if (not reader_done and LIFECYCLE.has_reader()) or ONEBOT_SERVER.is_running():
+        log.warning("[Web] 收件线程或 OneBot 入口尚未退出，请稍后重试")
+        return False
     LIFECYCLE.mark_stopped()
     log.info("[Web] 已停止")
+    return True
+
+
+def restart_bridge() -> bool:
+    with LIFECYCLE.transition:
+        return stop_bridge() and start_bridge()
 
 
 def watch_stop_signal(shutdown: threading.Event, pid_file: str | None = None):
@@ -81,13 +125,15 @@ def watch_stop_signal(shutdown: threading.Event, pid_file: str | None = None):
         return
     log.info("[停止] 收到管理器的停止请求，开始收尾")
     try:
-        stop_bridge()
+        if not stop_bridge():
+            log.warning("[停止] 收件线程或 OneBot 入口未确认退出，继续关闭隔离桌面与面板")
     except Exception as exc:  # noqa: BLE001
         log.error(f"[停止] 停止桥接时出错：{exc}")
     try:
         from . import wx_desktop
 
-        wx_desktop.manager().stop()
+        if not wx_desktop.manager().shutdown():
+            log.warning("[停止] 隔离桌面未确认完成收尾")
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[停止] 关闭隔离桌面时出错：{exc}")
     try:
@@ -96,7 +142,7 @@ def watch_stop_signal(shutdown: threading.Event, pid_file: str | None = None):
         request_shutdown()
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[停止] 关闭面板时出错：{exc}")
-    log.info("[停止] 已收尾，进程退出")
+    log.info("[停止] 进程退出")
     shutdown.set()
     if pid_file:
         try:
@@ -120,7 +166,7 @@ def ob_endpoints_summary() -> str:
     return f"ws://{config.OB_SERVER_HOST}:{config.OB_SERVER_PORT}"
 
 
-def _bridge_loop():
+def _bridge_loop(cancelled: threading.Event):
     import ctypes
 
     ctypes.windll.ole32.CoInitialize(None)
@@ -130,24 +176,22 @@ def _bridge_loop():
 
     LIFECYCLE.mark_running()
     bridge = Flandora(RUNTIME.sender)
-    RUNTIME.bridge = bridge
+    RUNTIME.publish_bridge(cancelled, bridge)
 
     # 本地库收件自己轮询、自己重试，起不来时（还没登录、口令没取到）
     # 隔一会儿再试，避免把失败当成功直接退出。
     try:
-        while LIFECYCLE.should_continue():
+        while not cancelled.is_set():
             try:
                 bridge.listen_local_db()
             except Exception as e:  # noqa: BLE001
                 log.error(f"本地库收件异常：{e}")
-            if not LIFECYCLE.should_continue():
+            if cancelled.is_set():
                 break
             log.warning("本地库收件未就绪，10s 后重试")
-            for _ in range(10):
-                if not LIFECYCLE.should_continue():
-                    break
-                time.sleep(1)
+            cancelled.wait(10)
     finally:
+        bridge.join_media_workers()
         RUNTIME.bridge = None
 
 
@@ -171,7 +215,7 @@ def start_web():
         log.warning(f"[面板] {config.WEB_BIND_HOST_ERROR}")
     scheme = "https" if config.WEBUI_TLS else "http"
     scope = "监听所有网卡" if config.WEB_BIND_HOST == "0.0.0.0" else "仅本机"
-    log.info(f"面板: {scheme}://{config.WEB_BIND_HOST}:{config.WEB_PORT}（{scope}）")
+    log.info(f"[面板] 准备监听 {scheme}://{config.WEB_BIND_HOST}:{config.WEB_PORT}（{scope}）")
     run_webui(config.WEB_BIND_HOST, config.WEB_PORT)
     return True
 
@@ -257,6 +301,7 @@ def main() -> int:
     events.attach_log_relay()
 
     try:
+        release_notes.initialize()
         log.info("=" * 50)
         log.info(" Flandora 微信桥接 (OneBot v11)")
         log.info("=" * 50)
@@ -268,6 +313,10 @@ def main() -> int:
             )
         # 后台查一次新版，失败静默（见 update_check）
         update_check.check_async()
+        # 面板接受设置变更前固定桌面归属，发送器和预览使用同一代配置。
+        from . import wx_desktop
+
+        wx_desktop.manager()
         start_account_watch()
         start_bridge()
         threading.Thread(

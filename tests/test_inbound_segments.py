@@ -279,12 +279,8 @@ def _as_self(isolated_ids, bridge):
     return bridge
 
 
-def test_group_quote_of_our_own_message_is_marked_not_rewritten(isolated_ids, monkeypatch):
-    """群里 fromusr 是群标识，被引那位的名字在 displayname 里——按名字认出自己。
-
-    认出之后只在事件上标 reply_to_self，不往消息段里塞 @：正文里没有的东西不能
-    替客户端加上，唤醒与否留给客户端判断。
-    """
+def test_group_quote_display_name_alone_cannot_prove_author(isolated_ids, monkeypatch):
+    """群标识和显示名不能证明本人发言；不按昵称认领，也不改写正文。"""
     bridge = _as_self(isolated_ids, _make_bridge())
     event = _push_once(
         monkeypatch,
@@ -295,7 +291,7 @@ def test_group_quote_of_our_own_message_is_marked_not_rewritten(isolated_ids, mo
             "quote": {"server_id": "SN-9", "sender": GROUP, "name": SELF_NICK},
         },
     )
-    assert event["reply_to_self"] is True
+    assert event["reply_to_self"] is False
     assert [seg["type"] for seg in event["message"]] == ["reply", "text"]
     assert event["message"][0]["data"]["id"] == 0
     # 没人 @ 机器人，is_mentioned 就还是假
@@ -342,7 +338,7 @@ def test_private_quote_of_our_own_message_is_marked_too(isolated_ids, monkeypatc
 def test_claim_reuses_the_id_handed_out_when_sending(isolated_ids, isolated_store, monkeypatch):
     """引用刚发出去的消息：补档要认领发送时那个号，不能另发一个。"""
     bridge = _as_self(isolated_ids, _make_bridge())
-    sent_id = isolated_ids.allocate_message_id(GROUP)
+    sent_id = isolated_ids.allocate_message_id(GROUP, text=QUOTED_ROW["text"])
     row = {**QUOTED_ROW, "sender": SELF_WXID, "create_time": time.time()}
     monkeypatch.setattr(bridge_core.RUNTIME, "store", _StubStore({"SN-0": row}))
 
@@ -364,8 +360,10 @@ def test_claim_reuses_the_id_handed_out_when_sending(isolated_ids, isolated_stor
 
 
 def test_binding_a_sent_message_goes_through_the_module_helper(isolated_ids):
-    """回读本地库时按发出时刻认领号：这条路径之前因参数签名不对整段失效。"""
+    """回读时只认领同会话同原文的发件号。"""
     bridge = _make_bridge()
-    sent_id = isolated_ids.allocate_message_id(GROUP)
-    bridge._bind_outgoing_server(GROUP, "SN-11", time.time())
+    sent_id = isolated_ids.allocate_message_id(GROUP, text="确认")
+    bridge._bind_outgoing_server(GROUP, "SN-12", time.time(), "下午见")
+    assert isolated_ids.message_by_server("SN-12") is None
+    bridge._bind_outgoing_server(GROUP, "SN-11", time.time(), "确认")
     assert isolated_ids.message_by_server("SN-11") == sent_id

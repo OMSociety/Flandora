@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from copy import deepcopy
 from functools import lru_cache
 from typing import Any
 
@@ -17,28 +18,31 @@ _CATALOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_catal
 
 
 @lru_cache(maxsize=1)
-def catalog() -> dict[str, Any]:
+def _snapshot() -> dict[str, Any]:
     with open(_CATALOG_FILE, encoding="utf-8") as fh:
         return json.load(fh)
 
 
+def catalog() -> dict[str, Any]:
+    return deepcopy(_snapshot())
+
+
 def categories() -> list[str]:
-    return list(catalog()["categories"])
+    return list(_snapshot()["categories"])
 
 
 def list_actions(category: str | None = None) -> list[dict[str, Any]]:
-    actions = catalog()["actions"]
-    if category:
-        return [a for a in actions if a["category"] == category]
-    return list(actions)
+    return [
+        deepcopy(a) for a in _snapshot()["actions"] if not category or a["category"] == category
+    ]
 
 
 def get_action(name: str) -> dict[str, Any]:
-    for action in catalog()["actions"]:
+    for action in _snapshot()["actions"]:
         if action["name"] == name:
-            return action
+            return deepcopy(action)
     raise ActionNotFound(name)
 
 
 def implemented_actions() -> list[dict[str, Any]]:
-    return [a for a in catalog()["actions"] if a["implemented"]]
+    return [deepcopy(a) for a in _snapshot()["actions"] if a["implemented"]]

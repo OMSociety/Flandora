@@ -1,7 +1,7 @@
 export const statusFixture = {
   running: true,
   paused: false,
-  uptime_sec: 7384,
+  uptime_sec: 86400,
   pid: 4280,
   version: '1.0.0',
   web_port: 4950,
@@ -11,14 +11,15 @@ export const statusFixture = {
     port: 7999,
     connected: true,
     clients: 1,
-    nodes: [{ type: 'ws_server', name: 'default', state: 'listening', connections: 1, error: '', role: 'universal' }],
+    nodes: [{ type: 'ws_server', name: 'default', enabled: true, target: '127.0.0.1:7999/', state: 'listening', connections: 1, error: '', role: 'universal' }],
   },
   inbound: { source: 'local', ready: true },
-  counters: { recv: 128, pushed: 116, sent: 42, dropped: 0 },
+  counters: { recv: 168, pushed: 168, sent: 108, dropped: 0 },
   window: { title: '微信', pid: 6132, hwnd: 123456 },
   window_locked: false,
   self: { wxid: 'wxid_flandrescarlet', nickname: '测试账号' },
-  webui: { host: '127.0.0.1', port: 4950, tls: false, tls_cert_set: false, tls_key_set: false, password_set: false },
+  webui: { host: '127.0.0.1', port: 4950, tls: false, tls_cert_set: false, tls_key_set: false, password_set: false,
+    restart_required: false, pending: null },
 }
 
 export const updateFixture = {
@@ -78,6 +79,7 @@ export const storageFixture = {
   ok: true,
   data_dir: 'D:/WorkSpace/Github/Flandora/data',
   total_bytes: 4773947,
+  external_bytes: 0,
   total_files: 44,
   other_bytes: 9659,
   logs: {
@@ -94,15 +96,16 @@ export const storageFixture = {
   },
   messages: {
     path: 'D:/WorkSpace/Github/Flandora/data/messages.db',
+    status: 'ready',
     bytes: 2691072,
     rows: 32,
     oldest: 1792832171,
     newest: 1792837968,
   },
-  msg_ids: { path: 'D:/WorkSpace/Github/Flandora/data/msg_ids.db', bytes: 20480, rows: 35 },
+  msg_ids: { path: 'D:/WorkSpace/Github/Flandora/data/msg_ids.db', bytes: 20480, rows: 35, status: 'ready' },
   images: { bytes: 490710, files: 20 },
-  wx_cache: { bytes: 1433600, files: 15, root: 'D:/WorkSpace/Github/Flandora/data/wx_cache' },
-  updates: { path: 'D:/WorkSpace/Github/Flandora/data/updates', bytes: 0, files: 0 },
+  wx_cache: { bytes: 1433600, files: 15, root: 'D:/WorkSpace/Github/Flandora/data/wx_cache', external: false },
+  updates: { path: 'D:/WorkSpace/Github/Flandora/data/updates', bytes: 0, files: 0, cleanable_files: 0, cleanable_bytes: 0 },
   generated_at: '2026-10-24 22:43:45',
 }
 
@@ -123,14 +126,28 @@ export const wizardFixture = {
   },
 }
 
+export const desktopFixture = {
+  ok: true, enabled: true, running: false, logged_in: false,
+  state: 'absent', desktop: 'FlandoraSandbox', exe_found: true, error: '', window_id: '', privilege: null,
+  desktop_open: false, process_state: 'exited', selection: 'absent', candidate_count: 0,
+  instance_id: '', default_target_id: '', default_target_count: 0, restore_pending: false,
+  restart_required: false, capture_in_progress: false,
+  login_evidence: 'unknown', windows_build: 26100, wechat_version: '', last_capture: null,
+}
+
+export const selectedDesktop = {
+  ...desktopFixture, desktop_open: true, running: true, process_state: 'running', selection: 'selected',
+  candidate_count: 1, instance_id: 'isolated-1', window_id: 'main', width: 240, height: 160,
+  privilege: { blocked: false, self_elevated: false, wechat_elevated: false },
+  state: 'chat', logged_in: true, login_evidence: 'uia', wechat_version: '4.2.1.52',
+}
+
 export async function mockApi(page, options = {}) {
   const requests = []
+  const config = structuredClone(configFixture)
+  let revision = 1
   const status = { ...statusFixture, ...(options.status || {}) }
-  const desktopStatus = {
-    ok: true, enabled: true, running: false, logged_in: false,
-    state: 'absent', desktop: 'FlandoraSandbox', exe_found: true, error: '', window_id: '', privilege: null,
-    ...(options.desktopStatus || {}),
-  }
+  const desktopStatus = { ...desktopFixture, ...options.desktopStatus }
   // options.auth = { password } 时模拟「面板设了密码」：登录前所有接口都回 401。
   let authed = !options.auth
   let autostartOn = !!options.autostart
@@ -152,11 +169,22 @@ export async function mockApi(page, options = {}) {
       return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ ok: false, error: '未登录', auth_required: true }) })
     }
     if (url.pathname === '/api/status') return json(status)
+    if (url.pathname === '/api/update/notes') return json({ ok: true, current: status.version, since: null, waiting: false })
     if (url.pathname === '/api/update/status') return json(updateFixture)
     if (url.pathname === '/api/update/check') return json({ ok: true, current: '1.0.0', newer: false, latest: { version: '1.0.0', tag: 'v1.0.0', url: 'https://github.com/OMSociety/Flandora/releases', asset: '' } })
-    if (url.pathname === '/api/config' && request.method() === 'GET') return json(configFixture)
+    if (url.pathname === '/api/config' && request.method() === 'GET') {
+      return route.fulfill({ headers: { ETag: `"${revision}"` }, json: config })
+    }
     if (url.pathname === '/api/config/schema') return json(configSchemaFixture)
-    if (url.pathname === '/api/config' && request.method() === 'PUT') return json({ ok: true, restart_required: ['ob_server_port', 'ob_networks'] })
+    if (url.pathname === '/api/config' && request.method() === 'PUT') {
+      const match = request.headers()['if-match']
+      if (match && match !== `"${revision}"`) return route.fulfill({ status: 412, json: { ok: false, error: '配置已变更' } })
+      for (const [key, value] of Object.entries(request.postDataJSON())) {
+        if (Object.hasOwn(config, key)) config[key] = value
+      }
+      revision++
+      return route.fulfill({ headers: { ETag: `"${revision}"` }, json: { ok: true, restart_required: ['ob_server_port', 'ob_networks'] } })
+    }
     if (url.pathname === '/api/config/backup') {
       return json({
         version: '1.0.0',
@@ -170,6 +198,7 @@ export async function mockApi(page, options = {}) {
       return json({
         ok: true,
         restored: ['web_port'],
+        ignored_keys: [],
         restart_required: ['web_port'],
         password_restored: false,
         backup_name: 'D:/WorkSpace/Github/Flandora/data/config.json.bak-20261024-224000',
@@ -178,13 +207,16 @@ export async function mockApi(page, options = {}) {
     if (url.pathname === '/api/storage') return json(storageFixture)
     if (url.pathname === '/api/autostart') {
       const command = '"C:\\Users\\me\\AppData\\Local\\Programs\\Flandora\\Flandora.exe"'
-      if (request.method() === 'GET') return json({ enabled: autostartOn, command, reason: '' })
       if (request.method() === 'POST') {
         const body = request.postDataJSON() || {}
         autostartOn = !!body.enabled
-        return json({ ok: true, enabled: autostartOn, command, reason: '' })
+      } else if (request.method() !== 'GET') {
+        return json({ ok: false, error: '不支持的方法' })
       }
-      return json({ ok: false, error: '不支持的方法' })
+      return json({
+        ok: true, enabled: autostartOn, command: autostartOn ? command : '',
+        candidate_command: command, matches: autostartOn, reason: '',
+      })
     }
     if (url.pathname === '/api/storage/clean') {
       const target = (request.postDataJSON() || {}).target
@@ -210,8 +242,13 @@ export async function mockApi(page, options = {}) {
       return json({ ok: true, action: body.action, ...(answers[body.action] || {}) })
     }
     if (url.pathname === '/api/stats') return json({
-      today: { recv: 128, pushed: 116 },
-      hourly: Array.from({ length: 24 }, (_, i) => ({ hour: String(i), in: (i * 7) % 21, out: (i * 3) % 12 })),
+      // 上海时间 00:00 后，跨日柱含 7 条收件、6 条发件，随后 12 柱共 84 收、54 发。
+      today: { recv: 91, pushed: 151 },
+      hourly: Array.from({ length: 24 }, (_, i) => {
+        const start = Date.parse('2026-12-15T12:30:01+08:00') / 1000 + i * 3600
+        const hour = String((12 + i) % 24).padStart(2, '0')
+        return { start, end: start + 3600, hour, in: (i * 7) % 21, out: (i * 3) % 12 }
+      }),
       top_contacts: [{ contact: '文件传输助手', count: 46 }, { contact: '周末读书会', count: 31 }, { contact: '桥接测试群', count: 18 }],
     })
     if (url.pathname === '/api/messages') return json({ messages: [

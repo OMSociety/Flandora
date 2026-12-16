@@ -154,7 +154,7 @@ def webui_tls_problem() -> str:
 
 
 def apply_log_policy(max_mb: int, backup_count: int) -> None:
-    """即时改日志策略（不必重启），只影响下一份日志怎么写。"""
+    """即时改日志策略（不必重启），下调保留份数时清理超额历史日志。"""
     logging_setup.apply_log_policy(max_mb, backup_count)
 
 

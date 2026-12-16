@@ -7,14 +7,16 @@
 ``wx_source`` 拼路径都引用这几个常量。
 """
 
+import re
 from enum import StrEnum
+from pathlib import PureWindowsPath
 
 IMAGE_PLACEHOLDER = "[图片]"
 EMOJI_PLACEHOLDER = "[表情]"
 EMOJI_PLACEHOLDERS = (EMOJI_PLACEHOLDER,)
 
 # 解不出图片文件时，解码器把图片的引用写成 md5="…"；那不是能渲染的路径。
-_MD5_PREFIX = "md5="
+_MD5_REF = re.compile(r'md5="(?:[0-9a-fA-F]{16}|[0-9a-fA-F]{32})"')
 
 
 class ContentKind(StrEnum):
@@ -31,21 +33,23 @@ class ContentKind(StrEnum):
     POKE = "poke"
 
 
-def classify(text: str) -> tuple[ContentKind, tuple[str, ...]]:
-    """判定正文类别，并取出其中的本地媒体路径。
+def classify(text: str, msg_type: str = "") -> tuple[ContentKind, tuple[str, ...]]:
+    """收件源给出的类别优先；只有未标类型的旧占位格式才按正文识别。
 
     返回的路径只包括**能直接渲染的文件**：图片占位符的尾巴可能是 md5 引用，
     那不是路径，不返回（客户端只该看到占位文本）。表情包的本地文件由收件源
     另行给出，正文里只有 md5。
     """
-    text = text or ""
-    if text == IMAGE_PLACEHOLDER:
-        return ContentKind.IMAGE, ()
-    if text.startswith(IMAGE_PLACEHOLDER + " "):
-        tail = text[len(IMAGE_PLACEHOLDER) + 1 :]
-        if tail and not tail.startswith(_MD5_PREFIX):
+    if msg_type:
+        if msg_type in (ContentKind.IMAGE, ContentKind.EMOJI):
+            return ContentKind(msg_type), ()
+        return ContentKind.TEXT, ()
+    marker, _, tail = (text or "").partition(" ")
+    if marker == IMAGE_PLACEHOLDER:
+        if not tail or _MD5_REF.fullmatch(tail):
+            return ContentKind.IMAGE, ()
+        if PureWindowsPath(tail).is_absolute():
             return ContentKind.IMAGE, (tail,)
-        return ContentKind.IMAGE, ()
-    if text in EMOJI_PLACEHOLDERS or text.startswith(EMOJI_PLACEHOLDER + " "):
+    if marker in EMOJI_PLACEHOLDERS and (not tail or _MD5_REF.fullmatch(tail)):
         return ContentKind.EMOJI, ()
     return ContentKind.TEXT, ()

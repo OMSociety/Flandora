@@ -24,6 +24,7 @@ from .domain.message import (
     File,
     Image,
     InboundMessage,
+    Mention,
     Message,
     QuoteRef,
     Reply,
@@ -36,6 +37,7 @@ from .domain.message import (
 from .ob_protocol import (
     make_poke_event,
     make_recall_event,
+    make_sent_event,
     push_event,
     render_message_event,
 )
@@ -110,6 +112,8 @@ class Flandora:
 
     def __init__(self, sender):
         self.sender = sender
+        self._cancelled = threading.Event()
+        self._media_workers: set[threading.Thread] = set()
         self.processed_ids = set()
         self.start_timestamp = int(time.time())
         self._member_cache = {}  # session_id → (缓存时间, 名册版本, {wxid: 显示名})
@@ -128,7 +132,7 @@ class Flandora:
     def self_nickname(self) -> str:
         """机器人自己的微信昵称（本地通讯录里自己那行），读不到返回空串。
 
-        @ 识别与防自回环都以这个昵称为准，它随登录账号变化，所以不落配置。
+        昵称只用于展示；是否为自己以登录标识为准。
         缓存按（收件源 store，``contact_revision``）记：改名后通讯录重新解密，
         版本号一变就重读；读不到时不记缓存，下次调用再试。
         """
@@ -149,46 +153,29 @@ class Flandora:
             self._nick_key = key
         return self._nick
 
-    def should_ignore(self, data):
-        content = data.get("content", "")
-        nick = self.self_nickname()
-        if nick and data.get("sourceName", "") == nick:
-            return True
-        # 防自回环第二道：按运行时服务的登录账号精确匹配（wxid 不随改名漂移）
+    @staticmethod
+    def should_ignore(data):
+        """显示名不能证明自发。群里使用实际发言人，缺失时才看会话标识。"""
         store = RUNTIME.store
-        my_wxid = store.my_wxid if store is not None else ""
-        if my_wxid and data.get("talkerId", "") == my_wxid:
-            return True
-        if not content or content.strip() == "":
-            return True
-        return False
+        my_wxid = getattr(store, "my_wxid", "") or ob_ids.SELF.wxid()
+        sender = data.get("sender") or data.get("talkerId") or data.get("sessionId")
+        return (
+            data.get("outgoing") is True
+            or bool(my_wxid and sender == my_wxid)
+            or not (data.get("content") or "").strip()
+        )
 
-    def _is_mentioned(self, data):
-        """检测群消息是否 @ 了机器人。
+    def _start_media_worker(self, process, message):
+        # 只有收件线程登记、回收这些任务。停止时它负责等在途推送结束后才退出。
+        self._media_workers = {t for t in self._media_workers if t.is_alive()}
+        worker = threading.Thread(target=process, args=(message,), daemon=True)
+        worker.start()
+        self._media_workers.add(worker)
 
-        @ 在微信里就是正文的一部分（形如「@昵称」），没有独立的结构字段；
-        比对的昵称取自本地通讯录里自己那行，改名或换号后不需要改配置。
-        """
-        content = data.get("content", "")
-        if not content:
-            return False
-
-        nick = self.self_nickname()
-        if nick:
-            # 标准 @昵称（ASCII @）
-            if f"@{nick}" in content:
-                return True
-            # 全角 @昵称（部分微信版本可能用全角符号）
-            if f"＠{nick}" in content:
-                return True
-
-        # 日志：content 以 @ 开头但没匹配到自己昵称（读不到昵称时会一直走这里，便于排查）
-        if (content.startswith("@") or content.startswith("＠")) and len(content) > 1:
-            log.debug(
-                f"content 以 @ 开头但未匹配自己昵称: content={content[:40]!r} self_nickname={nick!r}"
-            )
-
-        return False
+    def join_media_workers(self):
+        for worker in self._media_workers:
+            worker.join()
+        self._media_workers.clear()
 
     def emit_message(self, data: dict):
         """处理一条收件消息，立即组装成 OneBot 事件推送。
@@ -214,14 +201,10 @@ class Flandora:
 
         # 图片与表情包都要先把本地文件解出来，交给独立线程做，避免挡住轮询
         if message.kind is ContentKind.IMAGE:
-            threading.Thread(
-                target=self.process_image_message, args=(message,), daemon=True
-            ).start()
+            self._start_media_worker(self.process_image_message, message)
             return
         if message.kind is ContentKind.EMOJI:
-            threading.Thread(
-                target=self.process_emoji_message, args=(message,), daemon=True
-            ).start()
+            self._start_media_worker(self.process_emoji_message, message)
             return
 
         # 文件与视频常比消息晚几秒才落盘：本体没到就交给独立线程等一等
@@ -230,19 +213,13 @@ class Flandora:
             and not data.get("attachment")
             and not message.attachments
         ):
-            threading.Thread(
-                target=self.process_media_message, args=(message,), daemon=True
-            ).start()
+            self._start_media_worker(self.process_media_message, message)
             return
 
         # 撤回与拍一拍不是聊天正文：转成 notice 事件，别混进 message 流
         notice = self._notice_for(message)
         if notice is not None:
-            push_event(notice)
-            log.info(
-                f"[OB11] 通知事件已推送：{notice.get('notice_type')}"
-                f"{'/' + notice['sub_type'] if notice.get('sub_type') else ''}"
-            )
+            self._deliver(notice, f"通知 {notice['notice_type']}")
             return
 
         if message.chat.is_group:
@@ -256,6 +233,22 @@ class Flandora:
                     log.info(f"[群名学习] {message.chat.handle} -> {group_name_raw}")
 
         self._push_entry(message)
+
+    @staticmethod
+    def _deliver(event: dict, label: str) -> None:
+        """消息与通知都按本条实际投递结果记一次，不按客户端数累加。"""
+        try:
+            sent = push_event(event)
+        except Exception as exc:
+            log.error("推送异常 [%s]，本条已丢弃（不会重试）: %s", label, exc)
+            events.bump("dropped")
+            return
+        if sent > 0:
+            log.info("已推送至 %d 个 OneBot 客户端 [%s]", sent, label)
+            events.bump("pushed")
+        else:
+            log.warning("无 OneBot 客户端接收 [%s]，本条未推送", label)
+            events.bump("dropped")
 
     def _notice_for(self, message: InboundMessage):
         """把撤回与拍一拍从消息流里摘出来，转成 OneBot 通知事件。
@@ -326,24 +319,17 @@ class Flandora:
         self._member_cache[session_id] = (now, revision, names)
         return names
 
-    def _quote_is_self(self, quote: QuoteRef | None) -> bool:
-        """被引消息是不是机器人自己发的。
-
-        群里 ``<refermsg><fromusr>`` 是群标识（实测 139 条群里全是 ``xxx@chatroom``），
-        被引那位的名字只在 ``<displayname>``；私聊里 ``<fromusr>`` 才是发送者 wxid。
-        两条都认：wxid 相同，或群引用里显示名与自己一致。判定结果写进事件的
-        ``reply_to_self``，不动正文。同群有人跟自己重名时这条标记会误报，客户端
-        按它决定要不要响应时需要容忍这一点。
-        """
-        if quote is None:
+    @staticmethod
+    def _quote_is_self(message: InboundMessage, segments: list[Segment]) -> bool:
+        """已认领的号以本会话的方向为准，否则只认明确的作者 ID，不猜群显示名。"""
+        if message.quote is None:
             return False
+        if segments and isinstance(segments[0], Reply) and segments[0].message_id:
+            record = ob_ids.message_ids().lookup(segments[0].message_id)
+            if record:
+                return record["talker"] == message.chat.handle and record["outgoing"]
         wxid = ob_ids.SELF.wxid()
-        if wxid and quote.sender == wxid:
-            return True
-        if quote.sender and not quote.sender.endswith("@chatroom"):
-            return False
-        nick = self.self_nickname() or ob_ids.SELF.nickname()
-        return bool(nick) and bool(quote.name) and quote.name == nick
+        return bool(wxid) and message.quote.sender == wxid
 
     def _inbound_segments(self, message: InboundMessage, text: str) -> list[Segment]:
         """把一条收到的消息还原成领域段。
@@ -351,11 +337,13 @@ class Flandora:
         引用在前（客户端据此拿到被引消息的 message_id），正文里的真 @ 拆成 at 段，
         其余保持文本。还原不出来的一律留在原文里，不改写内容——被引的是自己发的
         消息时不往正文里塞 @，那件事由事件的 ``reply_to_self`` 如实带出，要不要
-        当成「在跟我说话」由客户端决定。群里的被引发送者藏在 ``<displayname>``，
-        判定见 :meth:`_quote_is_self`。
+        当成「在跟我说话」由客户端决定。
         """
         segments: list[Segment] = []
-        reply = ob_inbound.reply_segment(message.quote, ob_ids.message_by_server)
+        reply = ob_inbound.reply_segment(
+            message.quote,
+            lambda sid: ob_ids.message_by_server(sid, talker=message.chat.handle),
+        )
         if reply is not None and not reply.message_id:
             claimed = self._claim_quoted(message)
             if claimed is not None:
@@ -375,8 +363,8 @@ class Flandora:
         或启动补报还没轮到的那条）时，`<refermsg><svrid>` 查不到 message_id。按 0 回过去，
         客户端拿到 `get_msg(0)` 只能报「没有 message_id=0 的消息」。
 
-        这里按服务端号回查同一个会话的本地库：被引的是机器人自己发的消息时，先按发出
-        时刻把发送时就已经分好的号认领回来（客户端手里拿的是那个号，不能另发一个）；
+        这里按服务端号回查同一个会话的本地库：被引的是机器人自己发的消息时，先尝试
+        认领发件编号（客户端手里拿的是那个号，不能另发一个）；
         其余情况按 (会话, 行号) 幂等分配——同一条消息任何时候取都是同一个号。补上的
         这份进存档，引用段于是有了真号，`get_msg` 取得到原文。
         """
@@ -393,49 +381,60 @@ class Flandora:
             log.debug(f"本地库里没有 server_id={quote.server_id} 的消息，引用段按 0 回")
             return None
 
-        try:
-            names = dict(store.display_names())
-        except Exception as e:  # noqa: BLE001 - 昵称只是展示，取不到就用 wxid
-            log.debug(f"读取联系人失败：{e}")
-            names = {}
         sender_handle = str(row.get("sender") or "")
-        if message.chat.is_group:
-            sender = SenderRef(
-                handle=sender_handle,
-                nickname=names.get(sender_handle) or sender_handle or message.chat.name,
-            )
-        else:
-            # 私聊里被引的只可能是对方或自己，直接用当前会话的发言人身份
-            sender = message.sender
+        me = ob_ids.SELF.wxid()
+        outgoing = bool(me and sender_handle == me)
+        if not sender_handle or (row.get("outgoing") and not outgoing):
+            return None
+        if not message.chat.is_group and not outgoing and sender_handle != message.chat.handle:
+            return None
 
+        text = str(row.get("text") or "")
+        timestamp = int(row.get("create_time") or 0)
         message_id = 0
-        if self._quote_is_self(quote):
+        if outgoing and row.get("kind") == "text" and text:
             bound = ob_ids.bind_pending_outgoing(
-                message.chat.handle or "", quote.server_id, float(row.get("create_time") or 0)
+                message.chat.handle or "",
+                quote.server_id,
+                float(row.get("create_time") or 0),
+                text=text,
             )
             if bound is not None:
                 message_id = bound
                 log.debug(f"[OB11] 被引消息 {quote.server_id} 复用发送时的 message_id={bound}")
         if not message_id:
             message_id = self._message_id_for(
-                message.chat.handle or "", row.get("local_id"), quote.server_id
+                message.chat.handle or "", row.get("local_id"), quote.server_id, outgoing=outgoing
             )
-        text = str(row.get("text") or "")
-        event = render_message_event(
-            Message(
-                chat=message.chat,
-                sender=sender,
-                segments=(Text(text=text),) if text else (),
-                message_id=message_id,
-                timestamp=int(row.get("create_time") or 0),
-            ),
-            config.OB_MESSAGE_FORMAT,
-        )
         try:
             archive = ob_store.message_store()
             if archive.get(message_id) is not None:
                 log.debug(f"[OB11] 被引消息 {quote.server_id} 已在存档里，保持原样")
                 return message_id
+            if outgoing:
+                event = make_sent_event(
+                    message_id=message_id,
+                    contact_handle=message.chat.handle,
+                    is_group=message.chat.is_group,
+                    group_name=message.chat.name,
+                    timestamp=timestamp,
+                    texts=[text],
+                )
+            else:
+                names = self.resolve_names(message.chat.handle)
+                sender = SenderRef(
+                    handle=sender_handle, nickname=names.get(sender_handle) or sender_handle
+                )
+                event = render_message_event(
+                    Message(
+                        chat=message.chat,
+                        sender=sender,
+                        segments=(Text(text=text),) if text else (),
+                        message_id=message_id,
+                        timestamp=timestamp,
+                    ),
+                    config.OB_MESSAGE_FORMAT,
+                )
             archive.save_event(event)
         except Exception as e:  # noqa: BLE001 - 存档失败就别给客户端一个取不到的号
             log.error(f"[OB11] 被引消息未能存档（message_id={message_id}）：{e}")
@@ -444,21 +443,25 @@ class Flandora:
         return message_id
 
     @staticmethod
-    def _bind_outgoing_server(talker: str, server_id: str, sent_at: float) -> None:
+    def _bind_outgoing_server(talker: str, server_id: str, sent_at: float, text: str) -> None:
         """把自己发出的一条消息绑到服务端号上。
 
         客户端引用机器人自己的消息时，`<refermsg><svrid>` 指的就是这个号；绑上之后
         `get_msg` 回得出原文，客户端「引用了机器人」的唤醒也就自然成立。启动补报会把
         已经绑过的号再报一次，这里按服务端号先查，认领过的不再动。
         """
-        if ob_ids.message_by_server(str(server_id)) is not None:
+        if not text or ob_ids.message_by_server(str(server_id), talker=talker) is not None:
             return
-        bound = ob_ids.bind_pending_outgoing(str(talker), str(server_id), float(sent_at or 0.0))
+        bound = ob_ids.bind_pending_outgoing(
+            str(talker), str(server_id), float(sent_at or 0.0), text=text
+        )
         if bound is not None:
             log.debug(f"[OB11] 出站消息 {bound} 绑上服务端号 {server_id}")
 
     @staticmethod
-    def _message_id_for(session_handle: str, local_id, server_id: str = "") -> int:
+    def _message_id_for(
+        session_handle: str, local_id, server_id: str = "", *, outgoing=False
+    ) -> int:
         """取这条消息的 OneBot message_id。
 
         有本地库行号就按 (会话, 行号) 幂等分配——同一条消息任何时候取都是同一个号；
@@ -469,14 +472,16 @@ class Flandora:
         except (TypeError, ValueError):
             lid = 0
         if lid > 0:
-            return ob_ids.ensure_message_id(session_handle, lid, server_id=server_id or "")
-        return ob_ids.allocate_message_id(session_handle)
+            return ob_ids.ensure_message_id(
+                session_handle, lid, server_id=server_id or "", outgoing=outgoing
+            )
+        return ob_ids.allocate_message_id(session_handle, outgoing=outgoing)
 
     def _entry_for(self, data: dict) -> InboundMessage:
         """把一条收件消息整理成领域消息。
 
         每条消息各一份，不做跨消息合并；群名去掉微信附加的 "(3)" 人数后缀。
-        正文里的占位符分不出图片与表情时，以收件源给出的 ``imagePath`` 为准。
+        图片与表情依收件源给出的类别和文件路径识别，明确为文字时不解析媒体字段。
         """
         source_name = str(data.get("sourceName", "") or data.get("talkerName", "") or "未知")
         session_handle = str(data.get("sessionId", "") or source_name)
@@ -503,7 +508,7 @@ class Flandora:
             sender = SenderRef(handle=str(data.get("sender", "") or ""), nickname=source_name)
 
         content = str(data.get("content", ""))
-        kind, media = classify(content)
+        kind, media = classify(content, data.get("msgType"))
         if kind in (ContentKind.IMAGE, ContentKind.EMOJI):
             # 收件源解出的文件路径优先；正文尾巴里的路径只作兜底
             path = str(data.get("imagePath") or "") or (media[0] if media else "")
@@ -530,12 +535,16 @@ class Flandora:
             local_id=int(data.get("localId") or 0),
             server_id=str(data.get("serverId") or ""),
             timestamp=int(data.get("timestamp") or 0),
-            attachments=_attachment_segments(data.get("attachment")),
-            raw=data,  # 原始数据，供 @ 检测等必须看原文的地方使用
+            attachments=_attachment_segments(data.get("attachment"))
+            if data.get("msgType") in MEDIA_KINDS
+            else (),
+            raw=data,
         )
 
     def _push_entry(self, message: InboundMessage):
         """把一条领域消息渲染成 OneBot 事件推给已连接的客户端。"""
+        if self._cancelled.is_set():
+            return
         contact = message.chat.name
         is_group = message.chat.is_group
         log.info(f"推送消息 [{'群' if is_group else '私'}|{contact}]")
@@ -563,21 +572,30 @@ class Flandora:
             segments = self._inbound_segments(message, "" if bare else message.text)
             segments.extend(images)
             segments.extend(message.attachments)
-            if issue := _media_fallback(message):
-                log.warning("[媒体降级] %s，按文字处理", issue, extra={"media_issue": issue})
-
-            event = render_message_event(
-                Message(
-                    chat=message.chat,
-                    sender=message.sender,
-                    segments=tuple(segments),
-                    message_id=message_id,
-                    timestamp=message.timestamp,
-                    mentioned=is_group and self._is_mentioned(message.raw),
-                    reply_to_self=self._quote_is_self(message.quote),
+            outgoing_event = Message(
+                chat=message.chat,
+                sender=message.sender,
+                segments=tuple(segments),
+                message_id=message_id,
+                timestamp=message.timestamp,
+                mentioned=is_group
+                and any(
+                    isinstance(seg, Mention) and seg.user_id == ob_ids.SELF.user_id()
+                    for seg in segments
                 ),
-                config.OB_MESSAGE_FORMAT,
+                reply_to_self=self._quote_is_self(message, segments),
             )
+            # 入口可以各自选择数组或 CQ 字符串；归档与广播分别在下游投影。
+            event = render_message_event(outgoing_event, "array")
+            issue = _media_fallback(message)
+            # 文件可能在读取收件源与真正渲染之间失效；以最终可交付的段为准。
+            if images and not any(seg["type"] == "image" for seg in event["message"]):
+                issue = f"{message.text}：本地文件不可用"
+                fallback = tuple(seg for seg in segments if not isinstance(seg, (Image, Emoji)))
+                outgoing_event = replace(outgoing_event, segments=(*fallback, Text(message.text)))
+                event = render_message_event(outgoing_event, "array")
+            if issue:
+                log.warning("[媒体降级] %s，按文字处理", issue, extra={"media_issue": issue})
             card = message.raw.get("card")
             if card:
                 event["card"] = card
@@ -587,14 +605,8 @@ class Flandora:
             else:
                 ob_ids.remember_name(user_id, contact)
 
-            sent = push_event(event)
-            if sent > 0:
-                log.info(f"已推送至 {sent} 个 OneBot 客户端 [{contact}]")
-                events.bump("pushed")
-            else:
-                # 没有客户端在线等于这条消息没有出口，如实记进丢弃计数（不重试）
-                log.warning(f"无 OneBot 客户端在线 [{contact}]，本条未推送")
-                events.bump("dropped")
+            if not self._cancelled.is_set():
+                self._deliver(event, contact)
 
         except Exception as e:
             log.error(f"推送消息异常 [{contact}]，本条已丢弃（不会重试）: {e}")
@@ -607,6 +619,9 @@ class Flandora:
         这样换收件源不会影响后面的链路。
         """
         raw_id = data.get("rawid", "")
+        # 暂缺正文的记录还可能补齐，不能抢占它的去重号。
+        if not (data.get("content") or "").strip():
+            return False
         if raw_id:
             if raw_id in self.processed_ids:
                 return False
@@ -616,7 +631,6 @@ class Flandora:
         if data.get("sessionType", "") == "group" or "@chatroom" in data.get("sessionId", ""):
             content = data.get("content", "")
             log.info(f"收到群消息 [{data.get('sourceName', '')}]: {content[:60]}")
-            log.info(f"   @={self._is_mentioned(data)}")
         else:
             log.info(f"收到: {data.get('sourceName', '')}: {data.get('content', '')[:50]}")
         self.emit_message(data)
@@ -629,20 +643,23 @@ class Flandora:
         收件源就绪时把本地库视图挂到运行时、停止时清空：昵称、名册与历史
         查询都只认这一份，不会读到上一次运行留下的 store。
         """
+        self._cancelled = cancelled = LIFECYCLE.cancellation()
         try:
             source = wx_source.build_source(on_outgoing=self._bind_outgoing_server)
         except Exception as e:  # noqa: BLE001
             log.error(f"本地库收件源启动失败：{e}")
             return
 
-        RUNTIME.store = source.store
-        source.prime()
-        wrong_key_rounds = 0
         try:
-            while LIFECYCLE.should_continue():
+            source.prime()
+            if cancelled.is_set():
+                return
+            RUNTIME.publish_store(cancelled, source.store)
+            wrong_key_rounds = 0
+            while not cancelled.is_set():
                 try:
                     for data in source.poll():
-                        if not LIFECYCLE.should_continue():
+                        if cancelled.is_set():
                             break
                         self._ingest(data)
                     wrong_key_rounds = 0
@@ -656,11 +673,11 @@ class Flandora:
                             "若持续失败，请在面板的「接入向导」中核对账号与校验结果",
                             wrong_key_rounds,
                         )
-                    time.sleep(max(1.0, source.poll_seconds))
+                    cancelled.wait(max(1.0, source.poll_seconds))
                     continue
                 except Exception as e:  # noqa: BLE001
                     log.warning(f"轮询本地库出错：{e}")
-                time.sleep(source.poll_seconds)
+                cancelled.wait(source.poll_seconds)
         finally:
             RUNTIME.store = None
             log.info("本地库收件已停止")
@@ -684,16 +701,16 @@ class Flandora:
         """
         raw = dict(message.raw)
         deadline = time.monotonic() + MEDIA_WAIT_SECONDS
-        while True:
+        while not self._cancelled.is_set():
             store = RUNTIME.store
             if store is not None:
                 attachment = resolve_attachment(store, raw)
                 if attachment:
                     message = replace(message, attachments=_attachment_segments(attachment))
                     break
-            if time.monotonic() >= deadline or not LIFECYCLE.should_continue():
+            if time.monotonic() >= deadline:
                 break
-            time.sleep(MEDIA_POLL_SECONDS)
+            self._cancelled.wait(MEDIA_POLL_SECONDS)
         self._push_entry(message)
 
     def process_emoji_message(self, message: InboundMessage):

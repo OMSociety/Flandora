@@ -2,6 +2,7 @@ import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url'
 import { readFileSync } from 'node:fs'
+import { releaseNotesPlugin } from './scripts/releaseNotes.mjs'
 
 // 品牌图 `assets/icon.svg` 留在仓库根当源文件：构建时原样放进产物，开发服务器也照发。
 // 这样 index.html 里只写 <link rel="icon" href="/icon.svg">，不用再内联一份同款图形。
@@ -24,7 +25,7 @@ function brandIconPlugin() {
 
 export default defineConfig({
   base: './',
-  plugins: [vue(), brandIconPlugin()],
+  plugins: [vue(), brandIconPlugin(), releaseNotesPlugin()],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),

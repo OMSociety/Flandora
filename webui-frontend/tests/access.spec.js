@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { mockApi, statusFixture, wizardFixture } from './fixtures.js'
+import { mockApi, selectedDesktop, statusFixture, wizardFixture } from './fixtures.js'
 
 async function setup(page) {
   await mockApi(page)
@@ -7,8 +7,7 @@ async function setup(page) {
   const runtime = structuredClone(statusFixture)
   const wizard = structuredClone(wizardFixture)
   const { wxid } = runtime.self
-  const desktop = { ok: true, enabled: true, running: true, logged_in: true, state: 'chat', wxid, exe_found: true, width: 240, height: 160,
-    window_id: 'main', privilege: { blocked: false } }
+  const desktop = { ...selectedDesktop, wxid }
   wizard.db_key = { present: true, wxid, current_wxid: wxid, matches_current: true }
   wizard.steps.dbkey.state = 'ok'
   wizard.current = 'imagekey'
@@ -20,8 +19,8 @@ async function setup(page) {
     await page.route('**/api/' + path, route => route.fulfill({ json }))
   }
   await page.route('**/api/desktop/screenshot**', route => {
-    shots.push(1)
-    return route.fulfill({ headers: { 'X-Window-Id': 'main' }, contentType: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="${desktop.width}" height="${desktop.height}"/>` })
+    shots.push(new URL(route.request().url()).searchParams.get('reprobe'))
+    return route.fulfill({ headers: { 'X-Window-Id': 'main', 'X-Frame-Id': `frame-${shots.length}` }, contentType: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="${desktop.width}" height="${desktop.height}"/>` })
   })
   return { runtime, wizard, desktop, writes, shots, title: page.locator('.wiz-page h2'),
     open: () => page.goto('/#/wizard'), advance: (ms = 2100) => page.clock.runFor(ms) }
@@ -56,6 +55,8 @@ test('restart, optional images, client connection and verification are independe
   runtime.ob.connected = false
   await open()
   await expect(title).toHaveText('基础接入就绪')
+  await expect(page.locator('.facts dt')).toHaveText(['微信账号', '基础配置', '桥接服务', '本地收件源', 'OneBot 连接', '发送窗口'])
+  await expect(page.locator('.account-state span')).toHaveText(['已登录', 'wxid_fla…let'])
   await expect(page.locator('.facts')).toContainText('未连接')
   await expect(page.locator('.wizard-card [role=status]')).toContainText('节点配置')
   const image = page.locator('summary').filter({ hasText: '图片配置' })
@@ -100,23 +101,156 @@ test('login preview auto refresh is independent of progress and collapses withou
   desktop.logged_in = false
   await open()
   await expect(title).toHaveText('等待微信登录')
+  await expect(page.locator('.account-state')).toHaveText('等待登录')
   await expect(page.locator('.shot')).toBeVisible()
   await page.getByRole('checkbox', { name: /自动刷新画面/ }).uncheck()
+  desktop.last_capture = { ts: 1700000000, method: 'screen', result: 'ok', stage: 'ok', lines: 160, height: 160 }
   await advance(5500)
   await expect(page.locator('.shot')).toHaveAttribute('aria-disabled', 'true')
-  expect(shots).toHaveLength(1)
+  expect(shots).toEqual([null])
+  await page.getByRole('button', { name: '刷新微信画面' }).click()
+  await expect(page.locator('.shot')).toHaveAttribute('aria-disabled', 'false')
   await page.getByRole('button', { name: '收起画面' }).click()
   await advance()
-  expect(shots).toHaveLength(1)
+  expect(shots).toEqual([null, '1'])
   desktop.state = 'chat'
   desktop.logged_in = true
   await advance()
   await expect(title).toHaveText('基础接入就绪')
+  expect(shots).toEqual([null, '1'])
+  expect(writes).toEqual([])
+})
+
+test('login polls only in the background, a click and login each refresh even with polling off', async ({ page }) => {
+  const { desktop, shots, open, title, advance, writes } = await setup(page)
+  Object.assign(desktop, { state: 'login', logged_in: false })
+  const image = page.locator('.shot')
+  await open()
+  await expect(image).toHaveAttribute('aria-disabled', 'false')
+  const auto = page.getByRole('checkbox', { name: /自动刷新画面/ })
+  await expect(auto).toBeChecked()
+  for (let i = 0; i < 2; i++) {
+    const old = await image.getAttribute('src')
+    await advance(2000)
+    await expect(image).not.toHaveAttribute('src', old)
+    await expect(image).toHaveAttribute('aria-disabled', 'false')
+  }
+  expect(shots).toEqual([null, null, null])
+  await auto.uncheck()
+  const click = page.waitForRequest('**/api/desktop/click')
+  await page.route('**/api/desktop/click', route => route.fulfill({ json: { ok: true } }))
+  await image.click()
+  expect((await click).postDataJSON()).toMatchObject({ frame_id: 'frame-3', window_id: 'main' })
+  await expect(page.getByRole('button', { name: '刷新微信画面' })).toBeEnabled()
+  await advance(500)
+  await expect(image).toHaveAttribute('aria-disabled', 'false')
+  expect(shots).toEqual([null, null, null, null])
+  Object.assign(desktop, { state: 'absent', selection: 'absent' })
+  await advance()
+  await expect(image).toHaveCount(0)
+  Object.assign(desktop, { state: 'chat', logged_in: true, selection: 'selected' })
+  await advance()
+  await expect(title).toHaveText('基础接入就绪')
+  await expect(page.getByText('登录后不再定时刷新。')).toBeVisible()
+  await expect(image).toHaveAttribute('aria-disabled', 'false')
+  await advance(5500)
+  await expect(image).toHaveAttribute('aria-disabled', 'true')
+  expect(shots).toEqual([null, null, null, null, null])
+  expect(writes).toEqual(['/api/desktop/click'])
+})
+
+test('background drawing failure pauses polling; restoration must be confirmed before manual retry', async ({ page }) => {
+  const { desktop, open, shots, advance } = await setup(page)
+  Object.assign(desktop, { state: 'login', logged_in: false })
+  await page.route('**/api/desktop/screenshot**', route => {
+    shots.push(new URL(route.request().url()).searchParams.get('reprobe'))
+    return route.fulfill({ status: 404, json: { error: '后台绘制失败，可手动刷新尝试切屏获取画面。' } })
+  }, { times: 1 })
+  await open()
+  await expect(page.locator('aside [role=alert]')).toContainText('后台绘制失败')
+  await advance(4200)
+  expect(shots).toEqual([null])
+  const refresh = page.getByRole('button', { name: '刷新微信画面' })
+  await refresh.click()
+  await expect(page.locator('.shot')).toHaveAttribute('aria-disabled', 'false')
+  desktop.restore_pending = true
+  await advance()
+  await expect(page.getByText(/尚未确认已切回原桌面/)).toBeVisible()
+  await expect(refresh).toBeDisabled()
+  await expect(page.locator('.shot')).toHaveCount(0)
+  await advance()
+  expect(shots).toEqual([null, '1'])
+  desktop.restore_pending = false
+  await advance()
+  await expect(page.locator('.shot')).toHaveAttribute('aria-disabled', 'false')
+  expect(shots).toEqual([null, '1', null])
+})
+
+test('wizard stop is bound to a fresh window, instance and task state', async ({ page }) => {
+  const { desktop, wizard, open, advance, writes } = await setup(page)
+  await open()
+  await page.locator('.diagnostics summary').click()
+  const stop = page.locator('.diagnostics').getByRole('button', { name: '结束微信' })
+  const dialog = page.getByRole('dialog')
+  const confirm = dialog.getByRole('button', { name: '结束微信' })
+  await stop.click()
+  desktop.window_id = 'another'
+  await advance()
+  await expect(dialog).toHaveCount(0)
+  await stop.click()
+  desktop.window_id = 'replaced-before-poll'
+  await confirm.click()
+  await expect(page.getByText(/微信状态已变化/)).toBeVisible()
+  await stop.click()
+  wizard.steps.verify.state = 'running'
+  await confirm.click()
+  await expect(stop).toBeDisabled()
+  wizard.steps.verify.state = 'ok'
+  Object.assign(desktop, { selection: 'hidden', window_id: '', state: 'absent', logged_in: false })
+  await advance()
+  await expect(stop).toBeEnabled()
+  await stop.press('Enter')
+  desktop.instance_id = 'hidden-b'
+  await advance()
+  await expect(dialog).toHaveCount(0)
+  await stop.press('Enter')
+  desktop.ok = false
+  await confirm.click()
+  await expect(page.getByText('暂时无法确认接入状态')).toBeVisible()
+  expect(writes).toEqual([])
+  desktop.ok = true
+  await advance()
+  await expect(stop).toBeEnabled()
+  await stop.press('Enter')
+  const stopped = page.waitForRequest('**/api/desktop/stop')
+  await confirm.click()
+  expect((await stopped).postDataJSON()).toEqual({ instance_id: 'hidden-b' })
+  expect(writes).toEqual(['/api/desktop/stop'])
+})
+
+test('account verification requires a matching current account and does not hide true conflicts', async ({ page }) => {
+  const { desktop, runtime, open, advance, title, writes } = await setup(page)
+  await open()
+  await page.locator('.diagnostics summary').click()
+  const verify = page.getByRole('button', { name: '校验数据库访问' })
+  await expect(verify).toBeEnabled()
+  desktop.wxid = ''
+  await advance()
+  await expect(title).toHaveText('等待账号确认')
+  await expect(verify).toBeDisabled()
+  desktop.wxid = 'another-account'
+  await advance()
+  await expect(title).toHaveText('账号不一致')
+  await expect(verify).toBeDisabled()
+  desktop.wxid = runtime.self.wxid
+  await advance()
+  await expect(title).toHaveText('基础接入就绪')
+  await expect(verify).toBeEnabled()
   expect(writes).toEqual([])
 })
 
 test('auto refresh keeps the last frame and controls in place but disables stale clicks', async ({ page }) => {
-  const { desktop, wizard, open, advance, writes } = await setup(page)
+  const { desktop, wizard, open, advance, writes, shots } = await setup(page)
   Object.assign(desktop, { width: 1080, height: 880 })
   wizard.keytool_running = true
   await open()
@@ -148,6 +282,7 @@ test('auto refresh keeps the last frame and controls in place but disables stale
   await expect(image).not.toHaveAttribute('src', src)
   await expect(image).toHaveAttribute('aria-disabled', 'false')
   expect(await previous.evaluate(img => img.isConnected)).toBe(true)
+  expect(shots).toEqual([null, null])
   expect(await layout()).toEqual(initial)
   expect(writes).toEqual([])
 })
@@ -192,6 +327,7 @@ test('automatic login does not imply that basic setup succeeded or require anoth
 
 test('account conflict, unavailable desktop and recovery do not erase consent', async ({ page }) => {
   const { wizard, desktop, open, title, advance, writes } = await setup(page)
+  desktop.login_evidence = 'size'
   desktop.wxid = 'different'
   await open()
   await expect(title).toHaveText('账号不一致')

@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from .lifecycle import LIFECYCLE
 
@@ -20,6 +20,18 @@ if TYPE_CHECKING:
     from ..bridge_core import Flandora
     from ..domain.store import Store
     from ..domain.window import Sender
+
+
+class WebListener(NamedTuple):
+    host: str
+    port: int
+    tls: bool
+
+    @classmethod
+    def configured(cls) -> WebListener:
+        from .. import config
+
+        return cls(config.WEB_BIND_HOST, config.WEB_PORT, bool(config.WEBUI_TLS))
 
 
 class AppRuntime:
@@ -35,6 +47,17 @@ class AppRuntime:
         # 操作锁跨下载和安装握手持有；进度快照只占用短锁，轮询不等下载结束。
         self.update_lock = threading.Lock()
         self._update_job: dict[str, Any] = {}
+        self._web_listener: WebListener | None = None
+
+    @property
+    def web_listener(self) -> WebListener | None:
+        with self._lock:
+            return self._web_listener
+
+    @web_listener.setter
+    def web_listener(self, value: WebListener | None) -> None:
+        with self._lock:
+            self._web_listener = value
 
     @property
     def sender(self) -> Sender | None:
@@ -46,6 +69,27 @@ class AppRuntime:
     def sender(self, value: Sender | None) -> None:
         with self._lock:
             self._sender = value
+
+    def publish_sender(self, cancelled: threading.Event, sender: Sender) -> None:
+        """窗口查找可能跨轮才返回；检查和写入不能被停止时的清理分开。"""
+        with self._lock:
+            if not cancelled.is_set():
+                self._sender = sender
+
+    def publish_bridge(self, cancelled: threading.Event, bridge: Flandora) -> None:
+        with self._lock:
+            if not cancelled.is_set():
+                self._bridge = bridge
+
+    def publish_store(self, cancelled: threading.Event, store: Store) -> None:
+        with self._lock:
+            if not cancelled.is_set():
+                self._store = store
+
+    def clear_bridge(self) -> None:
+        """本轮已取消，在允许下一轮启动前撤回这轮发布的所有对象。"""
+        with self._lock:
+            self._sender = self._bridge = self._store = None
 
     @property
     def bridge(self) -> Flandora | None:
@@ -62,8 +106,8 @@ class AppRuntime:
     def store(self) -> Store | None:
         """当前收件源的本地库只读视图；收件源未就绪时为 None。
 
-        唯一写者是收件循环（``bridge_core.listen_local_db``）：来源建好就写上，
-        收件停止就清空。昵称、名册、历史查询都读这一份，避免「桥接实例上挂着
+        收件循环（``bridge_core.listen_local_db``）初始化成功才发布，
+        停止或重试时清空。昵称、名册、历史查询都读这一份，避免「桥接实例上挂着
         一个旧 store、面板却看到另一份」。
         """
         with self._lock:

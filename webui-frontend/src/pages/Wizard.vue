@@ -2,8 +2,8 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { request, post } from '../api'
 import { toast, currentStatus as runtime, statusMeta, refreshStatus } from '../store'
-import { runtimeFacts } from './runtimeFacts'
-import { useDesktopShot, windowKey } from '../useDesktopShot'
+import { hasPreviewTarget, loginLabel, needsInspection, privilegeHint, restoreHint, runtimeFacts } from './runtimeFacts'
+import { endKey, useDesktopShot, windowKey } from '../useDesktopShot'
 import { accessStatus } from './accessStatus'
 import AppIcon from '../components/AppIcon.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
@@ -18,13 +18,15 @@ const manual = ref('')
 const showAdvanced = ref(false)
 const autoRefresh = ref(true)
 const resetDialog = ref(false)
-const stopDialog = ref(false)
+const stopDialog = ref('')
+const checkingStop = ref(false)
 const replaceDialog = ref(null)
 const desktopStatus = ref(null)
 const desktopError = ref('')
 const collapsed = ref(false)
 const enlarged = ref(false)
-const { imgUrl, lastError: shotError, shotAt, natural, refresh: refreshShot, refreshing, onImgLoad, onImgError, click, clear, frameStale, viewOnly, clicking } = useDesktopShot(desktopStatus)
+const { imgUrl, lastError: shotError, shotAt, natural, refresh: refreshShot, refreshing, onImgLoad, onImgError,
+  click, clear, frameStale, viewOnly, clicking, clickWarning, autoPaused } = useDesktopShot(desktopStatus)
 let timer = null
 let pending = null
 let disposed = false
@@ -71,14 +73,17 @@ const canEdit = computed(() => authorized.value && !busy.value && !activeTask.va
 const editContext = computed(() => JSON.stringify([canEdit.value, desktopStatus.value?.state,
   report.value.account, dbKey.value.wxid, dbKey.value.present, imageKey.value.wxid, imageKey.value.present]))
 const canReset = computed(() => authorized.value && !statusError.value && !busy.value && !activeTask.value)
-const canStop = computed(() => canReset.value && !clicking.value && desktopStatus.value?.enabled && desktopStatus.value.running)
+const stopTarget = computed(() => endKey(desktopStatus.value))
+const canStop = computed(() => canReset.value && !clicking.value && !checkingStop.value && !!stopTarget.value)
+const permission = computed(() => privilegeHint(desktopStatus.value))
 watch(editContext, () => {
   replaceDialog.value = null
-  resetDialog.value = stopDialog.value = false
+  resetDialog.value = false
+  stopDialog.value = ''
   manual.value = ''
 })
 watch(canReset, allowed => { if (!allowed) resetDialog.value = false })
-watch(canStop, allowed => { if (!allowed) stopDialog.value = false })
+watch([canStop, stopTarget], () => { stopDialog.value = '' }, { flush: 'sync' })
 function requestChange(section, action) {
   if (!canEdit.value) return
   const saved = section === 'imagekey' ? imageKey.value : dbKey.value
@@ -90,14 +95,18 @@ function confirmChange() {
   replaceDialog.value = null
   if (canEdit.value && change?.context === editContext.value) change.action()
 }
-const needLive = computed(() => {
+// 在展开的登录画面进入聊天后补一帧，已登录时直接打开向导不主动预览。
+const afterLogin = ref(false)
+let loginVisible = false
+const periodic = computed(() => {
   const d = desktopStatus.value
-  return authorized.value && !statusError.value && !!runtime.value && d?.enabled && d.running &&
-    (d.state === 'login' || (d.state === 'unknown' && d.width > 0 && d.height > 0) ||
-      (d.state === 'chat' && (keytoolRunning.value || imagekeyRunning.value)))
+  return d?.state === 'login' || (d?.state === 'unknown' && d.width > 0 && d.height > 0) ||
+    (d?.state === 'chat' && (keytoolRunning.value || imagekeyRunning.value))
 })
+const needLive = computed(() => authorized.value && !statusError.value && !!runtime.value &&
+  hasPreviewTarget(desktopStatus.value) && (periodic.value || afterLogin.value || !!clickWarning.value))
 const live = computed(() => needLive.value && !collapsed.value)
-const locked = computed(() => busy.value || clicking.value || !natural.value.w || frameStale.value || viewOnly.value)
+const locked = computed(() => busy.value || clicking.value || !!clickWarning.value || !natural.value.w || frameStale.value || viewOnly.value)
 watch(needLive, needed => { if (!needed) collapsed.value = false })
 watch(() => live.value && windowKey(desktopStatus.value), key => {
   clearTimeout(clickTimer)
@@ -124,18 +133,29 @@ const scanElapsedText = computed(() => {
 })
 const chipText = (state) => ({ idle: '待开始', running: '进行中', ok: '已完成', failed: '未通过', cancelled: '已取消' }[state] || state)
 function shortWxid(id) { return !id ? '未知' : id.length > 12 ? `${id.slice(0, 8)}…${id.slice(-3)}` : id }
-async function loadStatus() {
-  if (pending || disposed || document.hidden) return
+async function loadStatus({ force = false, reprobe = false } = {}) {
+  if (disposed || document.hidden || (pending && !force)) return
+  pending?.abort()
   const controller = pending = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 7000)
   const options = { silent: true, cache: 'no-store', signal: controller.signal }
   const [res, desktop] = await Promise.all([
-    request('/api/wizard/status', options), request('/api/desktop/status', options),
+    request('/api/wizard/status', options), request(reprobe ? '/api/desktop/status?reprobe=true' : '/api/desktop/status', options),
   ])
   clearTimeout(timeout)
   if (pending !== controller) return
   pending = null
-  desktopStatus.value = desktop.ok && desktop.data?.ok ? desktop.data : null
+  const next = desktop.ok && desktop.data?.ok ? desktop.data : null
+  // 登录窗关闭和主窗出现之间可能暂时没有可预览的窗口。
+  if (['login', 'unknown'].includes(desktopStatus.value?.state)) loginVisible = live.value
+  if (next?.state === 'chat' && next.logged_in && hasPreviewTarget(next)) {
+    afterLogin.value = loginVisible || (afterLogin.value && next.instance_id === desktopStatus.value?.instance_id)
+    loginVisible = false
+  } else {
+    afterLogin.value = false
+    if (!next?.enabled || next.process_state === 'exited' || !res.data?.disclaimer_accepted) loginVisible = false
+  }
+  desktopStatus.value = next
   desktopError.value = desktopStatus.value ? '' : desktop.data?.error || '暂时无法读取微信状态'
   if (!res.ok || !res.data?.ok || !res.data.steps?.disclaimer || typeof res.data.disclaimer_accepted !== 'boolean') {
     statusError.value = res.data?.error || '暂时无法确认接入进度，请检查面板连接。'
@@ -150,6 +170,7 @@ async function loadStatus() {
   } else if (!acceptedTouched) {
     accepted.value = false
   }
+  return true
 }
 function invalidate() {
   pending?.abort()
@@ -169,10 +190,11 @@ async function call(path, body, okMsg) {
   pending?.abort()
   pending = null
   busy.value = false
-  if (res.ok && res.data?.ok) { if (okMsg) toast(okMsg, 'success'); await loadStatus(); return true }
-  toast(res.data?.error || `请求失败 (${res.status})`, 'error')
-  await loadStatus()
-  return false
+  const ok = res.ok && res.data?.ok
+  if (!ok) toast(res.data?.error || `请求失败 (${res.status})`, 'error')
+  else if (okMsg) toast(okMsg, 'success')
+  if (await loadStatus() && live.value) refreshShot()
+  return !!ok
 }
 const accept = () => call('/api/wizard/disclaimer', {}, '免责声明已确认')
 const startDbkey = () => call('/api/wizard/dbkey/start', {}, '基础配置任务已启动')
@@ -193,15 +215,25 @@ async function startWeChat() {
   await call('/api/desktop/start')
 }
 async function stopWeChat() {
-  stopDialog.value = false
-  if (!canStop.value) return
-  await call('/api/desktop/stop')
+  const expected = stopDialog.value
+  if (!canStop.value || !expected || expected !== stopTarget.value) return
+  const { instance_id } = desktopStatus.value
+  const context = editContext.value
+  checkingStop.value = true
+  const fresh = await loadStatus({ force: true })
+  checkingStop.value = false
+  if (disposed || document.hidden) return
+  if (!fresh || !canStop.value || stopTarget.value !== expected || editContext.value !== context) {
+    toast('微信状态已变化或无法核对，操作已取消。请重新确认。', 'error')
+    return
+  }
+  await call('/api/desktop/stop', { instance_id }, '已结束隔离桌面上的微信')
 }
 async function onClickShot(event) {
   if (locked.value || !live.value) return
   const src = imgUrl.value
   const error = await click(event)
-  if (!live.value || disposed || document.hidden) return
+  if (!live.value || disposed || document.hidden || clickWarning.value || src !== imgUrl.value) return
   if (error) return toast(error, 'error')
   clickTimer = setTimeout(() => { if (live.value && src === imgUrl.value) refreshShot() }, 300)
 }
@@ -217,7 +249,7 @@ onMounted(() => {
     if (pending || document.hidden) return
     const src = imgUrl.value
     await loadStatus()
-    if (!disposed && autoRefresh.value && live.value && !clicking.value && src === imgUrl.value) refreshShot()
+    if (!disposed && periodic.value && autoRefresh.value && live.value && !busy.value && !clicking.value && src === imgUrl.value) refreshShot()
   }, 2000)
 })
 onBeforeUnmount(() => {
@@ -255,9 +287,20 @@ onBeforeUnmount(() => {
             <button class="btn btn-outline btn-sm" @click="retry">重试</button>
           </div>
           <p v-if="desktopStatus?.error" class="err">{{ desktopStatus.error }}</p>
+          <p v-if="desktopStatus?.restart_required" class="hint">隔离桌面配置已更改，重启桥接后生效。当前仍使用原配置。</p>
+          <p v-if="desktopStatus?.restore_pending" class="err" role="alert">{{ restoreHint }}</p>
+          <p v-if="permission" class="err">{{ permission }}</p>
+          <p v-if="clickWarning" class="err" role="alert">{{ clickWarning }}</p>
+          <p v-if="endKey(desktopStatus, true)" class="hint">默认桌面上的微信可能影响启动，请前往<a href="#/desktop">微信画面</a>核对。</p>
           <p v-if="dbKey.error" class="err">{{ dbKey.error }}</p>
           <dl class="facts">
-            <div><dt>微信账号</dt><dd>{{ report.account ? shortWxid(report.account) : '待确认' }}</dd></div>
+            <div>
+              <dt>微信账号</dt>
+              <dd class="account-state">
+                <span>{{ loginLabel(desktopStatus) }}</span>
+                <span v-if="report.loggedIn">{{ report.account ? shortWxid(report.account) : '账号待确认' }}</span>
+              </dd>
+            </div>
             <div><dt>基础配置</dt><dd><span :class="basicStatus.tone">{{ basicStatus.label }}</span> {{ dbKey.present && !report.matched ? shortWxid(dbKey.wxid) : '' }}</dd></div>
             <div><dt>桥接服务</dt><dd>{{ facts.bridge }}</dd></div>
             <div><dt>本地收件源</dt><dd>{{ facts.inbound }}</dd></div>
@@ -270,7 +313,12 @@ onBeforeUnmount(() => {
             <span>{{ report.loggedIn ? '基础配置任务仍在运行。' : dbkey.message || '基础配置进行中…' }}</span>
             <button class="btn btn-outline" :disabled="busy" @click="cancelDbkey">取消</button>
           </div>
-          <button v-if="desktopStatus?.enabled && !desktopStatus.running && desktopStatus.exe_found" class="btn" :disabled="busy" @click="startWeChat">启动微信</button>
+          <button v-if="desktopStatus?.enabled && desktopStatus.process_state === 'exited' && desktopStatus.exe_found" class="btn" :disabled="busy" @click="startWeChat">启动微信</button>
+          <div v-if="needsInspection(desktopStatus)" class="notice">
+            <span>重新核实会尝试接管隔离微信；确认没有运行中的实例时会启动微信。</span>
+            <button class="btn btn-outline" :disabled="busy || clicking" @click="startWeChat">重新核实微信</button>
+          </div>
+          <button v-if="desktopStatus?.enabled && !desktopStatus.running && desktopStatus.exe_found === false" class="btn btn-outline" :disabled="busy" @click="loadStatus({ force: true, reprobe: true })">重新检测微信程序</button>
           <button v-if="needLive && collapsed" class="btn btn-outline" @click="collapsed = false">展开微信画面</button>
         </section>
         <aside v-if="live" class="card wizard-card" aria-label="微信画面">
@@ -280,7 +328,7 @@ onBeforeUnmount(() => {
               <button class="btn btn-outline btn-sm" @click="collapsed = true">收起画面</button>
             </div>
           </div>
-          <p class="hint">请核对画面中的账号。刷新时可能短暂切换桌面。</p>
+          <p class="hint">请核对画面中的账号。只有手动刷新画面时才可能短暂切换桌面。</p>
           <div class="shot-wrap">
             <img v-if="imgUrl" :src="imgUrl" class="shot" alt="隔离桌面上的微信窗口" :aria-disabled="!!locked" @load="onImgLoad" @error="onImgError" @click="onClickShot" />
             <span v-else-if="shotError" role="alert" class="err">{{ shotError }}</span>
@@ -288,8 +336,11 @@ onBeforeUnmount(() => {
           </div>
           <p role="status" class="hint frame-time">{{ clicking ? '正在核对窗口，请勿重复点击。' : natural.w && viewOnly ? '无法核对窗口或操作权限，当前画面仅供查看。' : natural.w && frameStale && !refreshing ? '画面已过期，请刷新后再点击。' : shotAt && !locked ? `更新于 ${shotAt}，点击会转发到微信。` : shotAt }}</p>
           <div class="step-footer">
-            <label class="chk"><input type="checkbox" v-model="autoRefresh" />每 2 秒自动刷新画面</label>
-            <button class="btn btn-outline btn-sm" :disabled="clicking" @click="refreshShot">刷新微信画面</button>
+            <span v-if="desktopStatus.restore_pending" class="hint">请先确认已切回原桌面。</span>
+            <span v-else-if="autoPaused || clickWarning" class="hint">自动刷新已暂停，请手动刷新核对。</span>
+            <label v-else-if="periodic" class="chk"><input type="checkbox" v-model="autoRefresh" />每 2 秒自动刷新画面</label>
+            <span v-else class="hint">登录后不再定时刷新。</span>
+            <button class="btn btn-outline btn-sm" :disabled="busy || clicking || refreshing || desktopStatus.restore_pending" @click="refreshShot({ reprobe: true })">刷新微信画面</button>
           </div>
         </aside>
         <section v-if="imagekeyRunning || verify.state === 'running'" class="card wizard-card">
@@ -349,7 +400,7 @@ onBeforeUnmount(() => {
             </div>
             <div v-if="desktopStatus?.enabled && desktopStatus.running" class="maintenance-row">
               <p class="step-description">关闭隔离桌面上的微信，消息收发会中断。</p>
-              <button class="btn btn-outline-danger" :disabled="!canStop" @click="stopDialog = true">结束微信</button>
+              <button class="btn btn-outline-danger" :disabled="!canStop" @click="stopDialog = stopTarget">结束微信</button>
             </div>
           </details>
         </section>
@@ -374,12 +425,12 @@ onBeforeUnmount(() => {
       @confirm="resetWizard"
     />
     <ConfirmDialog
-      :open="stopDialog"
+      :open="!!stopDialog"
       title="结束隔离桌面上的微信"
       message="结束微信会中断登录和消息收发，未发送的内容可能丢失。"
       confirm-text="结束微信"
       :danger="true"
-      @cancel="stopDialog = false"
+      @cancel="stopDialog = ''"
       @confirm="stopWeChat"
     />
   </div>
@@ -398,6 +449,7 @@ h2 { font-size:19px; font-weight:600; margin-bottom:6px; }
 .facts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; margin:18px 0 8px; }
 dt, summary span { color:var(--muted); font-size:12px; font-weight:400; }
 dd { margin:3px 0; font-weight:500; }
+.account-state { display:flex; flex-wrap:wrap; gap:2px 8px; overflow-wrap:anywhere; }
 .options, .terms-panel { padding:0 20px; box-shadow:none; }
 .options details + details { border-top:1px solid var(--border); }
 summary { cursor:pointer; padding:16px 0; font-weight:600; }

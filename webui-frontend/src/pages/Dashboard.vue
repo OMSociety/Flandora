@@ -26,13 +26,19 @@ const count = n => Number.isSafeInteger(n) ? fmt(n) : '—'
 let desktopRequest
 async function loadDesktop(reset = false) {
   desktopRequest?.abort()
+  desktopRequest = null
   if (reset || document.hidden || !runtime.value) desktop.value = null
   if (document.hidden || !runtime.value) return
   const controller = desktopRequest = new AbortController()
-  const res = await request('/api/desktop/status', {
-    silent: true, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(7000)]),
-  })
-  if (!controller.signal.aborted) desktop.value = res.ok && res.data?.ok ? res.data : null
+  const timer = setTimeout(() => controller.abort(), 7000)
+  try {
+    const res = await request('/api/desktop/status', { silent: true, signal: controller.signal })
+    if (desktopRequest !== controller) return
+    desktop.value = !controller.signal.aborted && res.ok && res.data?.ok === true ? res.data : null
+  } finally {
+    clearTimeout(timer)
+    if (desktopRequest === controller) desktopRequest = null
+  }
 }
 watch([() => !!runtime.value, () => runtime.value?.self?.wxid, () => runtime.value?.running], () => loadDesktop(true), { immediate: true })
 const healthHint = computed(() => {
@@ -45,8 +51,12 @@ const healthHint = computed(() => {
   if (s.inbound.ready === false) return '本地收件源尚未就绪，请查看「接入向导」。'
   if (s.ob.connected === false) return '尚无 OneBot 客户端连接，请核对「节点配置」。'
   if (s.window === null) return '未检测到发送窗口，请核对「微信画面」。'
+  const d = desktop.value
+  if (d?.state === 'chat' && d.logged_in === true) {
+    if (!d.wxid || !s.self?.wxid) return '微信与桥接账号待确认，请核对「接入向导」。'
+    if (d.wxid !== s.self.wxid) return '微信与桥接账号不一致，请核对「接入向导」。'
+  }
   if (login.value !== '已登录' || !s.inbound.ready || !s.ob.connected || !s.window || s.paused !== false) return '部分状态待确认，请核对下方信息。'
-  if (desktop.value.wxid && s.self?.wxid && desktop.value.wxid !== s.self.wxid) return '微信与桥接账号不一致，请核对「接入向导」。'
   return '已检测到发送窗口，发送结果以收发记录为准。'
 })
 
@@ -94,8 +104,13 @@ async function applyControl(action) {
   await refreshStatus(true)
   busy.value = false
 }
+let statsRequest
 async function loadStats() {
-  const res = await get('/api/stats', true)
+  statsRequest?.abort()
+  const controller = statsRequest = new AbortController()
+  const res = await request('/api/stats', { silent: true, signal: controller.signal })
+  if (controller.signal.aborted) return
+  statsRequest = null
   statsError.value = !res.ok || !res.data?.today || !Array.isArray(res.data.hourly) || !Array.isArray(res.data.top_contacts)
   stats.value = statsError.value ? { today: {}, hourly: [], top_contacts: [] } : res.data
 }
@@ -111,6 +126,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', loadDesktop)
   desktopRequest?.abort()
+  desktopRequest = null
+  statsRequest?.abort()
   if (offMessage) offMessage()
   if (statsTimer) clearInterval(statsTimer)
 })

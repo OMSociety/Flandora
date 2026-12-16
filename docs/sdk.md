@@ -19,7 +19,9 @@ client = FlandoraWS("ws://127.0.0.1:7999", token="")
 @client.on("message")
 def handle(event):
     if event["message_type"] == "group" and event.get("is_mentioned"):
-        result = client.send_group_msg(event["group_id"], MessageChain().at(event["user_id"]).text(" 收到"))
+        result = client.send_group_msg(
+            event["group_id"], MessageChain().at(event["user_id"]).text(" 收到")
+        )
         if result.get("failed_segments"):
             print("请核对会话：", result["failed_details"])
 

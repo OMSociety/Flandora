@@ -10,12 +10,14 @@ import asyncio
 import base64
 import os
 import sys
+from contextlib import nullcontext
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from flandora import action_catalog, ob_ids, ob_protocol  # noqa: E402
+from flandora.domain import SendOutcome, SendStatus  # noqa: E402
 from flandora.runtime import RUNTIME  # noqa: E402
 
 PAYLOAD = "第一行\n第二行\n".encode()
@@ -25,16 +27,13 @@ class FakeSender:
     def __init__(self):
         self.files: list[tuple[str, str, bytes]] = []
 
-    def send_text(self, contact: str, text: str) -> bool:
-        return True
+    def send_batch(self):
+        return nullcontext()
 
-    def send_file(self, contact: str, path: str) -> bool:
+    def send_file(self, contact: str, path: str) -> SendOutcome:
         with open(path, "rb") as fh:
             self.files.append((contact, path, fh.read()))
-        return True
-
-    def send_mention_text(self, contact: str, names: list[str], text: str) -> bool:
-        return True
+        return SendOutcome(SendStatus.SENT)
 
 
 def _call(payload: dict) -> dict:

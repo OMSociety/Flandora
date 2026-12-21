@@ -89,21 +89,6 @@ def test_hand_typed_at_stays_text(isolated_ids, monkeypatch):
     assert not pushed[0]["is_mentioned"]
 
 
-def test_group_message_without_mention_is_reported(isolated_ids, monkeypatch):
-    """没 @ 机器人的群消息也照发：要不要回由客户端判断。"""
-    bridge = _make_bridge()
-    pushed = _capture(monkeypatch)
-
-    bridge.emit_message(dict(GROUP_MSG))
-
-    assert len(pushed) == 1, pushed
-    event = pushed[0]
-    assert event["message_type"] == "group"
-    assert event["sender"]["nickname"] == "张三"
-    assert _text_of(event) == GROUP_MSG["content"]
-    assert event["is_mentioned"] is False
-
-
 def test_group_name_learning_logs_only_on_first_sight_and_rename(isolated_ids, monkeypatch, caplog):
     """同一个群继续来消息不重复记名字：只在首次见到或群改名时留下 [群名学习]。"""
     bridge = _make_bridge()
@@ -219,8 +204,8 @@ def test_should_ignore_drops_messages_from_the_bot_itself():
     )
 
 
-def test_pushed_event_carries_integer_ids(isolated_ids, monkeypatch):
-    """事件里的 user_id / group_id / message_id 都是整数，且由 ID 层给号。"""
+def test_unmentioned_group_message_is_reported_with_integer_ids(isolated_ids, monkeypatch):
+    """未提及机器人的群消息也要完整上报，是否回复由客户端判断。"""
     bridge = _make_bridge()
     pushed = _capture(monkeypatch)
 
@@ -229,6 +214,8 @@ def test_pushed_event_carries_integer_ids(isolated_ids, monkeypatch):
     assert len(pushed) == 1, pushed
     event = pushed[0]
     assert event["message_type"] == "group"
+    assert _text_of(event) == GROUP_MSG["content"]
+    assert event["is_mentioned"] is False
     assert isinstance(event["user_id"], int) and event["user_id"] > 0
     assert isinstance(event["group_id"], int) and event["group_id"] > 0
     assert isinstance(event["message_id"], int) and event["message_id"] > 0

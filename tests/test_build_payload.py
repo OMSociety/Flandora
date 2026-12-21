@@ -20,39 +20,24 @@ import build
 from tools import sync_version
 
 
-def test_installer_sources_expand_to_real_filenames():
+def test_installer_sources_expand_to_the_expected_layout():
     sources = build.installer_sources()
-    assert sources
     assert all("{" not in source for source in sources)
+    assert {"Flandora.exe", "Flandora-Bridge.exe", "tools/Flandora-KeyTool.exe"} <= set(sources)
 
 
 def test_installer_sources_match_the_payload_list():
     sources = build.installer_sources()
     files = {source for source in sources if not source.endswith("*")}
     dirs = {source[:-2] for source in sources if source.endswith("/*")}
-    for name in build.REQUIRED_PAYLOAD:
-        if name in files:
-            continue
-        # 目录形式的引用（docs\*、tools\ffmpeg\*）覆盖该目录自身与它下面的条目
+    assert build.installer_manifest() == files | dirs
+    required = set(build.REQUIRED_PAYLOAD)
+    assert files <= required
+    for name in required - files:
         assert any(name == rel or name.startswith(f"{rel}/") for rel in dirs), name
-
-
-def test_manifest_is_exactly_the_required_payload():
+    for rel in dirs - required:
+        assert any(name.startswith(f"{rel}/") for name in required), rel
     assert build.manifest_problems() == []
-    manifest = build.installer_manifest()
-    for name in build.REQUIRED_PAYLOAD:
-        assert name in manifest or any(name.startswith(f"{rel}/") for rel in manifest), name
-    for rel in manifest:
-        assert rel in build.REQUIRED_PAYLOAD or any(
-            name.startswith(f"{rel}/") for name in build.REQUIRED_PAYLOAD
-        ), rel
-
-
-def test_entry_exe_and_bridge_sit_in_the_root_and_keytool_in_tools():
-    sources = build.installer_sources()
-    assert "Flandora.exe" in sources
-    assert "Flandora-Bridge.exe" in sources
-    assert "tools/Flandora-KeyTool.exe" in sources
 
 
 def test_build_info_covers_every_payload_file(tmp_path, monkeypatch):

@@ -11,6 +11,7 @@ import os
 import sys
 import time
 import wave
+from contextlib import nullcontext
 
 import pytest
 
@@ -19,39 +20,36 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from flandora import action_catalog, ob_ids, ob_protocol, ob_store  # noqa: E402
+from flandora.domain import SendOutcome, SendStatus
 from flandora.runtime import RUNTIME
+
+SENT = SendOutcome(SendStatus.SENT)
+FAILED = SendOutcome(SendStatus.FAILED)
 
 
 class FakeSender:
-    """记录调用结果的假发送器；send_image/其他一律当失败。"""
+    """默认确认发送；异常路径由用例指定单段回执。"""
 
-    def __init__(self, ok: bool = True):
-        self.ok = ok
+    def __init__(self):
         self.texts: list[tuple[str, str]] = []
         self.files: list[tuple[str, str, bytes]] = []
         self.mentions: list[tuple[str, list[str], str]] = []
-        self._last_error = ""
 
-    def send_text(self, contact: str, text: str) -> bool:
-        if self.ok:
-            self.texts.append((contact, text))
-        return self.ok
+    def send_batch(self):
+        return nullcontext()
 
-    def send_file(self, contact: str, path: str) -> bool:
+    def send_text(self, contact: str, text: str) -> SendOutcome:
+        self.texts.append((contact, text))
+        return SENT
+
+    def send_file(self, contact: str, path: str) -> SendOutcome:
         with open(path, "rb") as fh:
-            payload = fh.read()
-        if self.ok:
-            self.files.append((contact, path, payload))
-        return self.ok
+            self.files.append((contact, path, fh.read()))
+        return SENT
 
-    def send_mention_text(self, contact: str, names: list[str], text: str) -> bool:
-        if self.ok:
-            self.mentions.append((contact, names, text))
-        return self.ok
-
-    def last_error(self) -> str:
-        """与真实发送器同一接口：派发层会把这条原因写进失败响应。"""
-        return self._last_error
+    def send_mention_text(self, contact: str, names: list[str], text: str) -> SendOutcome:
+        self.mentions.append((contact, names, text))
+        return SENT
 
 
 def _call(payload: dict) -> dict:
@@ -158,16 +156,23 @@ def test_unsupported_segment_reports_failure(monkeypatch, isolated_ids):
     assert sender.texts == []
 
 
-def test_video_segment_is_sent_as_file(monkeypatch, isolated_ids, tmp_path):
+@pytest.mark.parametrize(
+    "kind,filename,header",
+    [
+        ("video", "clip.mp4", b"\x00\x00\x00\x18ftypmp42"),
+        ("record", "hello.mp3", b"ID3\x04" + bytes(6)),
+    ],
+)
+def test_local_media_is_sent_as_file(monkeypatch, isolated_ids, tmp_path, kind, filename, header):
     sender = FakeSender()
     uid = _prepare(monkeypatch, sender)
-    path = tmp_path / "clip.mp4"
-    payload = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    path = tmp_path / filename
+    payload = header + bytes(32)
     path.write_bytes(payload)
     resp = _call(
         {
             "action": "send_private_msg",
-            "params": {"user_id": uid, "message": [{"type": "video", "data": {"file": str(path)}}]},
+            "params": {"user_id": uid, "message": [{"type": kind, "data": {"file": str(path)}}]},
         }
     )
     assert resp["status"] == "ok"
@@ -258,27 +263,6 @@ def test_send_to_unknown_id_reports_failure(monkeypatch, isolated_ids):
     assert resp["retcode"] == action_catalog.RETCODE_NOT_FOUND
     assert "未知的 user_id" in resp["message"]
     assert sender.texts == []
-
-
-def test_record_segment_is_sent_as_file(monkeypatch, isolated_ids, tmp_path):
-    sender = FakeSender()
-    uid = _prepare(monkeypatch, sender)
-    path = tmp_path / "hello.mp3"
-    payload = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\x00" * 32
-    path.write_bytes(payload)
-    resp = _call(
-        {
-            "action": "send_private_msg",
-            "params": {
-                "user_id": uid,
-                "message": [{"type": "record", "data": {"file": str(path)}}],
-            },
-        }
-    )
-    assert resp["status"] == "ok"
-    assert resp["data"]["message_id"] > 0
-    assert sender.files and sender.files[0][0] == "张三"
-    assert sender.files[0][2] == payload
 
 
 def test_inline_record_extension_matches_the_container(monkeypatch, isolated_ids):
@@ -452,14 +436,49 @@ def test_reply_only_message_reports_not_implemented(monkeypatch, isolated_ids):
     assert sender.texts == []
 
 
-def test_sender_failure_is_reported(monkeypatch, isolated_ids):
-    sender = FakeSender(ok=False)
+@pytest.mark.parametrize("reason", ["", "输入框有清不掉的残留"])
+def test_sender_failure_is_reported_without_archiving(monkeypatch, isolated_ids, caplog, reason):
+    sender = FakeSender()
+    sender.send_text = lambda *_: SendOutcome(SendStatus.FAILED, text=reason)
     uid = _prepare(monkeypatch, sender)
+    store = ob_store.message_store()
+    before = store.count()
     resp = _call({"action": "send_private_msg", "params": {"user_id": uid, "message": "hi"}})
     assert resp["status"] == "failed"
     assert resp["retcode"] == action_catalog.RETCODE_INTERNAL
-    assert "发送失败" in resp["message"]
+    assert "文字发送失败" + (f"（{reason}）" if reason else "") in resp["message"]
     assert "message_id" not in resp["data"]
+    assert store.count() == before
+    assert "消息发送失败或未获确认" not in caplog.text
+
+
+def test_submitted_segments_never_claim_message_ids(monkeypatch, isolated_ids):
+    sender = FakeSender()
+    sender.send_image = lambda *_: SendOutcome(SendStatus.SUBMITTED, text="已提交")
+    gid, _ = _prepare_group(monkeypatch, sender, [])
+    archived = []
+    monkeypatch.setattr(ob_protocol, "_archive_sent", lambda mid, *_: archived.append(mid))
+
+    def send(message):
+        return _call(
+            {"action": "send_group_msg", "params": {"group_id": gid, "message": message}, "echo": 9}
+        )
+
+    image = {"type": "image", "data": {"file": "base64://YWJj"}}
+    assert send([image] * 3) == {
+        "status": "async",
+        "retcode": 1,
+        "data": {"submitted_segments": 3},
+        "echo": 9,
+    }
+    assert not archived
+    mixed = send([image, {"type": "music", "data": {}}])
+    assert mixed["status"] == "failed" and mixed["data"] == {"submitted_segments": 1}
+    assert "music" in mixed["message"] and "结果不确定" not in mixed["message"]
+
+    partial = send([image, {"type": "text", "data": {"text": "正文"}}])
+    assert partial["status"] == "ok" and len(archived) == 1
+    assert partial["data"] == {"message_id": archived[0], "submitted_segments": 1}
 
 
 def test_invalid_message_shape_is_bad_param(monkeypatch, isolated_ids):
@@ -581,35 +600,11 @@ def test_contradictory_message_type_is_reported(monkeypatch, isolated_ids):
 # ------------------------------------------------------- 失败原因与部分失败清单
 
 
-def test_failed_send_carries_the_sender_reason(monkeypatch, isolated_ids):
-    """发送失败要带上发送器记下的原因：只回「发送失败」看不出卡在哪一步。"""
-    sender = FakeSender(ok=False)
-    uid = _prepare(monkeypatch, sender)
-    sender._last_error = "输入框有清不掉的残留"
-    resp = _call(
-        {
-            "action": "send_private_msg",
-            "params": {"user_id": uid, "message": [{"type": "text", "data": {"text": "hi"}}]},
-        }
-    )
-    assert resp["status"] == "failed"
-    assert "输入框有清不掉的残留" in resp["message"]
-
-
 def test_partial_send_keeps_failure_before_a_success(monkeypatch, isolated_ids):
     sender = FakeSender()
     uid = _prepare(monkeypatch, sender)
 
-    def fail_text(contact, text):
-        sender._last_error = "正文输入：未发送"
-        return False
-
-    def succeed_file(contact, path):
-        sender._last_error = ""
-        return True
-
-    sender.send_text = fail_text
-    sender.send_file = succeed_file
+    sender.send_text = lambda *_: SendOutcome(SendStatus.FAILED, text="正文输入：未发送")
     segments = [
         {"type": "text", "data": {"text": "第一段"}},
         {"type": "video", "data": {"file": "base64://YWJj"}},
@@ -739,7 +734,7 @@ def test_multi_send_ids_and_summary_survive_readback(
     def confirm(contact, text):
         if early:
             assert readback(text) is None
-        return text != "不明"
+        return FAILED if text == "不明" else SENT
 
     sender.send_text = confirm
 
@@ -780,7 +775,7 @@ def test_late_duplicate_text_cannot_take_next_send_id(
     uid = _prepare(monkeypatch, sender)
     talker = ob_ids.handle_of(uid)
     results = iter((*initial, True))
-    sender.send_text = lambda contact, text: next(results)
+    sender.send_text = lambda contact, text: SENT if next(results) else FAILED
 
     def send(count):
         message = [{"type": "text", "data": {"text": "同文"}} for _ in range(count)]
@@ -864,8 +859,7 @@ def test_sent_archive_is_best_effort(monkeypatch, isolated_ids, isolated_store, 
 
     def send(contact, text):
         calls.append((contact, text))
-        sender._last_error = "未确认"
-        return text == "乙"
+        return SENT if text == "乙" else SendOutcome(SendStatus.FAILED, text="未确认")
 
     def unavailable(*args, **kwargs):
         raise RuntimeError("归档不可用")
@@ -885,20 +879,3 @@ def test_sent_archive_is_best_effort(monkeypatch, isolated_ids, isolated_store, 
     assert len(reads) == 1
     if not failure:
         assert store.get(resp["data"]["message_id"])["group_name"] == "群名称"
-
-
-def test_failed_send_is_not_archived(monkeypatch, isolated_ids):
-    """一段都没发出去时不留存档：存档里只应有真正送达的消息。"""
-    sender = FakeSender(ok=False)
-    uid = _prepare(monkeypatch, sender)
-    store = ob_store.message_store()
-    before = store.count()
-    resp = _call(
-        {
-            "action": "send_private_msg",
-            "params": {"user_id": uid, "message": [{"type": "text", "data": {"text": "hi"}}]},
-        }
-    )
-    assert resp["status"] == "failed"
-    # 存档为整场会话共用，这里看增量：一发都没出去就不该多出任何行
-    assert store.count() == before

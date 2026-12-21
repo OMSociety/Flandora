@@ -19,7 +19,7 @@ uia_sender.py — 微信消息发送器
 
 依赖:
   pip install uiautomation
-  发送图片/文件需要 PowerShell (Windows 自带)
+  发送文件需要 PowerShell (Windows 自带)
 """
 
 import ctypes
@@ -32,12 +32,14 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
-from functools import cached_property
+from dataclasses import dataclass
 
 from . import config
-from .domain.send import DraftConflict
+from .domain.send import SendOutcome, SendStatus
 from .win32 import windows as win32_windows
+from .win32.image_clipboard import image_clipboard
 
 log = logging.getLogger("flandora")
 
@@ -136,19 +138,12 @@ def staged_text_matches(want: str, got: str) -> bool:
 
 
 def mismatch_window(want: str, got: str) -> str:
-    """回读不符时的定位信息：第几个字起不同、两边的上下文、各自的长度。
-
-    只打前 40 个字看不出是「漏了一个换行」还是「多了一个杂字」——两种可能都说得通，
-    连位置一起报出来才能判断。
-    """
+    """回读可能来自他人改写的草稿，日志只记差异位置和长度。"""
     at = next(
         (i for i, (a, b) in enumerate(zip(want, got)) if a != b),
         min(len(want), len(got)),
     )
-    return (
-        f"第 {at} 个字起不同：期望 {want[max(0, at - 20) : at + 20]!r}，"
-        f"实得 {got[max(0, at - 20) : at + 20]!r}；长度 {len(want)}/{len(got)}"
-    )
+    return f"第 {at} 个字起不同；长度 {len(want)}/{len(got)}"
 
 
 _com_ready = threading.local()
@@ -171,16 +166,6 @@ def ensure_com() -> None:
     except Exception as e:  # noqa: BLE001 - 初始化不了也让后面的 UIA 调用自己报错
         log.debug(f"初始化 COM 失败：{e}")
     _com_ready.done = True
-
-
-class BaseSender:
-    """消息发送器基类"""
-
-    def send_text(self, contact: str, text: str) -> bool:
-        raise NotImplementedError
-
-    def send_image(self, contact: str, image_path: str) -> bool:
-        raise NotImplementedError
 
 
 # ================================================================
@@ -254,6 +239,20 @@ def _is_image_summary(summary: str) -> bool:
     return summary.strip() in ("[图片]", "[Photo]", "[Image]", "图片", "Photo", "Image")
 
 
+def _summary_status(summary: str | None, matches: Callable[[str], bool]) -> str:
+    """只用于诊断；带前缀的消息可能来自其他成员，不能作为发送凭证。"""
+    if summary is None:
+        return "不可读"
+    if not summary.strip():
+        return "空"
+    if matches(summary):
+        return "匹配"
+    parts = re.split(r"[:：]", summary, maxsplit=1)
+    if len(parts) == 2 and parts[0].strip() and matches(parts[1].strip()):
+        return "带前缀匹配"
+    return "不匹配"
+
+
 def _is_file_summary(summary: str, name: str) -> bool:
     content = summary.strip()
     return content == name or bool(
@@ -265,7 +264,29 @@ class _SessionConflict(Exception):
     """候选不唯一或已变化，不能退回搜索，也不能再操作输入框。"""
 
 
-class UiaSender(BaseSender):
+@dataclass
+class _Attempt:
+    """单次窗口操作的临时状态，仅在发送锁内共享，不供调用方回读。"""
+
+    stage: str = "发送准备"
+    error: str = ""
+    session_id: tuple[int, ...] | None = None
+    draft_conflict: bool = False
+    click_attempted: bool = False
+    receipt: str = ""
+
+    def failed(self) -> SendOutcome:
+        result = "结果不确定，请核对会话，勿重复发送" if self.click_attempted else "未发送"
+        issue = f"{self.stage}：{result}"
+        reason = f"{issue}；{self.error}" if self.error else issue
+        message = (
+            reason.removesuffix("；无法确认本次发送结果") + self.receipt if self.receipt else reason
+        )
+        log.error("[UIA失败] %s", message, extra={"send_issue": issue})
+        return SendOutcome(SendStatus.FAILED, text=reason, draft_conflict=self.draft_conflict)
+
+
+class UiaSender:
     """微信消息发送器：把输入以窗口消息定向投递给微信线程。"""
 
     WECHAT_TITLES = win32_windows.MAIN_WINDOW_TITLES
@@ -321,7 +342,9 @@ class UiaSender(BaseSender):
         managed_target: Callable[[str], dict | None] | None = None,
     ):
         self._lock = threading.Lock()
-        self._send_lock = threading.Lock()
+        self._send_lock = threading.RLock()
+        self._batch_active = False
+        self._batch_identity: tuple[int, int, float] | None = None
         self._auto = None
         self._ready = False
 
@@ -339,8 +362,6 @@ class UiaSender(BaseSender):
         self._last_contact = ""
         # 本次发送开始时的前台窗口（0 = 无需还原）
         self._fg_before = 0
-        # 在发送器交给工作线程之前初始化线程局部存储。
-        self._last_error = ""
 
         self.search_enabled = search_enabled
         # 是否允许发送时把微信窗口提到前台。关闭时发送通道整体不可用。
@@ -504,6 +525,10 @@ class UiaSender(BaseSender):
 
     def _bound_isolated_target(self) -> dict | None:
         info = self._isolated_target()
+        pinned = getattr(self, "_batch_identity", None)
+        if getattr(self, "_batch_active", False) and pinned is not None:
+            if not info or self._identity(info) != pinned:
+                return None
         if info and info["hwnd"] == self._hwnd and self._identity(info) == self._isolated_identity:
             return info
         return None
@@ -511,8 +536,9 @@ class UiaSender(BaseSender):
     def _verify_send_target(self) -> bool:
         if not self.isolated_desktop or self._bound_isolated_target():
             return True
+        self._attempt.draft_conflict = True
         self._invalidate_window()
-        self._last_error = "隔离桌面微信窗口已变化或无法核实，已取消发送"
+        self._attempt.error = "隔离桌面微信窗口已变化或无法核实，已取消发送"
         return False
 
     def _click_enter_wechat(self, info: dict) -> bool:
@@ -723,24 +749,6 @@ class UiaSender(BaseSender):
         info = self.current_window_info()
         return int(info["hwnd"]) if info else 0
 
-    @cached_property
-    def _send_state(self) -> threading.local:
-        # 发送锁只保护窗口操作。调用方读取结果时，另一线程可能已经开始发送。
-        return threading.local()
-
-    @property
-    def _last_error(self) -> str:
-        return getattr(self._send_state, "error", "")
-
-    @_last_error.setter
-    def _last_error(self, value: str):
-        self._send_state.error = value
-
-    def last_error(self) -> str:
-        if getattr(self._send_state, "draft_conflict", False):
-            return DraftConflict(self._last_error)
-        return self._last_error
-
     def rebind_window(self, hwnd: int) -> bool:
         """重新绑定到指定窗口（面板上的窗口选择）。hwnd=0 表示恢复自动查找。"""
         with self._lock:
@@ -837,6 +845,13 @@ class UiaSender(BaseSender):
                 except Exception:
                     pass
         else:
+            if self.isolated_desktop and getattr(self, "_batch_identity", None) is not None:
+                self._attempt.draft_conflict = True
+                self._attempt.error = (
+                    "本批隔离桌面微信窗口已变化或无法核实，已取消后续发送；请核对会话及草稿"
+                )
+                self._invalidate_window()
+                return False
             if self._window or self._hwnd:
                 log.warning("微信窗口已失效，重新查找...")
             self._invalidate_window()
@@ -871,8 +886,8 @@ class UiaSender(BaseSender):
             changed = enable_for_window(self._hwnd, verify)
         except AccessibilityError as exc:
             self._ready = False
-            self._last_error = f"微信无障碍发送控件不可用：{exc}；本次发送已取消"
-            log.error("[UIA失败] %s", self._last_error)
+            self._attempt.error = f"微信无障碍发送控件不可用：{exc}；本次发送已取消"
+            log.error("[UIA失败] %s", self._attempt.error)
             return False
         if changed:
             self._last_contact = ""
@@ -1244,7 +1259,7 @@ class UiaSender(BaseSender):
     def _session_cells(self):
         return self._chat_controls(self.SESSION_CELL_CLASS)
 
-    def _session_row(self, contact: str):
+    def _session_row(self, contact: str, *, for_clear: bool = False):
         """会话名和摘要取自同一次读取。控件标识只在一次发送内用于排除列表项替换。"""
         row = None
         summary = None
@@ -1253,6 +1268,8 @@ class UiaSender(BaseSender):
                 parts = (cell.Name or "").split("\n", 2)
             except Exception as exc:
                 raise _SessionConflict("无法核对会话列表") from exc
+            if for_clear and not parts[0]:
+                raise _SessionConflict("无法确认会话列表中是否有同名项")
             if parts[0] != contact:
                 continue
             if row is not None:
@@ -1265,11 +1282,11 @@ class UiaSender(BaseSender):
             try:
                 identity = tuple(row.GetRuntimeId()) or None
             except Exception as exc:
-                log.debug("无法读取会话项标识：%s", exc)
-        expected = getattr(self._send_state, "session_id", None)
+                log.debug("无法读取会话项标识：%s", type(exc).__name__)
+        expected = self._attempt.session_id
         if expected is not None and identity != expected:
             raise _SessionConflict("目标会话项已变化，无法核实发送目标")
-        self._send_state.session_id = identity
+        self._attempt.session_id = identity
         return row, summary
 
     def _session_summary(self, contact: str) -> str | None:
@@ -1423,16 +1440,20 @@ class UiaSender(BaseSender):
         """
         if not (self.search_enabled and contact and contact != self._last_contact):
             return True
-        if not self._ensure_window():
+        # 隔离发送只能复核已绑定的窗口，不能在切换会话时重新认领实例。
+        verify = self._verify_send_target if self.isolated_desktop else self._ensure_window
+        if not verify():
             return False
-        self._attach_input()
+        if not self._attach_input():
+            self._attempt.error = "切换会话前无法附着微信输入队列"
+            return False
         try:
             switched = self._switch_contact(contact)
         finally:
             self._detach_input()
         if not switched:
             self._last_contact = ""
-            self._last_error = _with_cancel_note(self._folded_hint(contact))
+            self._attempt.error = _with_cancel_note(self._folded_hint(contact))
             return False
         self._last_contact = contact
         return True
@@ -1441,82 +1462,140 @@ class UiaSender(BaseSender):
     # 发送文字
     # ================================================================
 
-    def send_text(self, contact: str, text: str) -> bool:
+    def send_text(self, contact: str, text: str) -> SendOutcome:
         return self._run_send(contact, self._send_text_impl, text)
 
-    def send_mention_text(self, contact: str, mentions: list[str], text: str) -> bool:
+    def send_mention_text(self, contact: str, mentions: list[str], text: str) -> SendOutcome:
         names = tuple(n for name in mentions or () if (n := str(name or "").strip()))
         if not names:
-            self._send_state.draft_conflict = False
-            self._last_error = "没有可以 @ 的成员名"
-            return self._send_failed("群提及")
+            return _Attempt("群提及", "没有可以 @ 的成员名").failed()
         return self._run_send(contact, self._send_text_impl, text, names)
 
-    def _send_failed(self, stage: str, *, uncertain: bool = False) -> bool:
-        result = "结果不确定，请核对会话，勿重复发送" if uncertain else "未发送"
-        issue = f"{stage}：{result}"
-        self._last_error = f"{issue}；{self._last_error}" if self._last_error else issue
-        log.error("[UIA失败] %s", self._last_error, extra={"send_issue": issue})
-        return False
-
-    def _run_send(self, contact: str, send: Callable[..., bool], *args) -> bool:
-        self._send_state.draft_conflict = False
+    def _run_send(self, contact: str, send: Callable[..., SendStatus], *args) -> SendOutcome:
         if not self._foreground_gate(contact):
-            self._last_error = "发送通道未启用或被前台占用"
-            return self._send_failed("发送通道")
+            return _Attempt("发送通道", "发送通道未启用或被前台占用").failed()
         with self._send_lock:
-            self._last_error = ""
-            self._send_state.stage = "发送准备"
-            self._send_state.click_attempted = False
+            attempt = self._attempt = _Attempt()
             try:
                 self._fg_before = self._foreground_window()
-                if send(contact, *args):
-                    return True
+                status = send(contact, *args)
+                if status is SendStatus.SENT:
+                    return SendOutcome(status)
+                if status is SendStatus.SUBMITTED:
+                    log.info("[UIA已提交] %s", attempt.receipt)
+                    return SendOutcome(status, text="已提交，微信摘要未更新")
             except Exception as e:
-                self._last_error = f"发送异常: {e}"
+                attempt.error = f"发送异常: {e}"
                 with self._lock:
                     self._invalidate_window()
             finally:
+                del self._attempt
                 try:
                     self._restore_foreground(self._fg_before)
                 except Exception as exc:
                     log.warning("无法恢复前台窗口：%s", exc)
                 self._fg_before = 0
-            return self._send_failed(
-                self._send_state.stage, uncertain=self._send_state.click_attempted
-            )
+            return attempt.failed()
 
-    def _focus_empty_input(self, contact: str) -> bool:
-        # 初读的值再稳定，也不能证明是本动作写入的内容。提及和附件同样需要空框。
-        initial = self._draft(contact)
-        if initial == "" and self._clear_input(contact, ""):
-            return True
-        self._send_state.draft_conflict = True
-        self._last_error = self._last_error or (
-            "输入框已有草稿，请先核对处理" if initial else "无法确认目标会话的输入框为空"
+    @contextmanager
+    def send_batch(self):
+        """将一次 execute 限定为一个发送批次，批次内保持隔离窗口绑定。"""
+        with self._send_lock:
+            if self._batch_active:
+                yield
+                return
+            self._batch_active = True
+            self._batch_identity = None
+            try:
+                yield
+            finally:
+                self._batch_identity = None
+                self._batch_active = False
+
+    def _batch_target_lost(self) -> bool:
+        self._attempt.draft_conflict = True
+        self._attempt.error = (
+            "本批隔离桌面微信窗口已变化或无法核实，已取消后续发送；请核对会话及草稿"
         )
+        self._invalidate_window()
         return False
 
-    def _clear_input(self, contact: str, expected: str) -> bool:
+    def _verify_batch_window(self) -> bool:
+        """批次已绑定隔离窗口时，后续动作仅在该窗口仍匹配时继续。"""
+        if not self.isolated_desktop or not getattr(self, "_batch_active", False):
+            return True
+        pinned = self._batch_identity
+        if pinned is None:
+            return True
+        if self._bound_isolated_target() is not None:
+            return True
+        return self._batch_target_lost()
+
+    def _claim_batch_window(self) -> bool:
+        """首个成功定位隔离窗口的动作固定批次身份，后续动作必须与其一致。"""
+        if not self.isolated_desktop or not getattr(self, "_batch_active", False):
+            return True
+        target = self._bound_isolated_target()
+        if target is None:
+            return self._batch_target_lost()
+        if self._batch_identity is None:
+            self._batch_identity = self._identity(target)
+        return True
+
+    def _focus_empty_input(self, contact: str) -> bool:
+        initial = self._draft(contact)
+        if initial is None:
+            self._attempt.error = "无法读取目标会话的输入框"
+        elif initial and not self.isolated_desktop:
+            self._attempt.error = "输入框已有草稿，请先核对处理"
+        elif self._clear_input(contact, initial):
+            return True
+        self._attempt.draft_conflict = True
+        return False
+
+    def _require_clear_target(self, contact: str) -> None:
+        # 仅凭桌面名、输入框标题或重新枚举出的窗口，不能授权删除草稿。
+        if self._managed_target is None or not self._verify_send_target():
+            raise _SessionConflict("无法核实隔离微信窗口")
+        if self._attempt.session_id is None:
+            raise _SessionConflict("无法核实目标会话项")
+        self._session_row(contact, for_clear=True)
+
+    def _clear_input(
+        self, contact: str, expected: str, attachment_ok: Callable[[], bool] | None = None
+    ) -> bool:
         """只操作核对过的输入控件。投递到主窗的退格可能落在另一会话。"""
+        isolated_clear = bool(expected and self.isolated_desktop)
+        if isolated_clear:
+            self._require_clear_target(contact)
         box = self._input_box()
         if box is None or box.Name != contact:
-            self._last_error = "无法确认目标会话，未清理输入框"
+            self._attempt.error = "无法确认目标会话，未清理输入框"
             return False
-        box.SetFocus()
+        focused = box.SetFocus()
         pattern = box.GetValuePattern()
+        if isolated_clear:
+            if not focused:
+                raise _SessionConflict("无法聚焦目标输入框")
+            self._require_clear_target(contact)
         if pattern.Value != expected or box.Name != contact or self._draft(contact) != expected:
-            self._last_error = "会话或草稿已变化，未清理输入框"
+            self._attempt.error = "会话或草稿已变化，未清理输入框"
             return False
         if not expected:
             return True
+        if attachment_ok and not attachment_ok():
+            self._attempt.error = "无法核实附件归属，未清理输入框"
+            return False
         try:
-            pattern.SetValue("")
+            cleared = pattern.SetValue("")
         except Exception as exc:
-            log.warning("ValuePattern 清空输入框失败: %s", exc)
-        if self._draft(contact) == "":
+            log.warning("ValuePattern 清空输入框失败: %s", type(exc).__name__)
+            cleared = False
+        if isolated_clear:
+            self._require_clear_target(contact)
+        if self._draft(contact) == "" and cleared is not False:
             return True
-        self._last_error = "输入框有清不掉的残留或无法回读，请核对会话"
+        self._attempt.error = "输入框有清不掉的残留或无法回读，请核对会话"
         return False
 
     def _draft(self, contact: str) -> str | None:
@@ -1525,9 +1604,9 @@ class UiaSender(BaseSender):
         try:
             if box is not None and box.Name == contact:
                 value = box.GetValuePattern().Value
-                return value if box.Name == contact else None
+                return value if isinstance(value, str) and box.Name == contact else None
         except Exception as exc:
-            log.debug("无法读取目标输入框：%s", exc)
+            log.debug("无法读取目标输入框：%s", type(exc).__name__)
         return None
 
     def _enter_text(self, contact: str, text: str, prefix: str) -> bool:
@@ -1560,7 +1639,7 @@ class UiaSender(BaseSender):
         if paste and not self._copy_text_to_clipboard(text):
             return False
         if self._draft(contact) != prefix:
-            self._send_state.draft_conflict = True
+            self._attempt.draft_conflict = True
             return False
         if paste:
             return self._paste_clipboard(expect_image=False)
@@ -1577,7 +1656,7 @@ class UiaSender(BaseSender):
         self._release_foreground()
         prefix = ""
         for name in names:
-            self._send_state.stage = "群提及"
+            self._attempt.stage = "群提及"
             if self._draft(contact) != prefix or not self._pick_mention(name):
                 return None
             self._release_foreground()
@@ -1585,10 +1664,10 @@ class UiaSender(BaseSender):
             if current is None or not _has_new_mention(current, name, prefix):
                 return None
             prefix = current
-        self._send_state.stage = "正文输入"
+        self._attempt.stage = "正文输入"
         if not self._enter_text(contact, text, prefix):
             return None
-        self._send_state.stage = "草稿检查"
+        self._attempt.stage = "草稿检查"
         self._release_foreground()
         got = self._draft(contact)
         if got and got.startswith(prefix):
@@ -1618,57 +1697,94 @@ class UiaSender(BaseSender):
                     rows.append((rect.top, identity))
             return [identity for _, identity in sorted(rows)]
         except Exception as exc:
-            log.debug("无法核对聊天区消息：%s", exc)
+            log.debug("无法核对聊天区消息：%s", type(exc).__name__)
             return None
 
-    def _dispatch(self, contact: str, staged: str, matches: Callable[[str], bool]) -> bool:
+    def _dispatch(
+        self,
+        contact: str,
+        staged: str,
+        matches: Callable[[str], bool],
+        attachment_ok: Callable[[], bool] | None = None,
+        *,
+        label: str = "消息",
+    ) -> SendStatus:
         """每次只点击一次。操作入队不等于微信已发送，结果不明时不能重投。"""
         before = self._session_summary(contact)
-        # 匹配规则会折叠空白、接受截断摘要。原始文字不同不代表消息是新的。
-        needs_bubble = before is None or matches(before)
-        bubbles = self._matching_bubbles(matches) if needs_bubble else None
-        self._send_state.stage = "按钮定位"
+        self._attempt.stage = "按钮定位"
         button = self._send_button()
         if button is None:
-            self._last_error = "无法唯一确定可用的微信发送按钮，已取消发送"
-            return False
+            self._attempt.error = "无法唯一确定可用的微信发送按钮，已取消发送"
+            return SendStatus.FAILED
         # 读取矩形涉及跨进程调用，坐标转换完再做最后一次会话核对。
         target = self._hwnd
         position = self._click_position(button, target)
         if position is None:
-            self._last_error = "无法定位发送按钮，已取消发送"
-            return False
-        self._send_state.stage = "草稿检查"
+            self._attempt.error = "无法定位发送按钮，已取消发送"
+            return SendStatus.FAILED
+        self._attempt.stage = "草稿检查"
         if not self._verify_send_target():
-            return False
-        self._session_summary(contact)
+            return SendStatus.FAILED
+        # 定位按钮时已出现的同文摘要或气泡，都不能证明随后的点击成功。
+        latest = self._session_summary(contact)
+        needs_bubble = any(old is None or matches(old) for old in (before, latest))
+        stable_preview = (
+            not needs_bubble
+            and bool(latest and latest.strip())
+            and latest == before
+            and self._attempt.session_id is not None
+        )
+        bubbles = None
+        if needs_bubble:
+            bubbles = self._matching_bubbles(matches)
+            # 遍历聊天区耗时，不能沿用遍历前的窗口、坐标和会话核验。
+            if self._click_position(button, target) != position:
+                self._attempt.stage = "按钮定位"
+                self._attempt.error = "无法确认发送按钮位置未变，已取消发送"
+                return SendStatus.FAILED
+            if not self._verify_send_target():
+                return SendStatus.FAILED
+            self._session_summary(contact)
+        if attachment_ok and not attachment_ok():
+            self._attempt.draft_conflict = True
+            self._attempt.error = "点击前无法核实附件，已取消发送"
+            return SendStatus.FAILED
         if not staged or self._draft(contact) != staged or target != self._hwnd:
-            self._send_state.draft_conflict = True
+            self._attempt.draft_conflict = True
             self._last_contact = ""
-            self._last_error = "目标会话或草稿已变化，已取消发送"
-            return False
+            self._attempt.error = "目标会话或草稿已变化，已取消发送"
+            return SendStatus.FAILED
         # 一次点击由多条窗口消息组成，返回失败或抛错也可能已有部分投递。
-        self._send_state.stage = "按钮点击"
-        self._send_state.click_attempted = True
+        self._attempt.stage = "按钮点击"
+        self._attempt.click_attempted = True
         if not self._post_click_at(target, position):
-            self._last_error = "发送按钮点击投递失败"
-            return False
-        self._send_state.stage = "发送确认"
+            self._attempt.error = "发送按钮点击投递失败"
+            return SendStatus.FAILED
+        self._attempt.stage = "发送确认"
         self._release_foreground()
+        summary = None
+        bubble_status = "无需"
+        if needs_bubble:
+            bubble_status = "旧项不可读" if bubbles is None else f"{len(bubbles)}→未查"
         deadline = time.monotonic() + 3.0
-        time.sleep(0.15)
-        for _ in range(9):
+        # 首次等待 0.15 秒，最多再等九次；最后一轮只等到截止点就复查。
+        delay = 0.15
+        for _ in range(10):
+            time.sleep(delay)
             draft = self._draft(contact)
             if draft not in (staged, ""):
-                self._send_state.draft_conflict = True
+                self._attempt.draft_conflict = True
                 break
             if draft == "":
                 summary = self._session_summary(contact)
+                stable_preview = stable_preview and summary == latest
                 if summary and matches(summary):
                     if not needs_bubble and self._draft(contact) == "":
-                        return True
+                        return SendStatus.SENT
                     if bubbles:
                         current = self._matching_bubbles(matches)
+                        count = len(current) if current is not None else "不可读"
+                        bubble_status = f"{len(bubbles)}→{count}"
                         # 允许旧气泡从顶部滚出，但必须有连续的旧尾部和一个新尾项。
                         if (
                             current
@@ -1677,12 +1793,29 @@ class UiaSender(BaseSender):
                             and current[:-1] == bubbles[-(len(current) - 1) :]
                             and self._draft(contact) == ""
                         ):
-                            return True
-            if time.monotonic() >= deadline:
+                            return SendStatus.SENT
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
-            time.sleep(0.35)
-        self._last_error = "无法确认本次发送结果"
-        return False
+            delay = min(remaining, 0.35)
+        # 只记录确认期已有采样的分类，不把控件文本或标识带入日志、面板提示或协议响应。
+        box = {None: "不可读", "": "空", staged: "原稿"}.get(draft, "已变化")
+        preview = _summary_status(summary, matches) if draft == "" else "未查"
+        if preview == "不匹配" and summary == latest:
+            preview = "仍为旧摘要"
+        self._attempt.receipt = f"（{label}，输入框={box}，摘要={preview}，气泡={bubble_status}）"
+        # 空框本身不证明成功。只在原窗口、同一会话项和旧摘要仍可复核时报告已提交。
+        if (
+            stable_preview
+            and draft == ""
+            and self._hwnd == target
+            and self._verify_send_target()
+            and self._session_summary(contact) == latest
+            and self._draft(contact) == ""
+        ):
+            return SendStatus.SUBMITTED
+        self._attempt.error = "无法确认本次发送结果"
+        return SendStatus.FAILED
 
     def _reattach_input(self) -> bool:
         """重新附着微信输入队列。
@@ -1694,7 +1827,9 @@ class UiaSender(BaseSender):
         self._detach_input()
         return self._attach_input()
 
-    def _paste_clipboard(self, expect_image: bool) -> bool:
+    def _paste_clipboard(
+        self, expect_image: bool, *, ready: Callable[[], bool] | None = None
+    ) -> bool:
         """用伪造 Ctrl 键态的 Ctrl+V 把剪贴板内容贴进输入框。
 
         修饰键状态是线程级的，PostMessage 投递的 Ctrl 进不了微信线程的键态，
@@ -1705,7 +1840,10 @@ class UiaSender(BaseSender):
         """
         user32 = self._user32_inst()
         if not self._reattach_input():
-            self._last_error = "粘贴前无法重新附着微信输入队列"
+            self._attempt.error = "粘贴前无法重新附着微信输入队列"
+            return False
+        if ready and not ready():
+            self._attempt.error = "粘贴前无法确认会话、草稿或剪贴板，已取消发送"
             return False
         user32.SetKeyboardState.argtypes = [ctypes.c_char_p]
         state = bytearray(256)
@@ -1727,13 +1865,13 @@ class UiaSender(BaseSender):
         staged = self._input_text()
         return self.IMAGE_MARK in staged if expect_image else bool(staged)
 
-    def _send_text_impl(self, contact: str, text: str, names: tuple[str, ...] = ()) -> bool:
+    def _send_text_impl(self, contact: str, text: str, names: tuple[str, ...] = ()) -> SendStatus:
         if _looks_like_pil_repr(text):
-            self._last_error = "正文里出现 PIL 对象的 repr（<PIL.Image …>），已拒绝发送"
-            return False
+            self._attempt.error = "正文里出现 PIL 对象的 repr（<PIL.Image …>），已拒绝发送"
+            return SendStatus.FAILED
         if not contact or not (text or names) or "\x00" in text:
-            self._last_error = "目标或正文为空，或者正文含空字符"
-            return False
+            self._attempt.error = "目标或正文为空，或者正文含空字符"
+            return SendStatus.FAILED
         return self._send_draft(
             contact,
             lambda: self._stage_text(contact, text, names),
@@ -1747,17 +1885,22 @@ class UiaSender(BaseSender):
         stage: Callable[[], str | None],
         matches: Callable[[str], bool],
         label: str,
-    ) -> bool:
-        self._send_state.session_id = None
-        self._send_state.draft_conflict = False
+        attachment_ok: Callable[[], bool] | None = None,
+    ) -> SendStatus:
         with self._lock:
             try:
-                return self._send_locked(contact, stage, matches, label)
+                return self._send_locked(contact, stage, matches, label, attachment_ok)
             except _SessionConflict as exc:
-                self._send_state.draft_conflict = True
+                self._attempt.draft_conflict = True
                 self._last_contact = ""
-                self._last_error = f"{exc}；请核对会话及草稿"
-                return False
+                self._attempt.error = f"{exc}；请核对会话及草稿"
+                return SendStatus.FAILED
+            except Exception as exc:
+                # 控件可能已写入才抛错，不能让同批下一段把现场当作旧稿清掉。
+                self._attempt.draft_conflict = True
+                self._invalidate_window()
+                self._attempt.error = f"发送控件异常（{type(exc).__name__}），请核对会话及草稿"
+                return SendStatus.FAILED
 
     def _send_locked(
         self,
@@ -1765,50 +1908,64 @@ class UiaSender(BaseSender):
         stage: Callable[[], str | None],
         matches: Callable[[str], bool],
         label: str,
-    ) -> bool:
-        self._send_state.stage = "窗口定位"
+        attachment_ok: Callable[[], bool] | None,
+    ) -> SendStatus:
+        self._attempt.stage = "窗口定位"
+        if not self._verify_batch_window():
+            return SendStatus.FAILED
         if not self._ensure_window():
-            return False
-        self._send_state.stage = "会话定位"
+            self._attempt.draft_conflict = bool(self.isolated_desktop)
+            return SendStatus.FAILED
+        if not self._claim_batch_window():
+            return SendStatus.FAILED
+        self._attempt.stage = "会话定位"
         if not self._prepare_target(contact):
-            return False
+            self._attempt.draft_conflict = bool(self.isolated_desktop)
+            return SendStatus.FAILED
         # 同一联系人连续发送、关闭搜索或经搜索选中，均需重新核实可见列表。
         self._session_summary(contact)
-        self._send_state.stage = "输入准备"
+        self._attempt.stage = "输入准备"
         self._release_foreground()
         if not self._attach_input():
-            self._last_error = "无法附着微信输入队列"
-            return False
+            self._attempt.draft_conflict = bool(self.isolated_desktop)
+            self._attempt.error = "无法附着微信输入队列"
+            return SendStatus.FAILED
         try:
-            self._send_state.stage = "草稿检查"
+            self._attempt.stage = "草稿检查"
             staged = stage()
             if not staged:
-                self._last_error = self._last_error or f"会话或{label}草稿校验失败，已取消发送"
-            elif self._dispatch(contact, staged, matches):
-                log.info("[UIA成功] %s -> %s", label, contact)
-                return True
-            if self._send_state.draft_conflict:
+                self._attempt.error = (
+                    self._attempt.error or f"会话或{label}草稿校验失败，已取消发送"
+                )
+            else:
+                status = self._dispatch(contact, staged, matches, attachment_ok, label=label)
+                if status is SendStatus.SENT:
+                    log.info("[UIA成功] %s -> %s", label, contact)
+                if status is not SendStatus.FAILED:
+                    return status
+            if self._attempt.draft_conflict:
                 self._last_contact = ""
-                self._last_error += "；未清理输入框，请核对草稿"
-                return False
+                self._attempt.error += "；请核对草稿"
+                return SendStatus.FAILED
             # 发送失败后只允许在原窗口清理草稿，不能向复用旧句柄的窗口投递输入。
             if self.isolated_desktop and (not self._hwnd or not self._bound_isolated_target()):
+                self._attempt.draft_conflict = True
                 self._invalidate_window()
-                return False
+                return SendStatus.FAILED
             self._session_summary(contact)
             left = self._draft(contact)
             if left is None:
-                self._send_state.draft_conflict = True
+                self._attempt.draft_conflict = True
                 self._last_contact = ""
-            elif left and left == staged:
-                reason = self._last_error
-                if not self._clear_input(contact, staged):
-                    self._send_state.draft_conflict = True
-                    self._last_error = f"{reason}；{self._last_error}"
+            elif left and left == staged and (not attachment_ok or attachment_ok()):
+                reason = self._attempt.error
+                if not self._clear_input(contact, staged, attachment_ok):
+                    self._attempt.draft_conflict = True
+                    self._attempt.error = f"{reason}；{self._attempt.error}"
             elif left:
-                self._send_state.draft_conflict = True
-                self._last_error += "；保留未核实的草稿，请检查输入框"
-            return False
+                self._attempt.draft_conflict = True
+                self._attempt.error += "；保留未核实的草稿，请检查输入框"
+            return SendStatus.FAILED
         finally:
             self._detach_input()
 
@@ -1829,8 +1986,7 @@ class UiaSender(BaseSender):
             if hwnd not in before and hwnd != self._hwnd
         ]
         if not fresh:
-            self._last_error = f"输入 @ 之后没有出现成员选择弹层，无法在群里 @ {name}"
-            log.error(f"[UIA失败] {self._last_error}")
+            self._attempt.error = f"输入 @ 之后没有出现成员选择弹层，无法在群里 @ {name}"
             return False
         # 逐字符收窄弹层：打全名会把列表筛空、弹层直接关掉，之后再没有东西可点，
         # 所以一旦列表只剩一项就停下，用它当目标。
@@ -1848,8 +2004,7 @@ class UiaSender(BaseSender):
             if item is not None:
                 break
         if item is None or (item.Name or "").strip() != name:
-            self._last_error = f"成员选择弹层里没能选中「{name}」，本次发送已取消"
-            log.error(f"[UIA失败] {self._last_error}")
+            self._attempt.error = f"成员选择弹层里没能选中「{name}」，本次发送已取消"
             return False
 
         # 弹层不激活时，投进去的鼠标消息不生效（实测点了等于没点）
@@ -1869,8 +2024,7 @@ class UiaSender(BaseSender):
                     return True
             log.warning(f"第 {attempt + 1} 次点选「{name}」后输入框里还没有提及对象")
 
-        self._last_error = f"成员选择弹层里点中了「{name}」但没变成提及，本次发送已取消"
-        log.error(f"[UIA失败] {self._last_error}")
+        self._attempt.error = f"成员选择弹层里点中了「{name}」但没变成提及，本次发送已取消"
         return False
 
     def _mention_selected(self, name: str, prefix: str = "") -> bool:
@@ -1917,58 +2071,83 @@ class UiaSender(BaseSender):
     # 图片与文件
     # ================================================================
 
-    def send_image(self, contact: str, image_path: str) -> bool:
+    def send_image(self, contact: str, image_path: str) -> SendOutcome:
         return self._run_send(contact, self._send_media, image_path, True)
 
-    def send_file(self, contact: str, file_path: str) -> bool:
+    def send_file(self, contact: str, file_path: str) -> SendOutcome:
         """桌面微信把音频等附件作为文件卡片发送，而非语音气泡。"""
         return self._run_send(contact, self._send_media, file_path, False)
 
     def _clipboard_sequence(self) -> int:
         return self._user32_inst().GetClipboardSequenceNumber()
 
-    def _send_media(self, contact: str, path: str, image: bool) -> bool:
+    def _send_media(self, contact: str, path: str, image: bool) -> SendStatus:
         label = "图片" if image else "文件"
         if not contact or not os.path.isfile(path):
-            self._last_error = f"目标为空或{label}不存在"
-            return False
+            self._attempt.error = f"目标为空或{label}不存在"
+            return SendStatus.FAILED
         name = os.path.basename(path)
-        copy = self._copy_image_to_clipboard if image else self._copy_file_to_clipboard
+        verify: Callable[[], bool] | None = None
+
+        def attachment_ok() -> bool:
+            try:
+                return verify is not None and verify()
+            except OSError as exc:
+                log.warning("核对剪贴板失败：%s", exc)
+                return False
 
         def stage() -> str | None:
+            nonlocal verify
             if not self._focus_empty_input(contact):
                 return None
-            self._send_state.stage = "附件输入"
+            self._attempt.stage = "附件输入"
             self._release_foreground()
-            before = self._clipboard_sequence()
-            if not copy(path):
-                self._last_error = f"{label}写入剪贴板失败，已取消发送"
+            if image:
+                try:
+                    verify = resources.enter_context(self._copy_image_to_clipboard(path))
+                except (OSError, ValueError) as exc:
+                    self._attempt.error = f"无法准备剪贴板图片（{type(exc).__name__}），已取消发送"
+                    return None
+            else:
+                before = self._clipboard_sequence()
+                if not self._copy_file_to_clipboard(path):
+                    self._attempt.error = "文件写入剪贴板失败，已取消发送"
+                    return None
+                copied = self._clipboard_sequence()
+                if not copied or copied == before:
+                    self._attempt.error = "无法确认文件已写入剪贴板，已取消发送"
+                    return None
+
+                def verify_file():
+                    return self._clipboard_sequence() == copied
+
+                verify = verify_file
+
+            # 重附着输入队列后再检查，不能把准备期间写入的新草稿当作空框。
+            def ready():
+                if not self._verify_send_target():
+                    return False
+                self._session_summary(contact)
+                return self._draft(contact) == "" and attachment_ok()
+
+            if not self._paste_clipboard(expect_image=image, ready=ready):
                 return None
-            # 图片与文件回读都是对象占位符，无法据此区分被其他程序替换的附件。
-            copied = self._clipboard_sequence()
-            if (
-                not copied
-                or copied == before
-                or self._draft(contact) != ""
-                or self._clipboard_sequence() != copied
-            ):
-                self._last_error = f"无法确认{label}草稿或剪贴板状态，已取消发送"
+            if not attachment_ok():
+                self._attempt.error = f"粘贴期间无法核实剪贴板内容，已取消发送{label}"
                 return None
-            if not self._paste_clipboard(expect_image=image):
-                return None
-            if self._clipboard_sequence() != copied:
-                self._last_error = f"粘贴期间剪贴板已变化，已取消发送{label}"
-                return None
-            self._send_state.stage = "草稿检查"
+            self._attempt.stage = "草稿检查"
             staged = self._draft(contact)
             return staged if staged == self.IMAGE_MARK else None
 
-        return self._send_draft(
-            contact,
-            stage,
-            _is_image_summary if image else lambda s: _is_file_summary(s, name),
-            label,
-        )
+        # 微信可能在点击后才读取临时图片；归属证据同样需要保留到失败清理结束。
+        with ExitStack() as resources:
+            return self._send_draft(
+                contact,
+                stage,
+                _is_image_summary if image else lambda s: _is_file_summary(s, name),
+                label,
+                attachment_ok,
+            )
 
     def _run_powershell(self, script: str) -> bool:
         """跑一段 PowerShell（用来写系统剪贴板），成功返回 True。
@@ -2065,17 +2244,4 @@ class UiaSender(BaseSender):
             "[System.Windows.Forms.Clipboard]::SetFileDropList($col)"
         )
 
-    def _copy_image_to_clipboard(self, path: str) -> bool:
-        """把图片放进系统剪贴板。
-
-        必须显式加载 System.Drawing 程序集，否则 [System.Drawing.Image] 类型
-        找不到，SetImage 会因参数为 null 而失败。
-        """
-        abs_path = os.path.abspath(path).replace("'", "''")
-        return self._run_powershell(
-            "Add-Type -AssemblyName System.Drawing;"
-            "Add-Type -AssemblyName System.Windows.Forms;"
-            f"$img = [System.Drawing.Image]::FromFile('{abs_path}');"
-            "[System.Windows.Forms.Clipboard]::SetImage($img);"
-            "$img.Dispose()"
-        )
+    _copy_image_to_clipboard = staticmethod(image_clipboard)

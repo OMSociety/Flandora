@@ -8,12 +8,14 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from flandora.uia_sender import UiaSender  # noqa: E402
+from flandora.uia_sender import UiaSender, _Attempt  # noqa: E402
 
 
 @pytest.fixture
 def field():
     sender = UiaSender.__new__(UiaSender)
+    sender._attempt = _Attempt()
+    sender.isolated_desktop = ""
     box = Mock(Name="目标", Value="草稿")
     box.GetValuePattern.return_value = box
     box.SetValue.side_effect = lambda value: setattr(box, "Value", value)
@@ -47,4 +49,4 @@ def test_failed_or_unconfirmed_clear_reports_reason(field, failure):
     else:
         box.SetValue.side_effect = lambda _: setattr(box, "Value", None)
     assert not sender._clear_input("目标", "草稿")
-    assert "清不掉" in sender._last_error
+    assert "清不掉" in sender._attempt.error

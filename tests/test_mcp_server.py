@@ -10,6 +10,8 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MCP_ROOT = os.path.join(REPO_ROOT, "mcp", "python")
 if MCP_ROOT not in sys.path:
@@ -36,9 +38,11 @@ def rpc(config, method, params=None):
     return server.handle(config, request)
 
 
-def tool_names(config):
-    response = rpc(config, "tools/list")
-    return [tool["name"] for tool in response["result"]["tools"]]
+def catalog_tool(tool, **arguments):
+    response = rpc(make_config(), "tools/call", {"name": tool, "arguments": arguments})
+    result = response["result"]
+    assert not result.get("isError"), result
+    return json.loads(result["content"][0]["text"])
 
 
 def test_initialize_reports_mode_and_version():
@@ -57,57 +61,35 @@ def test_initialized_notification_has_no_response():
     )
 
 
-def test_docs_mode_hides_actions_that_touch_the_bridge():
-    names = tool_names(make_config("docs"))
-    assert names == ["list_actions", "get_action", "search_actions", "list_categories"]
-
-
-def test_read_mode_adds_query_but_not_invoke():
-    names = tool_names(make_config("read"))
-    assert "query_action" in names
-    assert "invoke_action" not in names
-
-
-def test_write_mode_adds_invoke():
-    names = tool_names(make_config("write"))
-    assert "invoke_action" in names and "query_action" in names
+@pytest.mark.parametrize(
+    "mode,extra",
+    [("docs", []), ("read", ["query_action"]), ("write", ["query_action", "invoke_action"])],
+)
+def test_tools_available_by_mode(mode, extra):
+    response = rpc(make_config(mode), "tools/list")
+    names = [tool["name"] for tool in response["result"]["tools"]]
+    assert names == ["list_actions", "get_action", "search_actions", "list_categories", *extra]
 
 
 def test_list_actions_can_filter_by_category_and_implementation():
-    response = rpc(
-        make_config(), "tools/call", {"name": "list_actions", "arguments": {"category": "消息"}}
-    )
-    payload = json.loads(response["result"]["content"][0]["text"])
+    payload = catalog_tool("list_actions", category="消息")
     assert payload["total"] >= 3
     assert {a["category"] for a in payload["actions"]} == {"消息"}
 
-    done = rpc(
-        make_config(),
-        "tools/call",
-        {"name": "list_actions", "arguments": {"implemented_only": True}},
-    )
-    payload = json.loads(done["result"]["content"][0]["text"])
+    payload = catalog_tool("list_actions", implemented_only=True)
     assert payload["actions"] and all(a["implemented"] for a in payload["actions"])
     reads = {a["name"] for a in payload["actions"] if a["readOnly"]}
     assert {"get_recent_contact", "get_forward_msg"} <= reads
 
 
 def test_get_action_carries_wip_reason_for_unimplemented():
-    response = rpc(
-        make_config(), "tools/call", {"name": "get_action", "arguments": {"name": "set_group_kick"}}
-    )
-    payload = json.loads(response["result"]["content"][0]["text"])
+    payload = catalog_tool("get_action", name="set_group_kick")
     assert payload["implemented"] is False
     assert payload["wip"]
 
 
 def test_get_action_accepts_alias():
-    response = rpc(
-        make_config(),
-        "tools/call",
-        {"name": "get_action", "arguments": {"name": "get_friend_info"}},
-    )
-    payload = json.loads(response["result"]["content"][0]["text"])
+    payload = catalog_tool("get_action", name="get_friend_info")
     assert payload["name"] == "get_friend_info"
     assert "get_stranger_info" in payload["summary"]
     assert payload["params"] == server.catalog.get("get_stranger_info")["params"]
@@ -115,11 +97,7 @@ def test_get_action_accepts_alias():
 
 def test_get_action_exposes_complete_catalog_including_param_defaults():
     for spec in action_catalog.catalog_dict()["actions"]:
-        response = rpc(
-            make_config(), "tools/call", {"name": "get_action", "arguments": {"name": spec["name"]}}
-        )
-        payload = json.loads(response["result"]["content"][0]["text"])
-        assert payload == spec, spec["name"]
+        assert catalog_tool("get_action", name=spec["name"]) == spec, spec["name"]
 
 
 def test_get_action_unknown_is_error():
@@ -130,14 +108,8 @@ def test_get_action_unknown_is_error():
 
 
 def test_search_and_categories():
-    response = rpc(
-        make_config(), "tools/call", {"name": "search_actions", "arguments": {"query": "群"}}
-    )
-    payload = json.loads(response["result"]["content"][0]["text"])
-    assert payload["total"] > 0
-
-    cats = rpc(make_config(), "tools/call", {"name": "list_categories", "arguments": {}})
-    payload = json.loads(cats["result"]["content"][0]["text"])
+    assert catalog_tool("search_actions", query="群")["total"] > 0
+    payload = catalog_tool("list_categories")
     assert sum(item["count"] for item in payload["categories"]) == len(server.catalog.ACTIONS)
 
 
@@ -264,12 +236,8 @@ def test_stdio_invalid_utf8_and_unserializable_result_do_not_end_the_stream(monk
 
 def test_mode_validation(monkeypatch):
     monkeypatch.setenv("FLANDORA_MCP_MODE", "root")
-    try:
+    with pytest.raises(SystemExit, match="docs/read/write"):
         server.Config()
-    except SystemExit as e:
-        assert "docs/read/write" in str(e)
-    else:  # pragma: no cover - 配置错必须直接退出
-        raise AssertionError("非法模式应当 SystemExit")
 
 
 def test_invoke_action_is_refused_outside_write_mode():

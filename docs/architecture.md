@@ -70,18 +70,16 @@ wx_source.build_source()            按 poll_seconds 轮询本地库
 ## 一次发消息
 
 ```text
-入口 A：POST /api/send              webui/api/contacts.py
+入口 A：POST /api/send              webui/api/contacts.py -> Text
 入口 B：OneBot action=send_msg      ob_protocol._handle_ob_api -> _prepare_message()
-  -> _prepare_message()             请求 dict -> _OutboundPrep（文本/媒体/提及目标）
-  -> domain/send.py::execute()      唯一执行入口：SendText / SendMention / SendMedia
-       -> send_plan.plan_message()  段序列 -> 发送动作
-       -> sender.send_text() 等      uia_sender 投递进微信输入框（隔离桌面里）
-                                    每条动作用了多少毫秒记在 debug 日志里
-  -> SendOutcome(SENT/FAILED/REFUSED) 逐条结果，回给调用方按原样报告
+  -> send_plan.plan_message()        段序列 -> SendText / SendMention / SendMedia
+  -> domain/send.py::execute()       按顺序执行，补齐段标签与归档文案
+       -> sender.send_text() 等      每次调用直接返回 SendOutcome
+  -> 每段一个结果：SENT / SUBMITTED / FAILED / REFUSED
 ```
 
-发送失败会带上真实原因（窗口找不到、输入框有残留、多开冲突等），桥接不吞掉、也不伪造成功。
-`/api/send` 与 OneBot 两条入口走同一个 `execute`，行为差异只在请求形状。
+只有 `SENT` 可记为成功并发号归档。`SUBMITTED` 只表示已提交，不重发。`FAILED` 保留本段失败原因；
+发生会话或草稿冲突时，`execute` 将同批剩余动作标为 `REFUSED`，不再触碰窗口。
 
 ## 起停与暂停
 

@@ -32,7 +32,7 @@ with client:
 
 同一条 WebSocket 连接可以并发调用，也可以在事件回调里调用动作。同步回调在独立线程按顺序执行；异步回调在独立任务中执行，调用动作时请用 `await`。传入字符串时，三个发送方法都支持用 `auto_escape=True` 原样发送 CQ 字面量。
 
-桥接明确返回动作失败时抛 `ApiError`，断线、超时或响应格式异常时抛 `TransportError`。只读查询可以在恢复连接后重试。**发送结果不明时先核对会话，不要自动重发**；部分成功也要检查 `failed_segments` 和 `failed_details`。详见[错误处理](../sdk/python/README.md#错误怎么处理)。
+桥接明确返回动作失败时抛 `ApiError`，断线、超时或响应格式异常时抛 `TransportError`。只读查询可以在恢复连接后重试。发送返回的 `submitted_segments` 表示仅提交的动作数，这些动作没有消息号。**发送结果不明时先核对会话，不要自动重发**；部分成功也要检查 `failed_segments` 和 `failed_details`。详见[错误处理](../sdk/python/README.md#错误怎么处理)。
 
 用 `get_recent_contact()` 查最近会话，`get_group_msg_history()` 和 `get_friend_msg_history()` 按页查本机历史，`get_forward_msg()` 展开收到的聊天记录卡片。群公告通过 `client.call("get_group_info", group_id=群号)` 取得。详见 [Python 查询示例](../sdk/python/README.md#查询会话与历史)和[协议说明](protocol.md#会话与历史查询)。
 

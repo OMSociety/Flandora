@@ -23,18 +23,9 @@ from flandora.runtime import LIFECYCLE, RUNTIME  # noqa: E402
 from flandora.webui import app as webui_app  # noqa: E402
 
 
-class _Sender:
-    """只满足协议里被面板与桥接用到的那部分。"""
-
-    def send_text(self, contact: str, text: str) -> bool:
-        raise AssertionError("execute 已被打桩，不该再调用发送器")
-
-    def last_error(self) -> str:
-        return ""
-
-
 def _spy(monkeypatch) -> list[tuple[list, str]]:
     calls: list[tuple[list, str]] = []
+    RUNTIME.sender = object()
 
     def fake_execute(actions, sender, resolve_mention, contact):
         calls.append((list(actions), contact))
@@ -47,7 +38,6 @@ def _spy(monkeypatch) -> list[tuple[list, str]]:
 
 def test_onebot_send_msg_goes_through_execute(isolated_ids, monkeypatch):
     calls = _spy(monkeypatch)
-    RUNTIME.sender = _Sender()
     # 客户端只认整数 ID：先按收到的会话登记，发送时才能反查出会话名
     target = ob_ids.contact_id("wxid_lisi")
     ob_ids.remember_name(target, "李四")
@@ -64,21 +54,18 @@ def test_onebot_send_msg_goes_through_execute(isolated_ids, monkeypatch):
         )
     )
 
-    assert [actions for actions, _contact in calls] == [[SendText(text="hi")]]
-    assert [contact for _actions, contact in calls] == ["李四"]
+    assert calls == [([SendText("hi")], "李四")]
     assert resp["status"] == "ok"
 
 
 def test_panel_send_goes_through_execute(monkeypatch):
     calls = _spy(monkeypatch)
-    RUNTIME.sender = _Sender()
     LIFECYCLE.begin_start()
 
     with TestClient(webui_app.app) as client:
         resp = client.post("/api/send", json={"contact": "张三", "text": "hi"})
 
-    assert [actions for actions, _contact in calls] == [[SendText(text="hi")]]
-    assert [contact for _actions, contact in calls] == ["张三"]
+    assert calls == [([SendText("hi")], "张三")]
     assert resp.json() == {"ok": True}
 
 

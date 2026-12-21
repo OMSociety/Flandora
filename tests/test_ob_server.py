@@ -29,6 +29,8 @@ import sys
 import tempfile
 
 import pytest
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -58,9 +60,6 @@ async def _wait_rejected(url: str, timeout: float = 15.0):
     用真实握手探测而不是连一下 TCP 就断——后者会让 websockets 13.x 在
     Python 3.13 上打出内部断言噪声（它自己的缺陷，与本项目无关）。
     """
-    import websockets.exceptions as wx_exc
-    from websockets.asyncio.client import connect
-
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     last = None
@@ -69,7 +68,7 @@ async def _wait_rejected(url: str, timeout: float = 15.0):
             async with connect(url):
                 pass
             raise AssertionError("不带 token 竟然连上了")
-        except wx_exc.InvalidStatus as e:
+        except InvalidStatus as e:
             return e
         except OSError as e:  # 端口还没监听
             last = e
@@ -157,52 +156,33 @@ def test_server_rejects_connection_without_token(server):
     """起监听之后，不带 token 的连接必须被拒（401）。"""
     _, url = server
 
-    async def run():
-
-        exc = await _wait_rejected(url)
-        assert _rejected(exc), f"拒绝原因不是 401: {exc!r}"
-
-    asyncio.run(run())
+    exc = asyncio.run(_wait_rejected(url))
+    assert _rejected(exc), f"拒绝原因不是 401: {exc!r}"
 
 
 def test_websockets_symbols_still_exist():
     """ob_server 用到的 websockets 符号齐备（大版本升级的回归网）。"""
     from websockets.asyncio.server import serve  # noqa: F401
     from websockets.datastructures import Headers  # noqa: F401
-    from websockets.exceptions import ConnectionClosed  # noqa: F401
     from websockets.http11 import Response  # noqa: F401
 
 
-def test_access_token_query_is_accepted(server):
-    """?access_token= 鉴权通过，请求往返带回 echo。"""
+async def _check_roundtrip(url, echo, headers=None):
+    async with connect(url, additional_headers=headers) as ws:
+        await ws.send(json.dumps({"action": "__selftest__", "echo": echo}))
+        payload = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+    assert payload.get("echo") == echo
+    assert "status" in payload and "retcode" in payload
+
+
+@pytest.mark.parametrize(
+    "query,headers,echo",
+    [(f"?access_token={TOKEN}", None, "e1"), ("", {"Authorization": f"Bearer {TOKEN}"}, "e2")],
+    ids=["query", "bearer"],
+)
+def test_authenticated_roundtrip(server, query, headers, echo):
     _, url = server
-
-    async def run():
-        from websockets.asyncio.client import connect
-
-        async with connect(url + f"?access_token={TOKEN}") as ws:
-            await ws.send(json.dumps({"action": "__selftest__", "echo": "e1"}))
-            resp = await asyncio.wait_for(ws.recv(), timeout=15)
-        payload = json.loads(resp)
-        assert payload.get("echo") == "e1", f"响应的 echo 不对: {payload!r}"
-        assert "status" in payload and "retcode" in payload, f"响应不是 OneBot 形状: {payload!r}"
-
-    asyncio.run(run())
-
-
-def test_authorization_header_is_accepted(server):
-    """Authorization: Bearer 请求头同样认。"""
-    _, url = server
-
-    async def run():
-        from websockets.asyncio.client import connect
-
-        async with connect(url, additional_headers={"Authorization": f"Bearer {TOKEN}"}) as ws:
-            await ws.send(json.dumps({"action": "__selftest__", "echo": "e2"}))
-            resp = await asyncio.wait_for(ws.recv(), timeout=15)
-        assert json.loads(resp).get("echo") == "e2", resp
-
-    asyncio.run(run())
+    asyncio.run(_check_roundtrip(url + query, echo, headers))
 
 
 def test_wrong_token_is_rejected(server):
@@ -210,15 +190,10 @@ def test_wrong_token_is_rejected(server):
     _, url = server
 
     async def run():
-        import websockets.exceptions as wx_exc
-        from websockets.asyncio.client import connect
-
-        try:
+        with pytest.raises(InvalidStatus) as exc:
             async with connect(url + "?access_token=wrong"):
                 pass
-            raise AssertionError("错误 token 竟然连上了")
-        except wx_exc.InvalidStatus as e:
-            assert _rejected(e), f"拒绝原因不是 401: {e!r}"
+        assert _rejected(exc.value), f"拒绝原因不是 401: {exc.value!r}"
 
     asyncio.run(run())
 
@@ -231,8 +206,6 @@ def test_large_message_roundtrip(server):
     _, url = server
 
     async def run():
-        from websockets.asyncio.client import connect
-
         blob = "x" * (8 * MB)
         async with connect(url + f"?access_token={TOKEN}", max_size=None) as ws:
             await ws.send(json.dumps({"action": "__selftest__", "echo": "e3", "blob": blob}))
@@ -242,40 +215,18 @@ def test_large_message_roundtrip(server):
     asyncio.run(run())
 
 
-def test_oversized_message_closes_with_1009(server):
-    """超过 max_size 时干净关闭（1009），不是把进程搞崩。"""
+def test_oversized_message_closes_with_1009_and_server_recovers(server):
+    """超限只关闭这条连接，随后同一服务端仍能处理新连接的请求。"""
     _, url = server
 
     async def run():
-        import websockets.exceptions as wx_exc
-        from websockets.asyncio.client import connect
-
-        async with connect(url + f"?access_token={TOKEN}", max_size=None) as ws:
+        endpoint = url + f"?access_token={TOKEN}"
+        async with connect(endpoint, max_size=None) as ws:
             await ws.send(b"y" * (20 * MB))
-            try:
+            with pytest.raises(ConnectionClosed) as exc:
                 await asyncio.wait_for(ws.recv(), timeout=30)
-                raise AssertionError("服务端接受了超限消息")
-            except wx_exc.ConnectionClosed as e:
-                code = e.rcvd.code if e.rcvd else None
-                assert code == 1009, f"期望关闭码 1009，实际 {code}"
-
-    asyncio.run(run())
-
-
-# ===== 3. 韧性与收尾 =====
-
-
-def test_server_survives_oversized_connection(server):
-    """超限断开之后服务端仍可继续服务。"""
-    _, url = server
-
-    async def run():
-        from websockets.asyncio.client import connect
-
-        async with connect(url + f"?access_token={TOKEN}") as ws:
-            await ws.send(json.dumps({"action": "__selftest__", "echo": "e4"}))
-            resp = await asyncio.wait_for(ws.recv(), timeout=15)
-        assert json.loads(resp).get("echo") == "e4", resp
+            assert exc.value.rcvd is not None and exc.value.rcvd.code == 1009
+        await _check_roundtrip(endpoint, "after-limit")
 
     asyncio.run(run())
 
@@ -285,8 +236,6 @@ def test_client_disconnect_is_quiet(server):
     _, url = server
 
     async def run():
-        from websockets.asyncio.client import connect
-
         ws = await connect(url + f"?access_token={TOKEN}")
         await ws.close(code=1000, reason="bye")
         await asyncio.sleep(0.5)

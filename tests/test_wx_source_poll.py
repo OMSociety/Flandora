@@ -104,36 +104,20 @@ def test_new_session_keeps_the_message_that_made_it_appear():
     assert out[0]["sessionId"] == "wxid_new"
 
 
-def test_new_session_does_not_replay_history():
-    """旧会话以新面孔出现（本地库重建、会话被删又恢复）：历史照旧不重放。"""
+@pytest.mark.parametrize("total", [3, PRIME_LIMIT + 10], ids=["short", "beyond-prime-limit"])
+def test_new_session_does_not_replay_history(total):
+    """恢复旧会话时，即使历史超过一次回看上限，也只推新消息。"""
     store = _StubStore()
     src = _source(store)
     src.prime()
 
     old = src.started_at - 3600
-    store.add_session("wxid_old", 3)
-    for local_id in (1, 2, 3):
+    store.add_session("wxid_old", total)
+    for local_id in range(1, total + 1):
         store.add_message("wxid_old", local_id, old, f"旧消息{local_id}")
     assert src.poll() == []
 
-    store.add_message("wxid_old", 4, int(time.time()), "新消息")
-    assert [m["content"] for m in src.poll()] == ["新消息"]
-
-
-def test_new_session_with_long_history_does_not_replay_it():
-    """存量比一次回看的条数还多时，也不从头重放。"""
-    store = _StubStore()
-    src = _source(store)
-    src.prime()
-
-    old = src.started_at - 7200
-    total = PRIME_LIMIT + 10
-    store.add_session("wxid_big", total)
-    for local_id in range(1, total + 1):
-        store.add_message("wxid_big", local_id, old, f"旧消息{local_id}")
-    assert src.poll() == []
-
-    store.add_message("wxid_big", total + 1, int(time.time()), "新消息")
+    store.add_message("wxid_old", total + 1, int(time.time()), "新消息")
     assert [m["content"] for m in src.poll()] == ["新消息"]
 
 

@@ -10,6 +10,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-21
+
+### 变更
+
+- 隔离微信在准备每个发送动作时，会自动清空已核实目标会话的旧草稿，包括手写内容。即使新消息发送失败，旧稿也不会恢复。普通桌面仍保留旧稿。会话或草稿发生冲突时，停止同批后续动作。
+- 点击发送后，若目标会话未变、输入框已空，但摘要一直停留在旧内容，OneBot 只回「已提交」（`async/1`），不再报错，也不分配消息号。其余确认失败仍会提示，核对状态合并到同一条日志。
+
+### 修复
+
+- 发送图片时同时提供同一画面的位图、临时文件和 HTML，避免剪贴板工具补全格式导致发图取消、残留草稿阻塞后续消息。无法核实附件时仍会停止发送并保留未确认的草稿。
+- 粘贴附件前再次核对窗口和会话，避免切换到同名会话后贴错图片或文件。
+- 在发送确认时限结束前补查最后一次回执，不再将定位发送按钮期间出现的同文摘要或气泡误认成本次发送成功。
+
+### Changed
+
+- When preparing each send action, WeChat on the isolated desktop automatically clears the verified target chat's existing draft, including manually entered content. The draft is not restored even if the new send fails. Drafts on the regular desktop are preserved. A chat or draft conflict stops the remaining actions in the same batch.
+- When the input clears after a click in the same chat but the preview stays stale, OneBot returns submitted (`async/1`) without an error or message ID. Other confirmation failures still raise an alert, with diagnostic details in a single log entry.
+
+### Fixed
+
+- Image sends now provide a bitmap, a temporary file and HTML for the same image, preventing clipboard tools from adding formats and causing cancelled sends and leftover drafts that block later messages. Unverified attachments still stop sending and leave unconfirmed drafts intact.
+- Recheck the window and conversation before pasting attachments to avoid pasting images or files into a different conversation with the same name.
+- Check once more at the confirmation deadline and no longer count matching previews or bubbles that appeared while locating the Send button as confirmation of the current send.
+
 ## [1.3.1] - 2026-12-16
 
 ### 新增

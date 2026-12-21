@@ -557,6 +557,25 @@ def test_http_call_round_trip(http_bridge):
     assert state["requests"][-1]["action"] == "send_private_msg"
 
 
+@pytest.mark.parametrize("action", ["send_msg", "send_group_msg", "send_private_msg"])
+def test_submitted_send_returns_data_without_message_id(action):
+    payload = {"status": "async", "retcode": 1, "data": {"submitted_segments": 2}}
+    assert sdk._check(action, payload) == {"submitted_segments": 2}
+
+
+@pytest.mark.parametrize(
+    ("action", "status", "retcode"),
+    [
+        ("get_status", "async", 1),
+        ("send_group_msg", "async", 0),
+        ("send_group_msg", "failed", 1),
+    ],
+)
+def test_only_async_submitted_send_is_accepted(action, status, retcode):
+    with pytest.raises(ApiError):
+        sdk._check(action, {"status": status, "retcode": retcode, "message": "未确认"})
+
+
 def test_http_api_failure_raises_api_error(http_bridge):
     base_url, _ = http_bridge
     with FlandoraHttp(base_url, token="secret", timeout=5) as client:

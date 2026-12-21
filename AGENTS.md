@@ -1,7 +1,7 @@
 # AGENTS.md — Flandora Agent 宪法
 
 适用范围：本仓库全部目录；子目录另有 AGENTS.md 时，以更接近改动点的那份为准。
-最后更新：2026-12-16
+最后更新：2026-12-21
 
 ## 项目概览
 
@@ -134,7 +134,7 @@ run_bridge.py -> flandora.main
 
 `wx_source` 轮询微信本地库（`wlog` 增量）→ `wx_store` 只读查询配合 `wx_crypto` 解密 → `bridge_core`
 组装 OneBot 事件（群消息带 `is_mentioned`；撤回与拍一拍先摘成 `notice`，不进消息流）→ `ob_protocol` 整形 → `ob_network` 按入口推给已连接的客户端。可接收事件的 WS 连接建立时逐条推 `lifecycle(connect)`，停止时向事件接收端推 `disable`，心跳按 `ob_heartbeat_seconds` 定时推。
-发送方向由 `senders` 选出的 `uia_sender` 准备文字、群提及、图片或文件，复核目标会话和草稿后，向微信窗口中的唯一「发送」按钮投递一次点击。只有目标输入框已空且有本次发送的证据时才判为成功；结果不明不重发。见[发送控件与隔离桌面](docs/known-limits-desktop.md#正文输入与发送确认)。
+发送方向由 `senders` 选出的 `uia_sender` 准备文字、群提及、图片或文件。仅受管隔离微信在准备输入时自动清空已核实目标会话的旧稿；普通桌面保留旧稿。发送中发生会话或草稿冲突时中止同批后续动作。复核目标会话和草稿后，向微信窗口中的唯一「发送」按钮投递一次点击。只有目标输入框已空且有本次发送的证据时才判为成功并发号。同一会话空框但一直显示不匹配的旧摘要时只记已提交（`SUBMITTED`），不得据此发号或重发。见[发送控件与隔离桌面](docs/known-limits-desktop.md#正文输入与发送确认)。
 
 启停方向：`main.start_bridge()` 先 `OneBotServer.start()` 再起桥接线程，`stop_bridge()` 先
 `LIFECYCLE.begin_stop()` 让收件循环退出（最多等 5 秒）再 `OneBotServer.stop()` 释放端口，最后
@@ -243,7 +243,7 @@ run_bridge.py -> flandora.main
 |---|---|---|
 | `flandora/wx_desktop.py` | 曾在全系统扫 `Weixin.exe` 进程，把本程序留在沙箱里的实例误判成用户自己开的微信，导致重启后画面 404、发送绑不上窗口 | 跑 `tests/test_wx_desktop.py`；重启后确认日志出现「已接管隔离桌面上正在运行的微信」 |
 | `flandora/win32/accessibility.py` | 运行时内存写入受客户端结构、权限与并发变化影响，回滚失败需重启微信 | 核验事务与拒绝分支；风险及处理见 [配置说明](docs/config.md#发送与隔离桌面) |
-| `flandora/uia_sender.py` | 输入框有清不掉的残留时会取消发送，避免把旧草稿当新消息发出去 | 跑 `tests/test_clear_input.py`；失败原因在 `sender._last_error` |
+| `flandora/uia_sender.py` | 清空隔离旧稿不可逆；窗口、会话项、原稿或清空结果无法核实时必须停止 | 跑 `tests/test_clear_input.py` 和 `tests/test_uia_send_button.py`；核对每次返回的 `SendOutcome.status` 和 `draft_conflict` |
 | `flandora/bridge_core.py` | 群消息语义（全量上报、`is_mentioned`、群内按发言人分 user_id）是设计约定 | 跑 `tests/test_group_passthrough.py` |
 | `flandora/wxkey/store.py` | DPAPI 额外熵参与派生，改动即作废已存口令 | 改熵值或字段布局须同时抬 `FORMAT_VERSION`；见「禁止操作」 |
 | `webui-frontend/src/pages/Wizard.vue` | 状态轮询不能清除用户在「使用须知与授权」中尚未提交的勾选 | 跑 Playwright 用例 `wizard keeps the disclaimer tick across status polling` |
@@ -259,7 +259,7 @@ run_bridge.py -> flandora.main
 | `隔离桌面启动失败：默认桌面上已有微信在运行` | 退出自己桌面的微信，或在面板点「结束桌面上的微信」 |
 | `找不到微信可执行文件` | 在 `data/config.json` 把 `wechat_exe` 填成 `Weixin.exe` 完整路径；`/api/desktop/status` 的 `exe_found` 应为 `true` |
 | `前端尚未构建` / 面板 503 | `cd webui-frontend; npm install; npm run build` |
-| `输入框有清不掉的残留` | 在「微信画面」里核对目标会话和发送结果，确认草稿归属后再处理 |
+| `输入框有清不掉的残留` | 在「微信画面」里核对目标会话和发送结果，先保留需要的内容；隔离微信下一次独立发送可能清空残稿 |
 | `事件无法调用任何订阅者` | 窗口绑定只能由桥接进程做，别用独立脚本试绑沙箱窗口，改为重启桥接后验证 |
 | `版本号漂移` / `PayloadDir 指向` | 先改 `flandora/__init__.py` 的 `__version__`，再跑 `python tools/sync_version.py` |
 

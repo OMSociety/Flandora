@@ -16,6 +16,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from flandora import uia_sender  # noqa: E402
+from flandora.domain import SendStatus  # noqa: E402
 from flandora.uia_sender import (  # noqa: E402
     WM_CHAR,
     UiaSender,
@@ -104,7 +105,7 @@ class _FakeClipboardUser32:
 def _sender(user32=None):
     sender = UiaSender.__new__(UiaSender)
     sender._hwnd = 7
-    sender._last_error = ""
+    sender._attempt = uia_sender._Attempt()
     sender._fg_before = 0
     sender._attached = False
     sender.isolated_desktop = ""  # 默认走「同桌面」那套（隔离桌面的行为单独测）
@@ -273,7 +274,7 @@ def test_rejected_write_or_mention_appends_only_the_body(draft, names, text, pas
 def test_mismatch_window_points_at_the_first_difference():
     info = uia_sender.mismatch_window("0123456789", "01234X6789")
     assert "第 5 个字起不同" in info
-    assert "'0123456789'" in info and "'01234X6789'" in info
+    assert "0123456789" not in info and "01234X6789" not in info
     assert "长度 10/10" in info
 
 
@@ -295,35 +296,27 @@ def test_isolated_desktop_never_touches_the_foreground(caplog):
     assert not [r for r in caplog.records if "前台没有还给原窗口" in r.getMessage()]
 
 
-def test_a_failed_foreground_restore_is_reported_once(caplog):
+@pytest.mark.parametrize(
+    "alive,window_class,state,description",
+    [(True, "FakeWindowClass", "还在", "FakeWindowClass"), (False, "", "已不存在", "类名 取不到")],
+)
+def test_a_failed_foreground_restore_is_reported_once(
+    caplog, alive, window_class, state, description
+):
     """一次发送里每步投递后都调还前台，失败只报一条，且带上目标窗口的线索。"""
     sender = _sender()
     sender._fg_before = 424242
     sender._raise_window = lambda hwnd: False
     sender._foreground_window = lambda: 999
-    sender._hwnd_alive = lambda hwnd: True
-    sender._hwnd_class = lambda hwnd: "FakeWindowClass"
+    sender._hwnd_alive = lambda hwnd: alive
+    sender._hwnd_class = lambda hwnd: window_class
     with caplog.at_level(logging.WARNING, logger="flandora"):
         sender._release_foreground()
         sender._release_foreground()
     lines = [r.getMessage() for r in caplog.records if "前台没有还给原窗口" in r.getMessage()]
     assert len(lines) == 1
-    assert "424242" in lines[0] and "FakeWindowClass" in lines[0] and "还在" in lines[0]
+    assert "424242" in lines[0] and description in lines[0] and state in lines[0]
     assert sender._fg_before == 0
-
-
-def test_foreground_restore_says_when_the_target_is_gone(caplog):
-    """目标窗口已经不在时，日志要说明是「已不存在」而不是含糊的失败。"""
-    sender = _sender()
-    sender._fg_before = 424242
-    sender._raise_window = lambda hwnd: False
-    sender._foreground_window = lambda: 999
-    sender._hwnd_alive = lambda hwnd: False
-    sender._hwnd_class = lambda hwnd: ""
-    with caplog.at_level(logging.WARNING, logger="flandora"):
-        sender._release_foreground()
-    line = next(r.getMessage() for r in caplog.records if "前台没有还给原窗口" in r.getMessage())
-    assert "已不存在" in line and "类名 取不到" in line
 
 
 # ---------------------------------------------------------------- 粘贴
@@ -439,8 +432,8 @@ def test_pil_repr_is_rejected_before_touching_the_window(monkeypatch):
     sender = _sender()
     touched = []
     monkeypatch.setattr(sender, "_ensure_window", lambda: touched.append(1) or True)
-    assert sender._send_text_impl("张三", "<PIL.Image.Image image mode=RGB size=8x8>") is False
-    assert "PIL" in sender._last_error
+    status = sender._send_text_impl("张三", "<PIL.Image.Image image mode=RGB size=8x8>")
+    assert status is SendStatus.FAILED and "PIL" in sender._attempt.error
     assert touched == []
 
 
@@ -449,16 +442,14 @@ def test_pillow_discussion_is_not_rejected(monkeypatch):
     sender = _sender()
     sender._lock = threading.Lock()
     monkeypatch.setattr(sender, "_ensure_window", lambda: False)
-    assert sender._send_text_impl("张三", "PIL.Image.open 很好用") is False
-    assert sender._last_error == ""  # 没发出去是窗口不可用，与正文内容无关
+    assert sender._send_text_impl("张三", "PIL.Image.open 很好用") is SendStatus.FAILED
+    assert sender._attempt.stage == "窗口定位"
 
 
-def test_send_failure_replaces_stale_error(monkeypatch):
+def test_send_failure_is_specific_to_each_call(monkeypatch):
     sender = _sender()
-    sender._last_error = "上一次的旧原因"
     monkeypatch.setattr(sender, "_foreground_gate", lambda contact: False)
-    assert sender.send_file("张三", "不存在.txt") is False
-    assert "前台占用" in sender._last_error, sender._last_error
+    refused = sender.send_file("张三", "不存在.txt")
 
     sender._foreground_gate = lambda contact: True
     sender._send_lock = threading.Lock()
@@ -472,18 +463,19 @@ def test_send_failure_replaces_stale_error(monkeypatch):
 
     monkeypatch.setattr(sender, "_send_media", boom)
     monkeypatch.setattr(sender, "_invalidate_window", lambda: None)
-    assert sender.send_image("张三", "不存在.png") is False
-    assert "窗口没了" in sender._last_error, sender._last_error
+    failed = sender.send_image("张三", "不存在.png")
+    assert failed.status is refused.status is SendStatus.FAILED
+    assert "窗口没了" in failed.text and "前台占用" in refused.text
 
 
-def test_image_path_with_a_quote_survives_powershell(monkeypatch):
+def test_file_path_with_a_quote_survives_powershell(monkeypatch):
     """文件名里有单引号时，PowerShell 单引号字符串要按 '' 转义，否则脚本语法就断了。"""
     sender = _sender()
     seen = {}
     monkeypatch.setattr(
         sender, "_run_powershell", lambda script: seen.setdefault("script", script) or True
     )
-    sender._copy_image_to_clipboard(os.path.join("C:\\tmp", "it's.png"))
+    sender._copy_file_to_clipboard(os.path.join("C:\\tmp", "it's.png"))
     script = seen["script"]
     assert "it''s.png" in script, script
     assert "it's.png" not in script, script

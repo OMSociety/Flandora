@@ -112,6 +112,8 @@ except ApiError as e:
 except TransportError as e:
     print("发送结果不明，请先核对会话，不要直接重发：", e)
 else:
+    if result.get("submitted_segments"):
+        print("仅提交，尚无发送确认的动作数：", result["submitted_segments"])
     if result.get("failed_segments"):
         print("部分消息段未获确认或被跳过，请核对会话：", result["failed_details"])
 ```
@@ -138,6 +140,8 @@ with FlandoraHttp("http://127.0.0.1:5700/") as client:
             print(group_id, "发送失败或未确认，请核对会话", outcome)
         elif outcome.get("failed_segments"):
             print(group_id, "请核对会话", outcome["failed_details"])
+        elif outcome.get("submitted_segments"):
+            print(group_id, "有仅提交的动作，请核对会话")
         else:
             print(group_id, "客户端已发送")
 ```

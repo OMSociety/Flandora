@@ -1,4 +1,5 @@
 import flandora_sdk as sdk
+import pytest
 from flandora_sdk import message as m
 
 
@@ -48,12 +49,8 @@ def test_normalize_accepts_string_chain_and_list():
 
 
 def test_normalize_rejects_non_dict_segments():
-    try:
-        m.normalize([_BadSegment()])
-    except TypeError as err:
-        assert "dict" in str(err)
-    else:
-        raise AssertionError("非 dict 段应当抛 TypeError")
+    with pytest.raises(TypeError, match="dict"):
+        m.normalize([object()])
 
 
 def test_message_chain_str_is_cq():
@@ -68,10 +65,6 @@ def test_message_chain_is_isolated_from_input_segments():
     chain = sdk.MessageChain(source)
     source["data"]["text"] = "被改"
     assert chain.to_list()[0]["data"]["text"] == "原始"
-
-
-class _BadSegment:
-    pass
 
 
 def test_entity_text_is_not_decoded_twice():

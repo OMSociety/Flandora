@@ -213,9 +213,11 @@ def test_bad_decode_falls_back_without_poisoning_cache(tmp_path, decoder, failur
     assert not list((tmp_path / "images").glob("*.png"))
 
 
-def test_high_quality_copy_wins_over_wxgf(tmp_path):
+@pytest.mark.parametrize("main", [WXGF, PNG], ids=["wxgf", "plain"])
+def test_high_quality_copy_wins_over_main(tmp_path, main):
+    """主文件即使可直接显示，也优先取 `_h.dat` 原图。"""
     root = _account(tmp_path)
-    _write(_main_path(root), _make_dat(WXGF))
+    _write(_main_path(root), _make_dat(main))
     _write(_sibling(root, "_h.dat"), _make_dat(JPEG))
     out = _store(root).extract_image(MD5)
     assert out.endswith(".jpg"), out
@@ -243,16 +245,6 @@ def test_wxgf_without_any_copy_returns_none(tmp_path):
     root = _account(tmp_path)
     _write(_main_path(root), _make_dat(WXGF))
     assert _store(root).extract_image(MD5) is None
-
-
-def test_high_quality_copy_wins_over_a_plain_main(tmp_path):
-    """主文件是中图，`_h.dat` 才是原图：两份都能看时取原图。"""
-    root = _account(tmp_path)
-    _write(_main_path(root), _make_dat(PNG))
-    _write(_sibling(root, "_h.dat"), _make_dat(JPEG))
-    out = _store(root).extract_image(MD5)
-    assert out.endswith(".jpg"), out
-    assert _extracted_bytes(out) == JPEG
 
 
 def test_plain_main_is_used_when_the_high_quality_copy_is_unreadable(tmp_path):

@@ -75,27 +75,18 @@ OYVshiUs3yIMeTgylfBL/38=
 
 
 @pytest.fixture()
-def saved(monkeypatch, tmp_path):
-    """配置与证书都落进临时目录，只拦运行期状态通知。"""
-    monkeypatch.setattr(events, "notify_status", lambda: None)
+def saved(saved_config):
     auth.sessions.clear()
-    with config.temporary(tmp_path / "config.json") as store:
-        yield store
+    yield saved_config
+    auth.sessions.clear()
 
 
 # ---------- 监听地址 ----------
 
 
-def test_bind_host_whitelist(saved):
-    rest = config_api.api_put_config({"web_bind_host": "192.168.1.5"}, Response())
-
-    assert isinstance(rest, JSONResponse)
-    assert rest.status_code == 400
-    assert saved.read_raw() == {}
-
-
-def test_open_bind_needs_a_password_first(saved):
-    rest = config_api.api_put_config({"web_bind_host": "0.0.0.0"}, Response())
+@pytest.mark.parametrize("host", ["192.168.1.5", "0.0.0.0"], ids=["not-allowed", "no-password"])
+def test_rejected_bind_is_not_saved(saved, host):
+    rest = config_api.api_put_config({"web_bind_host": host}, Response())
 
     assert isinstance(rest, JSONResponse)
     assert rest.status_code == 400
@@ -176,14 +167,8 @@ def test_tls_problem_follows_the_files_on_disk(saved, monkeypatch):
 # ---------- 备份 / 恢复 ----------
 
 
-def _seed(saved, payload: dict) -> None:
-    """把一份配置直接写到 store 背后那个文件上。"""
-    with open(saved.path, "w", encoding="utf-8") as f:
-        json.dump(payload, f)
-
-
 def test_backup_can_include_credentials(saved):
-    _seed(saved, {"web_port": 4950, "ob_server_token": "tok"})
+    saved.write_raw({"web_port": 4950, "ob_server_token": "tok"})
 
     dump = config_api.api_config_backup(include_sensitive=1)
 
@@ -197,108 +182,77 @@ def test_restore_refuses_files_that_are_not_backups(saved):
     assert config_api.api_config_restore({"config": {}}).status_code == 400
 
 
-def test_restore_refuses_values_that_fail_validation(monkeypatch, tmp_path):
+def test_restore_refuses_values_that_fail_validation(saved, tmp_path):
     """备份里塞了非法值：拒绝并保持文件原样，不留半份配置。"""
-    cfg_file = tmp_path / "config.json"
-    cfg_file.write_text(json.dumps({"web_port": 4950}), encoding="utf-8")
-    monkeypatch.setattr(events, "notify_status", lambda: None)
+    saved.update({"web_port": 4950})
+    original = (tmp_path / "config.json").read_bytes()
 
-    with config.temporary(cfg_file):
-        rest = config_api.api_config_restore({"config": {"web_bind_host": "10.0.0.1"}})
+    rest = config_api.api_config_restore({"config": {"web_bind_host": "10.0.0.1"}})
 
-        assert rest.status_code == 400
-        assert "web_bind_host" in json.loads(rest.body)["error"]
-        assert json.loads(cfg_file.read_text(encoding="utf-8")) == {"web_port": 4950}
-        # 被拒的恢复不落备份：数据目录里不该多出含密码哈希的副本
-        assert [p.name for p in tmp_path.glob("config.json.bak-*")] == []
+    assert rest.status_code == 400
+    assert "web_bind_host" in json.loads(rest.body)["error"]
+    assert (tmp_path / "config.json").read_bytes() == original
+    assert not list(tmp_path.glob("config.json.bak-*"))
 
 
-def test_restore_merges_and_backs_up_the_old_file(monkeypatch, tmp_path):
-    cfg_file = tmp_path / "config.json"
-    cfg_file.write_text(
-        json.dumps({"web_port": 4950, "group_name_map": {"a@chatroom": "老群名"}}), encoding="utf-8"
+def test_restore_merges_and_backs_up_the_old_file(saved, tmp_path):
+    original = {"web_port": 4950, "group_name_map": {"a@chatroom": "老群名"}}
+    saved.update(original)
+
+    rest = config_api.api_config_restore(
+        {
+            "config": {"web_port": 9000, "group_name_map": {"a@chatroom": "新群名"}},
+            "include_sensitive": False,
+        }
     )
-    monkeypatch.setattr(events, "notify_status", lambda: None)
 
-    with config.temporary(cfg_file):
-        rest = config_api.api_config_restore(
-            {
-                "config": {"web_port": 9000, "group_name_map": {"a@chatroom": "新群名"}},
-                "include_sensitive": False,
-            }
-        )
-
-        assert rest["ok"] is True
-        assert sorted(rest["restored"]) == ["group_name_map", "web_port"]
-        # 即时生效的那项不该再让人去重启
-        assert sorted(rest["restart_required"]) == ["web_port"]
-        written = json.loads(cfg_file.read_text(encoding="utf-8"))
-        assert written["web_port"] == 9000
-        # 能即时生效的那一项当场生效
-        assert config.GROUP_NAME_MAP == {"a@chatroom": "新群名"}
-        assert rest["backup_name"].startswith("config.json.bak-")
-        backup = cfg_file.parent / rest["backup_name"]
-        old = json.loads(backup.read_text(encoding="utf-8"))
-        assert old == {"web_port": 4950, "group_name_map": {"a@chatroom": "老群名"}}
+    assert rest["ok"] is True
+    assert sorted(rest["restored"]) == ["group_name_map", "web_port"]
+    assert rest["restart_required"] == ["web_port"]
+    assert saved.read_raw()["web_port"] == 9000
+    assert config.GROUP_NAME_MAP == {"a@chatroom": "新群名"}
+    assert rest["backup_name"].startswith("config.json.bak-")
+    backup = tmp_path / rest["backup_name"]
+    assert json.loads(backup.read_text(encoding="utf-8")) == original
 
 
-def test_restore_keeps_local_credentials_unless_asked(monkeypatch, tmp_path):
-    cfg_file = tmp_path / "config.json"
-    cfg_file.write_text(json.dumps({"webui_password": "local-hash"}), encoding="utf-8")
-    monkeypatch.setattr(events, "notify_status", lambda: None)
-
-    with config.temporary(cfg_file):
-        rest = config_api.api_config_restore(
-            {
-                "config": {"webui_password": "from-backup", "web_port": 9100},
-                "include_sensitive": False,
-            }
-        )
-
-        assert rest["password_restored"] is False
-        assert config.WEBUI_PASSWORD == "local-hash"
-        assert json.loads(cfg_file.read_text(encoding="utf-8"))["webui_password"] == "local-hash"
-
-
-def test_restore_with_credentials_replaces_password_and_sessions(monkeypatch, tmp_path):
-    cfg_file = tmp_path / "config.json"
-    cfg_file.write_text(json.dumps({"webui_password": "local-hash"}), encoding="utf-8")
-    monkeypatch.setattr(events, "notify_status", lambda: None)
+@pytest.mark.parametrize("include_sensitive", [False, True])
+def test_restore_replaces_password_and_sessions_only_when_requested(saved, include_sensitive):
+    saved.update({"webui_password": "local-hash"})
     token = auth.sessions.issue()
+    incoming = {"webui_password": "restored-hash"}
+    if not include_sensitive:
+        incoming["web_port"] = 9100
 
-    with config.temporary(cfg_file):
-        rest = config_api.api_config_restore(
-            {"config": {"webui_password": "restored-hash"}, "include_sensitive": True}
-        )
+    rest = config_api.api_config_restore(
+        {"config": incoming, "include_sensitive": include_sensitive}
+    )
 
-        assert rest["password_restored"] is True
-        assert config.WEBUI_PASSWORD == "restored-hash"
-        assert auth.sessions.valid(token) is False
+    expected = "restored-hash" if include_sensitive else "local-hash"
+    assert rest["password_restored"] is include_sensitive
+    assert config.WEBUI_PASSWORD == saved.read_raw()["webui_password"] == expected
+    assert auth.sessions.valid(token) is not include_sensitive
 
 
 # ---------- 配置接口 ----------
 
 
-def test_config_response_reports_effective_listen_settings(saved, monkeypatch):
-    _seed(saved, {"web_port": 4950})
+@pytest.mark.parametrize(
+    "stored, host, tls",
+    [
+        ({"web_port": 4950}, "0.0.0.0", True),
+        ({"web_bind_host": "127.0.0.1", "webui_tls": False}, "127.0.0.1", False),
+    ],
+)
+def test_config_response_falls_back_to_runtime(saved, monkeypatch, stored, host, tls):
+    saved.write_raw(stored)
     monkeypatch.setattr(config, "WEB_BIND_HOST", "0.0.0.0")
     monkeypatch.setattr(config, "WEBUI_TLS", True)
 
     cfg = config_api.api_get_config()
 
-    assert cfg["web_bind_host"] == "0.0.0.0"
-    assert cfg["webui_tls"] is True
-
-
-def test_config_response_keeps_what_the_file_says(saved, monkeypatch):
-    _seed(saved, {"web_bind_host": "127.0.0.1", "webui_tls": False})
-    monkeypatch.setattr(config, "WEB_BIND_HOST", "0.0.0.0")
-    monkeypatch.setattr(config, "WEBUI_TLS", True)
-
-    cfg = config_api.api_get_config()
-
-    assert cfg["web_bind_host"] == "127.0.0.1"
-    assert cfg["webui_tls"] is False
+    assert cfg["web_bind_host"] == host
+    assert cfg["webui_tls"] is tls
 
 
 # ---------- 启动时的两道闸 ----------
@@ -465,18 +419,14 @@ def test_stop_signal_finishes_the_cleanup_then_ends_the_process(
 # ---------- 错误口径与响应字段 ----------
 
 
-def test_validation_errors_speak_the_same_shape(monkeypatch, tmp_path):
+def test_validation_errors_speak_the_same_shape(monkeypatch, saved):
     """请求形状不对也回 {ok:false,error}，不留 pydantic 的英文 detail。"""
     from fastapi.testclient import TestClient
 
-    cfg_file = tmp_path / "config.json"
-    cfg_file.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(events, "notify_status", lambda: None)
+    saved.write_raw({})
     monkeypatch.setattr(events, "attach_log_relay", lambda: None)
-
-    with config.temporary(cfg_file):
-        client = TestClient(webui_app.app)
-        resp = client.put("/api/config", json=["not-an-object"])
+    client = TestClient(webui_app.app)
+    resp = client.put("/api/config", json=["not-an-object"])
 
     assert resp.status_code == 422
     body = resp.json()

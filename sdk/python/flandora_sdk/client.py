@@ -1,6 +1,6 @@
 """客户端：HTTP 直连、正向 WebSocket。
 
-三种用法共享一套语义：`call(action, **params)` 拿到 `data`，`status != "ok"` 抛
+三种用法共享一套语义：`call(action, **params)` 返回成功或已提交的 `data`，动作失败抛
 `ApiError`，连不上或超时抛 `TransportError`。WebSocket 客户端额外负责 echo 关联与
 事件分发；迟到或重复的回包不会作为事件分发。
 """
@@ -77,7 +77,12 @@ def _check(action: str, payload: Any) -> Any:
     retcode = _retcode(action, payload)
     if not payload.get("status"):
         raise TransportError(f"{action}：响应缺少 status")
-    if payload.get("status") != "ok":
+    submitted = (
+        action in ("send_msg", "send_group_msg", "send_private_msg")
+        and payload["status"] == "async"
+        and retcode == 1
+    )
+    if payload["status"] != "ok" and not submitted:
         text = payload.get("message") or payload.get("wording") or "桥接返回失败"
         raise ApiError(action, retcode, str(text), payload)
     return payload.get("data")

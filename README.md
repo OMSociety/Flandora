@@ -35,8 +35,8 @@ Flandora 是面向微信 PC 客户端的 Windows 桥接程序：只读解密聊�
 
 1. 从 [Releases](https://github.com/OMSociety/Flandora/releases) 取发布包，二选一：
 
-   - `Flandora-v1.3.1-setup.exe`：安装包，默认装到 `%LOCALAPPDATA%\Programs\Flandora`，安装时可勾选开机自启与桌面快捷方式。卸载默认保留 `data\`，静默卸载也保留。若明确选择删除，卸载器会在移除程序文件后删除运行数据；无法确认删除干净时会提示检查残留路径。
-   - `Flandora-v1.3.1.zip`：便携包，解压到任意目录即可，`data\` 会生成在 `Flandora.exe` 旁边。
+   - `Flandora-v1.3.2-setup.exe`：安装包，默认装到 `%LOCALAPPDATA%\Programs\Flandora`，安装时可勾选开机自启与桌面快捷方式。卸载默认保留 `data\`，静默卸载也保留。若明确选择删除，卸载器会在移除程序文件后删除运行数据；无法确认删除干净时会提示检查残留路径。
+   - `Flandora-v1.3.2.zip`：便携包，解压到任意目录即可，`data\` 会生成在 `Flandora.exe` 旁边。
 
    装卸期间若托盘里还有 Flandora 的图标，安装程序会提示先从「退出程序」退掉它，不会替你结束进程。
 

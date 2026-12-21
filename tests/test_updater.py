@@ -1,9 +1,11 @@
 """updater 的离线测试：网络与文件系统都用假的，不触网。"""
 
 import hashlib
+import io
 import json
 import os
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -13,27 +15,10 @@ from flandora import update_check, updater
 _FAKE_EXE = b"MZ" + b"\0" * (updater.MIN_EXE_BYTES - 2)
 
 
-class FakeResponse:
-    """够 urllib 上下文管理器用法的假响应。"""
-
+class FakeResponse(io.BytesIO):
     def __init__(self, body: bytes, length: int | None = None):
-        self._body = body
+        super().__init__(body)
         self.headers = {"Content-Length": str(length if length is not None else len(body))}
-        self._pos = 0
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def read(self, size: int = -1) -> bytes:
-        if size < 0:
-            chunk = self._body[self._pos :]
-        else:
-            chunk = self._body[self._pos : self._pos + size]
-        self._pos += len(chunk)
-        return chunk
 
 
 def _make_zip(path, entries: dict, root: str = "Flandora-v1.2.0"):
@@ -168,109 +153,76 @@ def test_extract_finds_payload_root_and_rejects_junk(tmp_path):
         updater.extract(str(broken), str(tmp_path / "broken-out"))
 
 
-def test_stage_pending_and_clear(monkeypatch, tmp_path):
+@pytest.fixture
+def staged(monkeypatch, tmp_path):
     monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
     archive = _make_zip(tmp_path / "Flandora-v1.4.0.zip", {"Flandora-Bridge.exe": _FAKE_EXE})
-    with open(archive, "rb") as fh:
-        digest = hashlib.sha256(fh.read()).hexdigest()
+    digest = hashlib.sha256(Path(archive).read_bytes()).hexdigest()
     info = updater.stage(archive, "1.4.0", digest)
     assert os.path.isdir(info["staging"])
-    loaded = updater.pending()
-    assert loaded is not None and loaded["version"] == "1.4.0"
-    assert loaded["sha256"] == digest
+    assert updater.pending() == info
+    assert info["version"] == "1.4.0" and info["sha256"] == digest
+    return info
+
+
+def test_stage_pending_and_clear(staged):
     updater.clear_pending()
     assert updater.pending() is None
 
 
-def test_stage_and_pending_require_verified_digest(monkeypatch, tmp_path):
+def test_stage_requires_verified_digest(monkeypatch, tmp_path):
     monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
-    archive = _make_zip(tmp_path / "pkg.zip", {"Flandora-Bridge.exe": _FAKE_EXE})
+    archive = _make_zip(tmp_path / "Flandora-v1.4.0.zip", {"Flandora-Bridge.exe": _FAKE_EXE})
     with pytest.raises(updater.UpdateError, match="缺少有效"):
         updater.stage(archive, "1.4.0", "")
     with pytest.raises(updater.UpdateError, match="不一致"):
         updater.stage(archive, "1.4.0", "00" * 32)
-    legacy = {
-        "version": "1.4.0",
-        "staging": str(tmp_path),
-        "archive": archive,
-        "app_dir": str(tmp_path),
-    }
-    os.makedirs(updater.updates_dir(), exist_ok=True)
-    with open(updater.pending_file(), "w", encoding="utf-8") as fh:
-        json.dump(legacy, fh)
-    assert updater.pending() is None
 
 
-def test_pending_ignores_missing_staging(monkeypatch, tmp_path):
-    monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
-    path = os.path.join(updater.updates_dir(), "pending.json")
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump({"version": "1.0.0", "staging": str(tmp_path / "gone")}, fh)
+@pytest.mark.parametrize("missing", ["sha256", "staging"])
+def test_pending_requires_digest_and_existing_staging(staged, tmp_path, missing):
+    if missing == "sha256":
+        del staged["sha256"]
+    else:
+        staged["staging"] = str(tmp_path / "gone")
+    Path(updater.pending_file()).write_text(json.dumps(staged), encoding="utf-8")
     assert updater.pending() is None
 
 
 def test_pending_survives_broken_json(monkeypatch, tmp_path):
     monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
-    path = os.path.join(updater.updates_dir(), "pending.json")
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write("{not json")
+    Path(updater.pending_file()).write_text("{not json", encoding="utf-8")
     assert updater.pending() is None
 
 
-def test_swap_script_encodes_paths_token_port_and_rollback(monkeypatch, tmp_path):
+@pytest.mark.parametrize("target", ["app", "C:\\a'b\"c$d`e"])
+def test_swap_script_encodes_paths_token_port_and_rollback(monkeypatch, tmp_path, target):
     monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
+    target = str(tmp_path / target)
     info = {
         "version": "1.4.0",
         "staging": str(tmp_path / "staging"),
         "archive": str(tmp_path / "Flandora-v1.4.0.zip"),
         "sha256": "ab" * 32,
-        "app_dir": str(tmp_path / "app"),
+        "app_dir": target,
     }
     script = updater.swap_script(info, token="abc123", port=5123, grace=41)
     first, body = script.split("\r\n", 1)
     encoded = first.split("ConvertFrom-Json '", 1)[1].rsplit("'", 1)[0].replace("''", "'")
     params = json.loads(encoded)
-    assert params["target"] == str(tmp_path / "app")
+    assert params["target"] == target
     assert params["staging"] == str(tmp_path / "staging")
     assert params["sha256"] == "ab" * 32
     assert (params["token"], params["port"], params["grace"]) == ("abc123", 5123, 41)
+    assert body.startswith("$ErrorActionPreference = 'Stop'\r\n")
     assert "Wait-Process" in script and "Start-Process" in script
     assert "回滚" in script
     assert "Start-Process -FilePath explorer.exe" in body
     assert "Write-Result 'success'" in body and "Verify-Files $target $old" in body
     assert "Write-Result 'restarting'" in body and "ready-$($job.token)" in body
-    path = updater.write_swap_script(info, token="abc123")
-    assert os.path.isfile(path) and path.endswith("apply-1.4.0-abc123.ps1")
-
-
-def test_swap_script_encodes_awkward_paths_without_interpolation(monkeypatch, tmp_path):
-    monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
-    target = "C:\\a'b\"c$d`e"
-    info = {
-        "version": "1.4.0",
-        "staging": str(tmp_path / "staging"),
-        "archive": str(tmp_path / "pkg.zip"),
-        "sha256": "ab" * 32,
-        "app_dir": target,
-    }
-    script = updater.swap_script(info, token="abc123")
-    first = script.split("\r\n", 1)[0]
-    encoded = first.split("ConvertFrom-Json '", 1)[1].rsplit("'", 1)[0].replace("''", "'")
-    assert json.loads(encoded)["target"] == target
-    assert "\r\n".join(script.split("\r\n")[1:2]) == "$ErrorActionPreference = 'Stop'"
-
-
-def test_write_swap_script_uses_single_crlf(monkeypatch, tmp_path):
-    monkeypatch.setattr(updater.config, "data_dir", lambda: str(tmp_path))
-    info = {
-        "version": "1.4.0",
-        "staging": str(tmp_path / "s"),
-        "archive": str(tmp_path / "pkg.zip"),
-        "sha256": "ab" * 32,
-        "app_dir": str(tmp_path / "a"),
-    }
-    with open(updater.write_swap_script(info, token="abc123"), "rb") as fh:
-        raw = fh.read()
+    path = Path(updater.write_swap_script(info, token="abc123"))
+    assert path.name == "apply-1.4.0-abc123.ps1"
+    raw = path.read_bytes()
     # PowerShell 5.1 认 BOM；换行只该有一个 CR（写盘时不能再翻译一次）
     assert raw.startswith(b"\xef\xbb\xbf")
     assert b"\r\r\n" not in raw
@@ -298,8 +250,10 @@ def test_result_reader_accepts_only_known_schema(monkeypatch, tmp_path):
     assert updater.read_result() is None
 
 
-def test_can_write_app_dir_is_true_for_repo():
+def test_can_write_app_dir_leaves_no_probe(monkeypatch, tmp_path):
+    monkeypatch.setattr(updater, "app_dir", lambda: str(tmp_path))
     assert updater.can_write_app_dir() is True
+    assert not list(tmp_path.iterdir())
 
 
 def test_max_download_size_guard(monkeypatch, tmp_path):

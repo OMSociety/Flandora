@@ -25,6 +25,8 @@ Flandora 侧：面板「节点配置」新增一条入口。
 
 > **提示**：AstrBot 日志里出现「aiocqhttp(OneBot v11) 适配器已连接。」就是握手成功；Flandora 侧的「运行日志」里能看到这条入口的连接记录。
 
+发送时，`aiocqhttp` 不会把[仅提交的回执](protocol.md#返回码)（`async/1`）转成 `ActionFailed`。这类动作只返回 `submitted_segments` 计数，不代表送达；如需核实请查看目标会话，不要自动补发。
+
 ## 2. 事件格式
 
 Flandora 默认 `ob_message_format` 是 `array`，而 AstrBot 收到事件后是按消息段数组解析的（`convert_message` 里用 `groupby(event.message, key=...)` 按段分组）。**不要把它改成 `string`。**

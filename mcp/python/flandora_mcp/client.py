@@ -63,7 +63,12 @@ def call(
         raise TransportError("桥接通信中断，未取得完整响应") from e
 
     payload = _parse(raw)
-    if payload.get("status") != "ok":
+    submitted = (
+        action in ("send_msg", "send_group_msg", "send_private_msg")
+        and payload.get("status") == "async"
+        and _retcode(payload) == 1
+    )
+    if payload.get("status") != "ok" and not submitted:
         raise BridgeError(
             str(payload.get("message") or "动作失败"),
             _retcode(payload),
@@ -83,7 +88,12 @@ def _parse(raw: str) -> dict[str, Any]:
 
 
 def _retcode(payload: dict[str, Any]) -> int:
-    try:
-        return int(payload.get("retcode") or 0)
-    except (TypeError, ValueError):
-        return 0
+    code = payload.get("retcode")
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    if isinstance(code, str) and code.strip().lstrip("-").isdecimal():
+        try:
+            return int(code)
+        except ValueError as exc:
+            raise TransportError("桥接响应的 retcode 无效") from exc
+    raise TransportError("桥接响应缺少有效的整数 retcode")

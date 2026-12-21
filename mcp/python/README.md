@@ -66,5 +66,5 @@ python -m flandora_mcp.server --selftest
 
 - 动作目录来自构建期快照（`flandora_mcp/_catalog.json`），与桥接的动作表由 CI 校验一致；客户端看到的就是服务端真实实现，不会多也不会少。
 - 桥接报告动作失败（如未实现、参数错）会作为工具错误返回并带 `retcode`。连不上、超时或响应中断也是本次工具调用错误，服务仍可处理下一条请求。
-- 只读查询可在恢复连接后按需重试。发送结果不明时先核对会话，不要自动重发；成功响应中若有 `failed_segments`，按 `failed_details` 核对未确认或跳过的消息段。
+- 只读查询可在恢复连接后按需重试。`submitted_segments` 统计仅提交的动作，未确认发送，不分配消息号。先核对会话，不要自动重发；若有 `failed_segments`，按 `failed_details` 核对失败或跳过的消息段。
 - 这套服务只走 HTTP；桥接没开 `http_server` 入口时无法调用，`docs` 模式仍可用。

@@ -44,12 +44,13 @@ class _Handler(BaseHTTPRequestHandler):
                 },
             )
         elif action == "send_group_msg":
+            submitted = payload.get("params", {}).get("message") == "仅提交"
             self._send(
                 200,
                 {
-                    "status": "ok",
-                    "retcode": 0,
-                    "data": {"message_id": 41},
+                    "status": "async" if submitted else "ok",
+                    "retcode": 1 if submitted else 0,
+                    "data": {"submitted_segments": 1} if submitted else {"message_id": 41},
                     "echo": payload.get("echo"),
                 },
             )
@@ -58,6 +59,8 @@ class _Handler(BaseHTTPRequestHandler):
                 200,
                 {"status": "failed", "retcode": 1404, "message": "微信 PC 客户端不提供对应接口"},
             )
+        elif action == "get_group_info":
+            self._send(200, {"status": "async", "retcode": 1, "data": {"submitted_segments": 1}})
         else:
             self._send(
                 200, {"status": "failed", "retcode": 1405, "message": f"不支持的动作：{action}"}
@@ -130,6 +133,46 @@ def test_invoke_action_sends_and_returns_message_id():
         )
     payload = json.loads(result["content"][0]["text"])
     assert payload["data"]["message_id"] == 41
+
+
+def test_invoke_action_returns_submitted_send_as_data():
+    with FakeBridge() as bridge:
+        result = call(
+            make_config("write", bridge.url),
+            "invoke_action",
+            {"action": "send_group_msg", "params": {"group_id": 7, "message": "仅提交"}},
+        )
+    assert "isError" not in result
+    payload = json.loads(result["content"][0]["text"])
+    assert payload == {"action": "send_group_msg", "data": {"submitted_segments": 1}}
+
+
+def test_query_action_rejects_async_response():
+    with FakeBridge() as bridge:
+        result = call(
+            make_config("read", bridge.url),
+            "query_action",
+            {"action": "get_group_info", "params": {"group_id": 7}},
+        )
+    assert result["isError"] is True
+    assert "retcode=1" in result["content"][0]["text"]
+
+
+@pytest.mark.parametrize("retcode", [True, 1.0, "x"])
+def test_malformed_retcode_is_rejected(monkeypatch, retcode):
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    raw = json.dumps(
+        {"status": "async", "retcode": retcode, "data": {"submitted_segments": 1}}
+    ).encode("utf-8")
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: Response(raw))
+    with pytest.raises(server.client.TransportError):
+        server.client.call("http://127.0.0.1:1/", "", "send_group_msg")
 
 
 def test_business_failure_is_tool_error_with_retcode():

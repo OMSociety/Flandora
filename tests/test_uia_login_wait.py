@@ -16,6 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from flandora import uia_sender  # noqa: E402
+from flandora.domain import SendStatus  # noqa: E402
 from flandora.uia_sender import UiaSender  # noqa: E402
 
 
@@ -81,6 +82,7 @@ def _window(hwnd=4242, **changes):
 
 def _sender(monkeypatch, auto):
     sender = object.__new__(UiaSender)
+    sender._attempt = uia_sender._Attempt()
     sender._managed_target = None
     sender._auto = auto
     sender.isolated_desktop = "FlandoraSandbox"
@@ -156,9 +158,9 @@ def test_unverifiable_window_ownership_stops_before_click(monkeypatch):
         raise PermissionError("无法读取进程信息")
 
     monkeypatch.setattr(uia_sender.win32_windows, "isolated_windows", denied)
-    assert not sender._dispatch("test", "staged", lambda text: text == "staged")
+    assert sender._dispatch("test", "staged", lambda text: text == "staged") is SendStatus.FAILED
     assert sender._hwnd == 0
-    assert "已取消发送" in sender.last_error()
+    assert "已取消发送" in sender._attempt.error
 
 
 def test_login_screen_waits_until_the_window_becomes_chat(monkeypatch):
@@ -169,10 +171,16 @@ def test_login_screen_waits_until_the_window_becomes_chat(monkeypatch):
     assert sender._window is not None
 
 
-def test_login_screen_with_enter_wechat_is_clicked(monkeypatch):
-    """自动登录停在「进入微信」上：投一次左键点击，随后窗口变 chat。"""
+@pytest.mark.parametrize("chat_hwnd", [4242, 5353], ids=["same-window", "new-window"])
+def test_login_clicks_button_centre_once_and_binds_chat_window(monkeypatch, chat_hwnd):
+    """点「进入微信」后可能换窗口，不能把旧句柄和新控件配在一起。"""
     clicked: list[tuple[int, int, int]] = []
     sender = _sender(monkeypatch, _Auto(["login", "login", "login", "chat"], _Button()))
+    monkeypatch.setattr(
+        uia_sender.win32_windows,
+        "isolated_windows",
+        lambda desktop: [_window(chat_hwnd if clicked else 4242)],
+    )
     monkeypatch.setattr(uia_sender.win32_windows, "join_thread_to_desktop", lambda name: True)
     monkeypatch.setattr(uia_sender, "ensure_com", lambda: None)
     monkeypatch.setattr(
@@ -184,6 +192,7 @@ def test_login_screen_with_enter_wechat_is_clicked(monkeypatch):
     assert sender._find_window_isolated() is True
     assert clicked == [(4242, 210, 441)]
     assert sender._window.state == "chat"
+    assert sender._hwnd == sender._window.NativeWindowHandle == chat_hwnd
 
 
 def test_a_window_that_stays_on_login_is_refused(monkeypatch):
@@ -192,36 +201,6 @@ def test_a_window_that_stays_on_login_is_refused(monkeypatch):
 
     assert sender._find_window_isolated() is False
     assert sender._window is None
-
-
-def test_client_point_takes_the_centre_of_the_button():
-    button = _Rect(1153, 928, 1405, 982)
-    window = _Rect(1069, 514, 1489, 1084)
-
-    assert UiaSender._client_point(button, window) == (210, 441)
-
-
-def test_the_handle_taken_after_entering_is_the_one_bound(monkeypatch):
-    """点过「进入微信」微信会换窗口：绑新句柄，旧句柄配新控件会一直校验失败。"""
-    clicked: list[tuple[int, int, int]] = []
-    sender = _sender(monkeypatch, _Auto(["login", "login", "login", "chat"], _Button()))
-
-    def _enum(desktop):
-        # 点过之后微信换了一个窗口，旧句柄不再存在
-        return [_window(5353 if clicked else 4242)]
-
-    monkeypatch.setattr(uia_sender.win32_windows, "isolated_windows", _enum)
-    monkeypatch.setattr(uia_sender.win32_windows, "join_thread_to_desktop", lambda name: True)
-    monkeypatch.setattr(uia_sender, "ensure_com", lambda: None)
-    monkeypatch.setattr(
-        UiaSender,
-        "_post_left_click",
-        staticmethod(lambda hwnd, x, y: clicked.append((hwnd, x, y)) or True),
-    )
-
-    assert sender._find_window_isolated() is True
-    assert clicked == [(4242, 210, 441)]
-    assert sender._hwnd == 5353
 
 
 class _NamelessWindow:
@@ -367,6 +346,7 @@ def test_accessibility_refusal_preserves_diagnostic(monkeypatch):
     sender = object.__new__(UiaSender)
     sender._hwnd = 42
     sender._ready = True
+    sender._attempt = uia_sender._Attempt()
 
     def refuse(hwnd, verify):
         raise accessibility.AccessibilityError("模块校验失败")
@@ -374,4 +354,4 @@ def test_accessibility_refusal_preserves_diagnostic(monkeypatch):
     monkeypatch.setattr(accessibility, "enable_for_window", refuse)
     assert not sender._ensure_accessibility()
     assert not sender._ready
-    assert "模块校验失败" in sender.last_error()
+    assert "模块校验失败" in sender._attempt.error

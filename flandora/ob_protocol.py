@@ -316,10 +316,13 @@ async def _handle_ob_api(data: dict):
                     except OSError:
                         pass
 
+        submitted = 0
         for outcome in outcomes:
             if outcome.status is SendStatus.SENT:
                 log.info(f"[OB11] {outcome.label}已发送至 {contact}")
                 _record_out(contact, is_group, outcome.text)
+            elif outcome.status is SendStatus.SUBMITTED:
+                submitted += 1
             elif outcome.status is SendStatus.FAILED:
                 reason = outcome.text
                 failures.append(f"{outcome.label}发送失败" + (f"（{reason}）" if reason else ""))
@@ -327,13 +330,20 @@ async def _handle_ob_api(data: dict):
                 failures.append(outcome.text)
                 log.warning(f"[OB11] 段未发送：{outcome.text}")
 
-        # 没有得到发送确认时必须回报失败，不能让调用方将其当作已送达。
-        if not resp_data["data"]:
+        # 已提交段没有消息号；不得覆盖同批的真实失败或已确认消息。
+        if submitted:
+            resp_data["data"]["submitted_segments"] = submitted
+        if "message_id" not in resp_data["data"]:
             if failures:
                 resp_data["status"] = "failed"
                 resp_data["retcode"] = action_catalog.RETCODE_INTERNAL
                 resp_data["message"] = "消息发送失败或未获确认：" + "；".join(failures)
-                log.error("[OB11] 消息发送失败或未获确认 [%s]：%s", contact, failures)
+                # 发送器和拒绝分支已逐条记录；准备失败的段不会进入发送器。
+                if prep.failures:
+                    log.error("[OB11] 消息准备失败：%d 段", len(prep.failures))
+            elif submitted:
+                resp_data["status"] = "async"
+                resp_data["retcode"] = action_catalog.RETCODE_ASYNC
             elif skipped:
                 resp_data["status"] = "failed"
                 resp_data["retcode"] = action_catalog.RETCODE_NOT_IMPLEMENTED
@@ -346,7 +356,7 @@ async def _handle_ob_api(data: dict):
                 resp_data["retcode"] = action_catalog.RETCODE_BAD_PARAM
                 resp_data["message"] = "消息未发送：message 里没有可发送的内容"
                 log.warning(f"[OB11] message 里没有可发送的内容 [{contact}]")
-        elif failures or skipped:
+        if resp_data["status"] != "failed" and (failures or skipped):
             resp_data["data"]["failed_segments"] = len(failures) + len(skipped)
             resp_data["data"]["failed_details"] = failures + skipped
             log.warning(

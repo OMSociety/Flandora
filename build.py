@@ -601,6 +601,8 @@ def _document_links(payload: Path, *, rewrite: bool = False) -> list[str]:
             if target.exists():
                 return match[0]
             rel = target.relative_to(root)
+            if rewrite and rel.as_posix() == "NOTICE.md" and doc == root / "README.md":
+                return match[0].replace(parts.path, "docs/NOTICE.md", 1)
             # 不把漏装的文档或图片改成网络链接来掩盖组装错误。
             if rewrite and rel.parts[0] not in {"docs", "README.md", "LICENSE", "data"}:
                 source = (ROOT / rel).resolve()
@@ -683,6 +685,8 @@ def assemble_zip(stage: Path, *, allow_dirty: bool) -> Path:
     # 5) docs（已知限制与验证记录、第三方许可）
     if DOCS_SRC.is_dir():
         shutil.copytree(DOCS_SRC, rel / "docs")
+    # 更新包根目录有固定文件清单，随包声明与其他文档一同安装。
+    shutil.copy2(ROOT / "NOTICE.md", rel / "docs" / "NOTICE.md")
     link_errors = _document_links(rel, rewrite=True)
     if link_errors:
         raise SystemExit("发行文档链接无效：\n  " + "\n  ".join(link_errors))

@@ -284,6 +284,8 @@ def test_payload_links_pin_only_source_references(isolated_build):
     assert build.main([]) == 0
     payload = isolated_build
     assert (build.ROOT / "README.md").read_bytes() == source
+    assert (payload / "docs" / "NOTICE.md").read_bytes() == (build.ROOT / "NOTICE.md").read_bytes()
+    assert "(docs/NOTICE.md)" in (payload / "README.md").read_text(encoding="utf-8")
     base = "https://github.com/OMSociety/Flandora"
     sdk = (payload / "docs" / "sdk.md").read_text(encoding="utf-8")
     assert f"{base}/tree/v{build.VERSION}/sdk/python" in sdk
@@ -296,6 +298,13 @@ def test_payload_links_pin_only_source_references(isolated_build):
     assert any("源码链接版本" in p for p in build.verify_payload(payload))
     (payload / "docs" / "protocol.md").rename(payload / "docs" / "missing.md")
     assert any("protocol.md" in p for p in build.verify_payload(payload))
+
+
+def test_python_packages_ship_project_license_and_notice():
+    for client in ("sdk", "mcp"):
+        for document in ("LICENSE", "NOTICE.md"):
+            bundled = build.ROOT / client / "python" / document
+            assert bundled.read_bytes() == (build.ROOT / document).read_bytes()
 
 
 def test_uninstall_requires_confirmation_and_reports_residual_data():

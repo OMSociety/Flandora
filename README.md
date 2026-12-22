@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/OMSociety/Flandora/tags"><img src="https://img.shields.io/github/v/tag/OMSociety/Flandora?label=version&color=07C160" alt="版本"></a>
   <a href="https://github.com/OMSociety/Flandora"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4" alt="Windows"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/OMSociety/Flandora?color=07C160" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT--NA-07C160" alt="License: MIT-NA"></a>
   <a href="https://github.com/OMSociety/Flandora/stargazers"><img src="https://img.shields.io/github/stars/OMSociety/Flandora?color=07C160" alt="Stars"></a>
   <a href="https://github.com/OMSociety/Flandora/issues"><img src="https://img.shields.io/github/issues/OMSociety/Flandora?color=07C160" alt="Issues"></a>
 </p>
@@ -70,15 +70,10 @@ Flandora 是面向微信 PC 客户端的 Windows 桥接程序：只读解密聊�
 
 ## 使用边界与许可
 
-> **提示**：本项目以 [MIT](LICENSE) 发布，可自由使用、修改与再分发，保留版权与许可声明即可。禁止用于任何违法违规用途，包括但不限于批量加好友、自动营销、骚扰与诈骗。
+> **提示**：禁止用于任何违法违规用途，包括但不限于批量加好友、自动营销、骚扰与诈骗。
 
 本工具通过自动化方式驱动你自己登录的微信客户端收发消息，这类用法可能与微信的用户协议冲突。请只用自己的号，并自行承担账号被限制或封禁的风险。项目为独立工具，与腾讯公司无任何关联，不承诺可用性与送达率；微信改版导致接口失效属官方行为，不在担保范围内。使用产生的一切后果由使用者自行承担。
 
-第三方组件各有适用的许可。发布包内的[第三方声明索引](docs/third-party-licenses/README.md)列出随附的许可文本、署名和来源说明。
+## 许可证与致谢
 
-## 鸣谢与致谢
-
-- [OneBot v11](https://github.com/botuniverse/onebot-11)：事件与动作遵循的协议规范
-- [SnowLuma](https://github.com/SnowLuma/SnowLuma)：优秀的 OneBot v11 服务端实现，本项目多有参考
-- [Astrbot](https://astrbot.app/)：一站式 Agent 聊天机器人平台
-- [Maibot](https://maibot.chat/)：她很可爱
+本项目由 [OMSociety](https://github.com/OMSociety) 维护，自有部分采用 [MIT-NA](LICENSE) 许可。第三方内容按各自许可使用。详见[来源与致谢](NOTICE.md)和[第三方声明索引](docs/third-party-licenses/README.md)。

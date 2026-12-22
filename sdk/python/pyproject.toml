@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,8 @@ version = "1.3.2"
 description = "Flandora 的 OneBot v11 客户端：同步与异步两种调用方式、消息段构造器、CQ 码编解码"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "LicenseRef-MIT-NA"
+license-files = ["LICENSE", "NOTICE.md"]
 dependencies = ["requests>=2.31", "websockets>=16"]
 
 [project.urls]

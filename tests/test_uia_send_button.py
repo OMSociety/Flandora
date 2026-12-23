@@ -538,7 +538,7 @@ def test_only_an_uncleared_draft_blocks_following_action_after_button_failure(ch
 
 
 @pytest.mark.parametrize("problem", [None, "unidentified", "empty", "disconnected"])
-def test_stale_preview_requires_stable_target(isolated, problem, caplog):
+def test_submission_requires_stable_target_and_readable_preview(isolated, problem, caplog):
     chat = isolated
     if problem == "unidentified":
         chat._session_cells = lambda: [SimpleNamespace(Name="测试群\n上一条消息")]
@@ -720,17 +720,16 @@ def test_unrelated_summary_never_confirms_or_resends(chat, kind, summary, caplog
         return True
 
     chat.on_button = unrelated
+    caplog.set_level("INFO")
     result = chat.send(kind)
-    assert result.status is SendStatus.FAILED
+    assert result.status is SendStatus.SUBMITTED
     assert len(chat.attempts) == 1
-    assert "无法确认" in result.text
-    assert "发送确认：结果不确定" in result.text
-    (record,) = [r for r in caplog.records if hasattr(r, "send_issue")]
-    detail = record.getMessage()
+    assert not any(hasattr(r, "send_issue") for r in caplog.records)
+    (detail,) = [msg for msg in caplog.messages if "[UIA已提交]" in msg]
     assert "输入框=空" in detail and "气泡=无需" in detail
     assert ("摘要=带前缀匹配" in detail) == ("：" in summary or ":" in summary)
     assert not any(s in detail for s in (summary, "你好", "测试群", "old.txt"))
-    assert "摘要=" not in result.text and "摘要=" not in record.send_issue
+    assert "摘要=" not in result.text
 
 
 @pytest.mark.parametrize(

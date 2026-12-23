@@ -1483,7 +1483,7 @@ class UiaSender:
                     return SendOutcome(status)
                 if status is SendStatus.SUBMITTED:
                     log.info("[UIA已提交] %s", attempt.receipt)
-                    return SendOutcome(status, text="已提交，微信摘要未更新")
+                    return SendOutcome(status, text="已提交，微信摘要未能确认本次发送")
             except Exception as e:
                 attempt.error = f"发送异常: {e}"
                 with self._lock:
@@ -1728,10 +1728,9 @@ class UiaSender:
         # 定位按钮时已出现的同文摘要或气泡，都不能证明随后的点击成功。
         latest = self._session_summary(contact)
         needs_bubble = any(old is None or matches(old) for old in (before, latest))
-        stable_preview = (
+        can_submit = (
             not needs_bubble
-            and bool(latest and latest.strip())
-            and latest == before
+            and all(old and old.strip() for old in (before, latest))
             and self._attempt.session_id is not None
         )
         bubbles = None
@@ -1777,8 +1776,10 @@ class UiaSender:
                 break
             if draft == "":
                 summary = self._session_summary(contact)
-                stable_preview = stable_preview and summary == latest
-                if summary and matches(summary):
+                if not summary or not summary.strip():
+                    can_submit = False
+                elif matches(summary):
+                    can_submit = False
                     if not needs_bubble and self._draft(contact) == "":
                         return SendStatus.SENT
                     if bubbles:
@@ -1798,21 +1799,22 @@ class UiaSender:
             if remaining <= 0:
                 break
             delay = min(remaining, 0.35)
+        # 群内新发言也会刷新摘要。核对的是原窗口和会话项，不要求摘要停在旧内容。
+        if can_submit and draft == "" and self._hwnd == target and self._verify_send_target():
+            summary = self._session_summary(contact)
+            draft = self._draft(contact)
+            can_submit = draft == "" and bool(summary and summary.strip())
+            if can_submit and matches(summary):
+                return SendStatus.SENT
+        else:
+            can_submit = False
         # 只记录确认期已有采样的分类，不把控件文本或标识带入日志、面板提示或协议响应。
         box = {None: "不可读", "": "空", staged: "原稿"}.get(draft, "已变化")
         preview = _summary_status(summary, matches) if draft == "" else "未查"
         if preview == "不匹配" and summary == latest:
             preview = "仍为旧摘要"
         self._attempt.receipt = f"（{label}，输入框={box}，摘要={preview}，气泡={bubble_status}）"
-        # 空框本身不证明成功。只在原窗口、同一会话项和旧摘要仍可复核时报告已提交。
-        if (
-            stable_preview
-            and draft == ""
-            and self._hwnd == target
-            and self._verify_send_target()
-            and self._session_summary(contact) == latest
-            and self._draft(contact) == ""
-        ):
+        if can_submit:
             return SendStatus.SUBMITTED
         self._attempt.error = "无法确认本次发送结果"
         return SendStatus.FAILED

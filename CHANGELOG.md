@@ -10,6 +10,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### 修复
+
+- 点击发送后，若原窗口和会话项仍可核实、输入框已空，且摘要一直可读但不匹配本次内容，即使摘要被其他消息刷新，OneBot 也只回「已提交」（`async/1`），不报失败、不分配消息号、不补发。
+
+### Fixed
+
+- If the original window and chat remain verifiable after a send click, the input clears and the preview stays readable without matching the outgoing message, OneBot returns submitted (`async/1`) even when another message changes the preview. It reports no failure, assigns no message ID and does not retry.
+
 ## [1.3.2] - 2026-12-21
 
 ### 变更

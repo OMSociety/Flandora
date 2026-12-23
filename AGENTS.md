@@ -1,7 +1,7 @@
 # AGENTS.md — Flandora Agent 宪法
 
 适用范围：本仓库全部目录；子目录另有 AGENTS.md 时，以更接近改动点的那份为准。
-最后更新：2026-12-21
+最后更新：2026-12-24
 
 ## 项目概览
 
@@ -134,7 +134,7 @@ run_bridge.py -> flandora.main
 
 `wx_source` 轮询微信本地库（`wlog` 增量）→ `wx_store` 只读查询配合 `wx_crypto` 解密 → `bridge_core`
 组装 OneBot 事件（群消息带 `is_mentioned`；撤回与拍一拍先摘成 `notice`，不进消息流）→ `ob_protocol` 整形 → `ob_network` 按入口推给已连接的客户端。可接收事件的 WS 连接建立时逐条推 `lifecycle(connect)`，停止时向事件接收端推 `disable`，心跳按 `ob_heartbeat_seconds` 定时推。
-发送方向由 `senders` 选出的 `uia_sender` 准备文字、群提及、图片或文件。仅受管隔离微信在准备输入时自动清空已核实目标会话的旧稿；普通桌面保留旧稿。发送中发生会话或草稿冲突时中止同批后续动作。复核目标会话和草稿后，向微信窗口中的唯一「发送」按钮投递一次点击。只有目标输入框已空且有本次发送的证据时才判为成功并发号。同一会话空框但一直显示不匹配的旧摘要时只记已提交（`SUBMITTED`），不得据此发号或重发。见[发送控件与隔离桌面](docs/known-limits-desktop.md#正文输入与发送确认)。
+发送方向由 `senders` 选出的 `uia_sender` 准备文字、群提及、图片或文件。仅受管隔离微信在准备输入时自动清空已核实目标会话的旧稿；普通桌面保留旧稿。发送中发生会话或草稿冲突时中止同批后续动作。复核目标会话和草稿后，向微信窗口中的唯一「发送」按钮投递一次点击。只有目标输入框已空且有本次发送的证据时才判为成功并发号。若原窗口和会话项可核实、输入框已空，点击前后的摘要均可读、非空且不匹配，只记已提交（`SUBMITTED`），不得据此发号或重发。见[发送控件与隔离桌面](docs/known-limits-desktop.md#正文输入与发送确认)。
 
 启停方向：`main.start_bridge()` 先 `OneBotServer.start()` 再起桥接线程，`stop_bridge()` 先
 `LIFECYCLE.begin_stop()` 让收件循环退出（最多等 5 秒）再 `OneBotServer.stop()` 释放端口，最后

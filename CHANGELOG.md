@@ -10,21 +10,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.3.3] - 2026-12-30
+## [1.3.4] - 2026-12-30
 
 ### 修复
 
 - 修复点击「安装并重启」后更新脚本提前退出的问题。
-- 隔离桌面上的微信重新登录后，面板刷新状态时会自动重新绑定发送窗口。
-- 修复新消息覆盖会话摘要时 OneBot 误报发送失败的问题。
-- 修复部分微信缓存的 PNG 表情被误判为损坏的问题。
 
 ### Fixed
 
-- Fixed the update script exiting early after clicking Install and Restart.
-- After you sign back in to WeChat on the isolated desktop, the sender automatically reconnects to the chat window on the next panel status refresh.
-- Fixed false OneBot send failures when a new message replaced the chat preview.
-- Fixed some PNG stickers in the WeChat cache being incorrectly flagged as corrupt.
+- Fixed an issue that caused the update script to exit early when you clicked Install and Restart.
+
+## [1.3.3] - 2026-12-30
+
+### 修复
+
+- 隔离微信重启并登录后，面板刷新状态时会自动重新绑定发送窗口。
+- 修复新消息覆盖会话摘要时 OneBot 误报发送失败的问题。
+- 修复微信缓存中的部分 PNG 表情被误判为损坏的问题。
+
+### Fixed
+
+- After WeChat restarts on the isolated desktop and you sign in, the sender automatically reconnects to the chat window on the next panel status refresh.
+- Fixed false send failure reports from OneBot when a new message replaced the chat preview.
+- Fixed an issue that caused some PNG stickers in the WeChat cache to be flagged as corrupt.
 
 ## [1.3.2] - 2026-12-21
 

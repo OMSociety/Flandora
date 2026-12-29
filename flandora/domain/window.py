@@ -36,6 +36,9 @@ class Sender(Protocol):
     def rebind_window(self, hwnd: int) -> bool:
         """重新绑定微信窗口；``hwnd=0`` 表示恢复自动查找。"""
 
+    def refresh_isolated_window(self) -> bool:
+        """登录后尝试恢复隔离窗口绑定；仅在绑定发生变化时返回 True。"""
+
     def current_window_info(self) -> dict | None:
         """当前绑定窗口的信息；未绑定或句柄失效返回 None。"""
 

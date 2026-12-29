@@ -10,15 +10,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.3.3] - 2026-12-30
 
 ### 修复
 
+- 隔离微信重启后，面板刷新状态并确认已进入聊天界面时，发送器自动重新绑定主窗口，不必先发一条消息。
 - 点击发送后，若原窗口和会话项仍可核实、输入框已空，且摘要一直可读但不匹配本次内容，即使摘要被其他消息刷新，OneBot 也只回「已提交」（`async/1`），不报失败、不分配消息号、不补发。
+- 表情缓存中的合法 PNG 即使结束块后带有微信附加数据，也能原样解码；结束块不完整或 CRC 损坏的文件仍会被拒绝。
 
 ### Fixed
 
+- After WeChat restarts on the isolated desktop, the sender rebinds to its main window when the panel refreshes and confirms the chat view. No message needs to be sent first.
 - If the original window and chat remain verifiable after a send click, the input clears and the preview stays readable without matching the outgoing message, OneBot returns submitted (`async/1`) even when another message changes the preview. It reports no failure, assigns no message ID and does not retry.
+- Valid PNG files in the emoticon cache decode unchanged even when WeChat appends data after the end marker; files with an incomplete end chunk or damaged CRC are still rejected.
 
 ## [1.3.2] - 2026-12-21
 

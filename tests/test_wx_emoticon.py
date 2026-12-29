@@ -91,8 +91,12 @@ def test_parse_wxgf_refuses_an_unknown_layout():
 
 def test_to_image_bytes_passes_a_png_through():
     png = _image_bytes("PNG")
-    data, ext = wx_emoticon.to_image_bytes(png)
-    assert (data, ext) == (png, "png")
+    for data in (png, png + b"x" * 22):
+        assert wx_emoticon.to_image_bytes(data) == (data, "png")
+
+    # 尾部再出现完整的 IEND 也不能掩盖第一个结束块的 CRC 损坏。
+    with pytest.raises(wx_emoticon.EmoticonError, match="解码"):
+        wx_emoticon.to_image_bytes(png[:-1] + b"\x00" + png[-12:])
 
 
 def test_to_image_bytes_recognizes_gif_and_jpeg():

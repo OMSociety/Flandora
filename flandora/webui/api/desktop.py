@@ -10,6 +10,9 @@ import logging
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse, Response
 
+from ...runtime import events
+from .. import deps
+
 log = logging.getLogger("flandora")
 
 router = APIRouter()
@@ -49,10 +52,15 @@ def api_desktop_status(reprobe: bool = False):
     except ImportError as e:
         return _module_missing(e)
     try:
-        return {"ok": True, **wx_desktop.manager().status(reprobe=reprobe)}
+        status = wx_desktop.manager().status(reprobe=reprobe)
     except Exception as e:
         log.error(f"[面板] 读取隔离桌面状态失败: {e}")
         return JSONResponse({"ok": False, "error": "读取隔离桌面状态失败，详细原因见运行日志"}, 500)
+    if status["state"] == "chat" and status["login_evidence"] == "uia":
+        sender = deps.sender()
+        if sender is not None and sender.refresh_isolated_window():
+            events.notify_status()
+    return {"ok": True, **status}
 
 
 @router.post("/api/desktop/start")
@@ -76,7 +84,7 @@ def api_desktop_start():
             {"ok": False, "error": mgr.status().get("error") or "启动失败，请检查隔离微信状态。"},
             500,
         )
-    return {"ok": True, **mgr.status()}
+    return api_desktop_status()
 
 
 @router.post("/api/desktop/stop")

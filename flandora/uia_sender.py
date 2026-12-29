@@ -590,7 +590,22 @@ class UiaSender:
             return True
         return False
 
-    def _find_window_isolated(self, requested: int = 0) -> bool:
+    def refresh_isolated_window(self) -> bool:
+        """状态刷新不等待发送，也不在同批动作之间换窗。"""
+        if not self.isolated_desktop or self._managed_target is None or self._auto is None:
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self._batch_active or not self._find_window_isolated(refresh=True):
+                return False
+            self._last_contact = ""
+            self._ready = True
+            return True
+        finally:
+            self._lock.release()
+
+    def _find_window_isolated(self, requested: int = 0, *, refresh: bool = False) -> bool:
         """登录时可能换窗，每轮都从隔离桌面的唯一主窗重新取得控件。"""
         deadline = None
         clicked = False
@@ -598,6 +613,8 @@ class UiaSender:
             if deadline is not None:
                 time.sleep(0.5)
             info = self._isolated_target()
+            if refresh and (not info or self._identity(info) == self._isolated_identity):
+                return False
             if not info or (requested and info["hwnd"] != requested):
                 if deadline is not None and not requested:
                     continue
@@ -617,6 +634,9 @@ class UiaSender:
                 if deadline is not None:
                     continue
                 log.warning("无法读取隔离桌面微信窗口：%s", exc)
+                return False
+            # 状态查询只认当前控件树中的聊天界面，不等待登录、不代点「进入微信」。
+            if refresh and state != "chat":
                 return False
             if state == "login":
                 if requested:

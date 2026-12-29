@@ -461,6 +461,34 @@ def test_status_treats_large_qt_window_as_logged_in(monkeypatch, desktop_cfg):
     assert st["login_evidence"] == "unknown"
 
 
+def test_login_refreshes_sender_after_restart_without_a_send(monkeypatch):
+    from flandora import senders
+    from flandora.runtime import RUNTIME
+    from flandora.webui.api.desktop import api_desktop_status
+
+    mgr = wx_desktop.manager()
+    desk = mgr._desk = _FakeDesktop()
+    monkeypatch.setattr(senders.UiaSender, "_init", lambda self: None)
+    sender = RUNTIME.sender = senders.create_sender()
+    control = SimpleNamespace(
+        NativeWindowHandle=desk.hwnd, ProcessId=desk.pid, Exists=lambda _: True
+    )
+    sender._auto = SimpleNamespace(ControlFromHandle=Mock(return_value=control))
+    sender._window_state = lambda _: "chat"
+
+    assert api_desktop_status()["login_evidence"] == "size"
+    assert sender.window_handle() == 0
+    monkeypatch.setattr(wx_desktop.win32_windows, "state_from_handle", lambda _: "chat")
+    api_desktop_status()
+    assert sender.window_handle() == desk.hwnd
+    with sender.send_batch():
+        desk.hwnd = control.NativeWindowHandle = 8
+        api_desktop_status()
+        assert sender.window_handle() == 0
+    api_desktop_status()
+    assert sender.window_handle() == 8
+
+
 # ===== 7. 点击投递与权限级别 =====
 
 

@@ -234,8 +234,12 @@ _IMAGE_ERRORS = (OSError, ValueError, SyntaxError, EOFError, Image.Decompression
 
 
 def _verify_png(data: bytes) -> None:
-    # Pillow 即使缺失末尾的 IEND 校验码也可能解出像素。
-    if not data.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"):
+    # 微信缓存可在 IEND 后附加数据。按块长跳过载荷，核对首个 IEND 的零长度和 CRC；
+    # Pillow 即使缺失 IEND 的校验码也可能解出像素。
+    offset = len(PNG_MAGIC)
+    while offset + 12 <= len(data) and not data.startswith(b"IEND", offset + 4):
+        offset += 12 + int.from_bytes(data[offset : offset + 4], "big")
+    if not data.startswith(b"\x00\x00\x00\x00IEND\xaeB`\x82", offset):
         raise ValueError("缺少完整 PNG 结束块")
     with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
         image.verify()

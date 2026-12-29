@@ -183,7 +183,7 @@ onBeforeUnmount(() => {
     <p v-if="updateMsg" class="update-msg" :class="{ bad: updateError, busy: action }" role="status">{{ updateMsg }}</p>
     <div v-if="progress" class="download-progress">
       <template v-if="job.total > 0">
-        <progress aria-label="下载进度" :value="job.received" :max="job.total"></progress>
+        <progress class="progress-track" aria-label="下载进度" :value="job.received" :max="job.total"></progress>
         <span>{{ asMiB(job.received) }} / {{ asMiB(job.total) }}</span>
       </template>
       <span v-else>已下载 {{ asMiB(job.received) }}</span>
@@ -229,12 +229,16 @@ onBeforeUnmount(() => {
 .update-current { margin-top:4px; font-size:12px; line-height:1.55; color:var(--muted); }
 .update-current .mono { color:var(--text); }
 .update-sep { margin:0 2px; color:var(--border-strong); }
-.update-msg { margin:12px 0 0; padding-top:12px; border-top:1px solid var(--border); font-size:12px; line-height:1.6; color:var(--success); }
+.update-msg { margin:14px 0 0; font-size:12px; line-height:1.6; color:var(--success); }
 .update-msg.bad { color:var(--danger); }
 .update-msg.busy { color:var(--text); }
 .download-progress { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; margin-top:8px; color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; }
-.download-progress progress { flex:1 1 160px; min-width:0; height:12px; accent-color:var(--primary-strong); }
-.update-line { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; margin-top:12px; padding-top:12px; border-top:1px solid var(--border); font-size:12px; line-height:1.6; }
+.download-progress progress { flex:1 1 120px; min-width:0; appearance:none; border:0; background:var(--border); }
+.download-progress progress::-webkit-progress-bar { background:transparent; }
+.download-progress progress::-webkit-progress-value { background:var(--primary-strong); border-radius:inherit; }
+.download-progress progress::-moz-progress-bar { background:var(--primary-strong); border-radius:inherit; }
+@media(forced-colors:active) { .download-progress progress { appearance:auto; } }
+.update-line { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; margin-top:14px; font-size:12px; line-height:1.6; }
 .update-line span, .update-line a { display:inline-flex; align-items:center; gap:6px; }
 .update-line a { color:var(--primary-deep); text-decoration:none; }
 .update-line a:hover { text-decoration:underline; }

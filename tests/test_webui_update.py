@@ -1,4 +1,4 @@
-"""更新端点的离线测试：不触网，也不真的拉起 PowerShell。"""
+"""更新端点的离线测试。真实 PowerShell 只在临时目录校验不匹配的安装包。"""
 
 import json
 import os
@@ -299,6 +299,24 @@ def test_ready_file_must_belong_to_the_started_script(tmp_path):
     assert not update_api._wait_ready(Process(), str(ready), timeout=0.05)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 5.1")
+def test_install_launches_powershell_and_reports_bad_digest(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    info = _pending(tmp_path)
+    monkeypatch.setattr(updater, "install_mode", lambda: "frozen")
+    monkeypatch.setattr(update_api, "_exit_soon", lambda: pytest.fail("校验失败不能退出桥接"))
+
+    response = update_api.api_update_install()
+
+    assert response.status_code == 502
+    assert "SHA-256 不一致" in _body(response)["error"]
+    result = updater.read_result(strict=True)
+    assert result["phase"] == "failed"
+    assert result["token"] == RUNTIME.update_job["token"]
+    assert not Path(updater.ready_path(result["token"])).exists()
+    assert updater.pending() == info
+
+
 def test_install_waits_for_script_handoff_then_exits(monkeypatch, tmp_path):
     _isolate(monkeypatch, tmp_path)
     _pending(tmp_path)
@@ -367,7 +385,7 @@ def test_install_recovers_from_script_that_exits_before_handoff(
 
     class Process:
         def poll(self):
-            return 1
+            return 0
 
         def terminate(self):
             raise AssertionError("已退出的脚本不应再终止")
@@ -379,7 +397,9 @@ def test_install_recovers_from_script_that_exits_before_handoff(
     if result_override == {}:
         assert message == detail
     else:
-        assert "提前退出" in message
+        assert "提前退出（退出码 0）" in message
+        assert "覆盖安装" in message
+        assert "请查看更新日志" not in message
     assert _body(response)["job"]["message"] == RUNTIME.update_job["message"] == message
     assert update_api.api_update_status()["job"]["message"] == message
     assert RUNTIME.update_job["phase"] == "failed"

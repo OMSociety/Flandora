@@ -14,15 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
-- 隔离微信重启后，面板刷新状态并确认已进入聊天界面时，发送器自动重新绑定主窗口，不必先发一条消息。
-- 点击发送后，若原窗口和会话项仍可核实、输入框已空，且摘要一直可读但不匹配本次内容，即使摘要被其他消息刷新，OneBot 也只回「已提交」（`async/1`），不报失败、不分配消息号、不补发。
-- 表情缓存中的合法 PNG 即使结束块后带有微信附加数据，也能原样解码；结束块不完整或 CRC 损坏的文件仍会被拒绝。
+- 修复点击「安装并重启」后更新脚本提前退出的问题。
+- 隔离桌面上的微信重新登录后，面板刷新状态时会自动重新绑定发送窗口。
+- 修复新消息覆盖会话摘要时 OneBot 误报发送失败的问题。
+- 修复部分微信缓存的 PNG 表情被误判为损坏的问题。
 
 ### Fixed
 
-- After WeChat restarts on the isolated desktop, the sender rebinds to its main window when the panel refreshes and confirms the chat view. No message needs to be sent first.
-- If the original window and chat remain verifiable after a send click, the input clears and the preview stays readable without matching the outgoing message, OneBot returns submitted (`async/1`) even when another message changes the preview. It reports no failure, assigns no message ID and does not retry.
-- Valid PNG files in the emoticon cache decode unchanged even when WeChat appends data after the end marker; files with an incomplete end chunk or damaged CRC are still rejected.
+- Fixed the update script exiting early after clicking Install and Restart.
+- After you sign back in to WeChat on the isolated desktop, the sender automatically reconnects to the chat window on the next panel status refresh.
+- Fixed false OneBot send failures when a new message replaced the chat preview.
+- Fixed some PNG stickers in the WeChat cache being incorrectly flagged as corrupt.
 
 ## [1.3.2] - 2026-12-21
 

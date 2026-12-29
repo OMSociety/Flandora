@@ -326,7 +326,9 @@ def api_update_install():
             "-File",
             script,
         ]
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+        # Windows PowerShell 5.1 在 DETACHED_PROCESS 下可能未执行脚本就以 0 退出。
+        # 使用无窗口控制台，让脚本能在桥接退出后继续运行。
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0
         )
         process = subprocess.Popen(
@@ -337,13 +339,18 @@ def api_update_install():
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        if not _wait_ready(process, ready):
-            if process.poll() is not None:
-                raise updater.UpdateError("更新脚本提前退出，程序尚未替换；请查看更新日志")
+        ready_received = _wait_ready(process, ready)
+        exit_code = process.poll()
+        if exit_code is not None:
+            log.warning("[更新] PowerShell 在交接前退出，退出码 %s：%s", exit_code, script)
+            raise updater.UpdateError(
+                f"更新脚本提前退出（退出码 {exit_code}），程序未替换。请从发行版页面下载安装包，退出程序后覆盖安装。"
+            )
+        if not ready_received:
             process.terminate()
-            raise updater.UpdateError("更新脚本未能就绪，程序尚未退出；请查看更新日志后重试")
-        if process.poll() is not None:
-            raise updater.UpdateError("更新脚本提前退出，程序尚未替换；请查看更新日志")
+            raise updater.UpdateError(
+                "等待更新脚本就绪超时，程序未替换。请重试或从发行版页面下载安装包。"
+            )
         RUNTIME.update_job = {
             **RUNTIME.update_job,
             "phase": "restarting",

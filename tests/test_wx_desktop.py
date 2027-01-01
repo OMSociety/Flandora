@@ -885,6 +885,30 @@ def test_prior_capture_remains_available_until_next_frame_finishes():
     assert not status["capture_in_progress"] and status["last_capture"]["stage"] == "read"
 
 
+def test_update_window_never_becomes_target_and_only_closes_after_recheck(monkeypatch):
+    mgr = wx_desktop.DesktopManager()
+    desk = mgr._desk = _FakeDesktop(printwindow_png=b"ok")
+    main = dict(desk.windows()[0], uia_class="mmui::MainWindow")
+    windows = [dict(main, hwnd=8, uia_class="mmui::UpdateWindow")]
+    desk.windows = lambda: windows
+    post = Mock(return_value=True)
+    monkeypatch.setattr(wx_desktop, "_user32", SimpleNamespace(PostMessageW=post))
+    probe = Mock(return_value="mmui::MainWindow")
+    monkeypatch.setattr(wx_desktop.win32_windows, "uia_root_class", probe)
+
+    assert mgr.preview() == (None, "unrecognized", "")
+    assert mgr.sender_window(desk.name) is None
+    windows.append(main)
+    assert mgr.sender_window(desk.name)["hwnd"] == main["hwnd"]
+    post.assert_not_called()  # 原弹窗的句柄复核时已指向主窗。
+
+    probe.return_value = "mmui::UpdateWindow"
+    assert mgr.preview()[0] == b"ok"
+    assert mgr.sender_window(desk.name)["hwnd"] == main["hwnd"]
+    assert mgr.status()["candidate_count"] == 1
+    post.assert_called_once_with(8, wx_desktop.WM_CLOSE, 0, 0)
+
+
 def test_auxiliary_window_cannot_own_instance_or_replace_confirmed_owner(monkeypatch, desktop_cfg):
     desktop_cfg(ISOLATED_DESKTOP=True)
     mgr = wx_desktop.DesktopManager()

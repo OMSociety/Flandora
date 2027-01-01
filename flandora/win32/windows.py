@@ -6,12 +6,13 @@
 会成环（发送器要在隔离桌面上找窗口，桌面管理器又要知道窗口是谁），因此这些
 纯函数落在这里，两边单向依赖本模块。
 
-- 枚举与闪烁只用 ctypes，不依赖 uiautomation；
+- Win32 枚举后只对隔离桌面上的可操作候选查询 UIA 根类名，不遍历聊天内容；
 - 状态判定要遍历 UIA 控件树，``uiautomation`` 在函数内按需导入，缺包时返回
   ``unknown``，不阻止其余能力可用。
 """
 
 import ctypes
+import logging
 import os
 import re
 from ctypes import wintypes
@@ -20,6 +21,8 @@ from ctypes import wintypes
 # 「微信」，仅按标题查找会误绑到登录界面：后续 Ctrl+F / 粘贴 / 回车都会
 # 打进登录界面，并在发送后假报成功（消息其实从未发出）。
 LOGIN_WINDOW_CLASS = "mmui::LoginWindow"
+MAIN_UIA_CLASS = "mmui::MainWindow"
+UPDATE_WINDOW_CLASS = "mmui::UpdateWindow"
 
 # 登录态判定按内容而非类名：掉线时登录布局承载在 mmui::MainWindow 里
 # （类名与已登录主窗口相同），只比类名会把登录界面当成主界面。
@@ -114,6 +117,22 @@ def process_identity(pid: int) -> tuple[str, float] | None:
     return os.path.basename(path).lower(), start
 
 
+def uia_root_class(hwnd: int, pid: int) -> str:
+    """只采信与当前 Win32 窗口及进程一致的根控件。"""
+    try:
+        import uiautomation as auto
+
+        # 面板的工作线程不一定初始化过 COM；只在本次查询期间持有引用。
+        with auto.UIAutomationInitializerInThread():
+            root = auto.ControlFromHandle(hwnd)
+            if not root or root.NativeWindowHandle != hwnd or root.ProcessId != pid:
+                return ""
+            return root.ClassName or ""
+    except Exception as exc:  # 登录切换时 UIA 提供方可能已失效。
+        logging.getLogger(__name__).debug("无法核实隔离窗口根类名：%s", type(exc).__name__)
+        return ""
+
+
 def isolated_windows(desktop_name: str) -> list[dict]:
     """取指定桌面的微信顶层窗，包括隐藏和无标题窗口；不返回不完整的快照。"""
     if not desktop_name or "\0" in desktop_name:
@@ -153,7 +172,7 @@ def isolated_windows(desktop_name: str) -> list[dict]:
                 and cls.value
                 not in (
                     LOGIN_WINDOW_CLASS,
-                    "mmui::MainWindow",
+                    MAIN_UIA_CLASS,
                     "WeChatMainWndForPC",
                     "WeChatLoginWndForPC",
                 )
@@ -186,20 +205,26 @@ def isolated_windows(desktop_name: str) -> list[dict]:
             rect = wintypes.RECT()
             if not user.GetWindowRect(window, ctypes.byref(rect)):
                 raise ctypes.WinError(ctypes.get_last_error())
-            results.append(
-                {
-                    "hwnd": hwnd,
-                    "pid": pid.value,
-                    "process": process,
-                    "start_time": start,
-                    "exe_path": path,
-                    "class_name": cls.value,
-                    "title": title.value,
-                    "rect": [rect.left, rect.top, rect.right, rect.bottom],
-                    "visible": bool(user.IsWindowVisible(window)),
-                    "iconic": bool(user.IsIconic(window)),
-                }
-            )
+            info = {
+                "hwnd": hwnd,
+                "pid": pid.value,
+                "process": process,
+                "start_time": start,
+                "exe_path": path,
+                "class_name": cls.value,
+                "title": title.value,
+                "rect": [rect.left, rect.top, rect.right, rect.bottom],
+                "visible": bool(user.IsWindowVisible(window)),
+                "iconic": bool(user.IsIconic(window)),
+            }
+            if (
+                desktop_name.casefold() != "default"
+                and info["visible"]
+                and not info["iconic"]
+                and is_main_window(info)
+            ):
+                info["uia_class"] = uia_root_class(hwnd, pid.value)
+            results.append(info)
             owner = wintypes.DWORD()
             if (
                 user.GetWindowThreadProcessId(window, ctypes.byref(owner)) != thread
@@ -227,13 +252,19 @@ def select_isolated(windows: list[dict]) -> tuple[dict | None, str, int]:
         return None, "absent", 0
     # 图片查看器与主窗口同进程同类名，不能用面积或枚举顺序消歧。
     candidates = []
+    has_update = False
     for window in windows:
         if window["process"].lower() not in WECHAT_PROCESSES:
             continue
         if not window["hwnd"] or window["pid"] <= 0 or window["start_time"] <= 0:
             return None, "unknown", 0
-        if is_main_window(window):
-            candidates.append(window)
+        if not is_main_window(window):
+            continue
+        # 微信更新窗与主窗共享 Win32 标题和 Qt 类名，单独出现时也不能操作。
+        if window.get("uia_class") == UPDATE_WINDOW_CLASS:
+            has_update = True
+            continue
+        candidates.append(window)
     count = len(candidates)
     if not count:
         return None, "unrecognized", 0
@@ -246,6 +277,8 @@ def select_isolated(windows: list[dict]) -> tuple[dict | None, str, int]:
     if len(available) != 1:
         return None, "ambiguous", count
     selected = available[0]
+    if has_update and selected.get("uia_class") not in (MAIN_UIA_CLASS, LOGIN_WINDOW_CLASS):
+        return None, "unknown", count
     left, top, right, bottom = selected["rect"]
     if right <= left or bottom <= top:
         return None, "unknown", count

@@ -52,6 +52,7 @@ log = logging.getLogger("wx_desktop")
 
 DESKTOP_ALL_ACCESS = 0x000F01FF
 PW_RENDERFULLCONTENT = 0x00000002
+WM_CLOSE = 0x0010
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
@@ -189,6 +190,7 @@ class IsolatedDesktop:
         self.pid = 0
         self._proc = _PROCESS_INFORMATION()
         self._identity: tuple[str, float] | None = None
+        self._close_requested = 0
         self.input_guard = _InputGuard()
 
     # ---------- 生命周期 ----------
@@ -318,7 +320,9 @@ class IsolatedDesktop:
             return []
         return win32_windows.isolated_windows(self.name)
 
-    def inspect(self, *, adopt: bool = True) -> tuple[str, dict | None, str, int]:
+    def inspect(
+        self, *, adopt: bool = True, dismiss_update: bool = False
+    ) -> tuple[str, dict | None, str, int]:
         """返回进程状态、可操作窗口、选择结果与主窗候选数。"""
         try:
             windows = self.windows()
@@ -340,7 +344,7 @@ class IsolatedDesktop:
                     return "unknown", None, "unknown", count
             elif windows:
                 # 无标题、辅助窗只阻止重复拉起；状态轮询不认领后来出现的实例。
-                if not adopt or not owners:
+                if not adopt or not owners or not count:
                     return "unknown", None, "unknown", count
                 pid, process, started = owners.pop()
                 if win32_windows.process_identity(pid) != (process, started):
@@ -354,9 +358,35 @@ class IsolatedDesktop:
         except OSError:
             return "unknown", None, "unknown", 0
         if win:
+            if dismiss_update and not self.input_guard.closing.is_set():
+                self._dismiss_update(windows, win)
             left, top, right, bottom = win["rect"]
             win = dict(win, left=left, top=top, width=right - left, height=bottom - top)
         return "running", win, selection, count
+
+    def _dismiss_update(self, windows: list[dict], main: dict) -> None:
+        """只对已核实的隔离实例请求关窗，不点击更新按钮或结束进程。"""
+        updates = [w for w in windows if w.get("uia_class") == win32_windows.UPDATE_WINDOW_CLASS]
+        if not updates:
+            self._close_requested = 0
+            return
+        if len(updates) != 1 or main.get("uia_class") != win32_windows.MAIN_UIA_CLASS:
+            return
+        update = updates[0]
+        hwnd = update["hwnd"]
+        if (
+            hwnd in (main["hwnd"], self._close_requested)
+            or update["pid"] != self.pid
+            or (update["process"], update["start_time"]) != self._identity
+            or win32_windows.uia_root_class(hwnd, self.pid) != win32_windows.UPDATE_WINDOW_CLASS
+        ):
+            return
+        # WM_CLOSE 异步投递。同一弹窗未消失前不因发送复核或面板轮询重复投递。
+        self._close_requested = hwnd
+        if not _user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
+            log.warning("请求关闭隔离微信更新窗失败（错误码 %d）", ctypes.get_last_error())
+        else:
+            log.info("已请求关闭隔离微信更新窗")
 
     def main_window(self, timeout: float = 30.0) -> dict | None:
         """等到主窗口出现（登录页也算），返回窗口信息。"""
@@ -1052,7 +1082,7 @@ class DesktopManager:
                 or self._desk.name != desktop_name
             ):
                 return None
-            return self._inspect()[1]
+            return self._inspect(dismiss_update=True)[1]
 
     def _reset_target(self, target: str) -> None:
         self._target = target
@@ -1062,11 +1092,13 @@ class DesktopManager:
         self._version = ""
         self._privilege_warned = False
 
-    def _inspect(self, *, adopt: bool = False) -> tuple[str, dict | None, str, int]:
+    def _inspect(
+        self, *, adopt: bool = False, dismiss_update: bool = False
+    ) -> tuple[str, dict | None, str, int]:
         """持管理锁读取同一份快照。目标消失后再出现也须重新取帧。"""
         desk = self._desk
         if desk and desk.is_open:
-            snapshot = desk.inspect(adopt=adopt)
+            snapshot = desk.inspect(adopt=adopt, dismiss_update=dismiss_update)
         else:
             snapshot = (self._probe, None, "unknown" if self._probe == "unknown" else "absent", 0)
         if snapshot[0] == "running":
@@ -1227,7 +1259,7 @@ class DesktopManager:
                 return None, "changed", ""
             if self._input_guard.pending():
                 return None, "restore", ""
-            _, win, selection, _ = self._inspect()
+            _, win, selection, _ = self._inspect(dismiss_update=True)
             if not win:
                 return None, selection, ""
             desk = self._desk

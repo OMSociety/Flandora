@@ -14,11 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
-- 修复微信同名更新弹窗被识别为多个主窗口而中断预览和发送的问题。桥接按界面根类名排除更新窗，并在确认受管实例存在唯一主窗口后关闭更新弹窗，不点击升级。
+- 修复微信同名更新弹窗被识别为多个主窗口而中断预览和发送的问题。桥接按界面根类名排除更新窗，并在确认受管实例存在唯一主窗口后关闭更新弹窗。
 
 ### Fixed
 
-- Fixed an issue where a WeChat update popup with the same title was mistaken for multiple main windows and interrupted previews and sends. The bridge excludes update windows using their UI root class name and, after confirming that the managed instance has exactly one main window, closes the update popup without clicking Upgrade.
+- Fixed an issue where a WeChat update popup with the same title was mistaken for multiple main windows and interrupted previews and sends. The bridge excludes update windows using their UI root class name and, after confirming that the managed instance has exactly one main window, closes the update popup.
 
 ## [1.3.4] - 2026-12-30
 
